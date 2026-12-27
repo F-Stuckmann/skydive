@@ -1,0 +1,16 @@
+.build/
+.swiftpm/
+*.xcodeproj
+*.xcworkspace
+.DS_Store
+DerivedData/
+experiments/
+finetune-data/
+__pycache__/
+*.py[cod]
+
+# Local-only: flagged voice recordings, transcripts and benchmark results
+Benchmarks/
+# Local agent and job-scheduler files
+.agent-handover/
+macq.json
