@@ -11,6 +11,10 @@ let package = Package(
             name: "SkydiveCore",
             targets: ["SkydiveCore"]
         ),
+        .executable(
+            name: "skydive",
+            targets: ["SkydiveCLI"]
+        ),
     ],
     targets: [
         .target(
@@ -29,6 +33,11 @@ let package = Package(
                 .linkedFramework("ScreenCaptureKit"),
                 .linkedFramework("Carbon"),
             ]
+        ),
+        .executableTarget(
+            name: "SkydiveCLI",
+            dependencies: ["SkydiveCore"],
+            path: "Sources/SkydiveCLI"
         ),
     ]
 )
