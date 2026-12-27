@@ -1,0 +1,326 @@
+import Foundation
+import XCTest
+@testable import SkydiveCore
+
+final class WhisperCoreMLANEBackendTests: XCTestCase {
+    private func repoRootURL() -> URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // SkydiveCoreTests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // repo root
+    }
+
+    // MARK: - 1. Configuration & Factory Routing Edge Cases
+
+    func testWhisperConfigurationEnvRoutingAndMissingArtifactEdgeCases() {
+        // Explicit non-whisper engines return nil for WhisperCoreMLANEConfiguration
+        XCTAssertNil(WhisperCoreMLANEConfiguration.fromEnvironment(["SKYDIVE_STT_ENGINE": "apple"]))
+        XCTAssertNil(WhisperCoreMLANEConfiguration.fromEnvironment(["SKYDIVE_STT_ENGINE": "qwen3_ane_only"]))
+        XCTAssertNil(WhisperCoreMLANEConfiguration.fromEnvironment(["SKYDIVE_STT_ENGINE": "qwen3_hybrid"]))
+
+        // Nonexistent explicit directory returns nil cleanly
+        XCTAssertNil(WhisperCoreMLANEConfiguration.fromEnvironment([
+            "SKYDIVE_STT_ENGINE": "whisper_large_v3_turbo_ane",
+            "SKYDIVE_WHISPER_ANE_DIR": "/nonexistent/whisper-bundle",
+        ]))
+
+        // Clamping boundary values in initializer
+        let clamped = WhisperCoreMLANEConfiguration(
+            variant: .largeV3,
+            modelDirectory: "/tmp/empty",
+            language: "de",
+            maxTokens: 2,
+            maxPromptTokens: 999
+        )
+        XCTAssertEqual(clamped.maxTokens, 16)
+        XCTAssertEqual(clamped.maxPromptTokens, 160)
+        XCTAssertFalse(clamped.hasRequiredArtifacts)
+
+        // SpeechInputBackendFactory honors explicit Apple override
+        let appleBackend = SpeechInputBackendFactory.makeDefault(environment: ["SKYDIVE_STT_ENGINE": "apple"])
+        XCTAssertTrue(appleBackend.backendName.localizedCaseInsensitiveContains("Apple SpeechAnalyzer"))
+    }
+
+    // MARK: - 2. Triple Anti-Hallucination & Silence Rejection Guard Edge Cases
+
+    func testHallucinationGuardSilenceEnergyAndLoopCutoffEdgeCases() {
+        // Empty and pure-zero audio fail speech energy check
+        XCTAssertFalse(WhisperHallucinationGuard.hasSpeechEnergy(samples: []))
+        XCTAssertFalse(WhisperHallucinationGuard.hasSpeechEnergy(samples: [Float](repeating: 0, count: 1600)))
+        XCTAssertFalse(WhisperHallucinationGuard.hasSpeechEnergy(samples: [Float](repeating: 0.0005, count: 1600)))
+
+        // Real speech-level sine wave passes energy gate
+        let speech = (0..<1600).map { i in Float(sin(Double(i) * 0.1)) * 0.08 }
+        XCTAssertTrue(WhisperHallucinationGuard.hasSpeechEnergy(samples: speech))
+
+        // Runaway single-token repetition detected at 6 identical tail tokens, not 5
+        XCTAssertFalse(WhisperHallucinationGuard.isRunawayTokenLoop([10, 20, 42, 42, 42, 42, 42]))
+        XCTAssertTrue(WhisperHallucinationGuard.isRunawayTokenLoop([10, 20, 42, 42, 42, 42, 42, 42]))
+
+        // Runaway multi-token cycle (e.g. "Area Bay Area Bay Area Bay") detected cleanly
+        XCTAssertTrue(WhisperHallucinationGuard.isRunawayTokenLoop([1, 5, 100, 200, 100, 200, 100, 200]))
+        XCTAssertTrue(WhisperHallucinationGuard.isRunawayTokenLoop([7, 8, 9, 10, 7, 8, 9, 10, 7, 8, 9, 10]))
+
+        // Normal non-repeating sentence is never falsely flagged
+        XCTAssertFalse(WhisperHallucinationGuard.isRunawayTokenLoop([12, 45, 78, 91, 102, 45, 78, 33, 19, 204]))
+    }
+
+    func testHallucinationGuardCompressionRatioAndSuppressionVerdicts() {
+        // Normal English/German text has low compression ratio and passes
+        let normal = "Where does the Google Maps tile exporter write its log files on the M4 Max?"
+        let normalRatio = WhisperHallucinationGuard.compressionRatio(of: normal)
+        XCTAssertLessThan(normalRatio, 1.8)
+        XCTAssertNil(WhisperHallucinationGuard.suppressionReason(
+            text: normal,
+            noSpeechProb: 0.05,
+            avgLogProb: -0.22,
+            compressionRatio: normalRatio,
+            hitLoopCutoff: false
+        ))
+
+        // Repetitive hallucination yields high compression ratio and is suppressed
+        let spam = String(repeating: "Bay Area ", count: 40)
+        let spamRatio = WhisperHallucinationGuard.compressionRatio(of: spam)
+        XCTAssertGreaterThan(spamRatio, 2.2)
+        let spamReason = WhisperHallucinationGuard.suppressionReason(
+            text: spam,
+            noSpeechProb: 0.1,
+            avgLogProb: -0.3,
+            compressionRatio: spamRatio,
+            hitLoopCutoff: false
+        )
+        XCTAssertNotNil(spamReason)
+        XCTAssertTrue(spamReason?.contains("compression_ratio") == true)
+
+        // Empty output, loop cutoff, high noSpeechProb, and very low avgLogProb all suppress cleanly
+        XCTAssertEqual(
+            WhisperHallucinationGuard.suppressionReason(text: "   ", noSpeechProb: 0, avgLogProb: 0, compressionRatio: 1, hitLoopCutoff: false),
+            "empty_output"
+        )
+        XCTAssertEqual(
+            WhisperHallucinationGuard.suppressionReason(text: "hello", noSpeechProb: 0, avgLogProb: -0.2, compressionRatio: 1, hitLoopCutoff: true),
+            "repetition_loop_cutoff"
+        )
+        XCTAssertTrue(
+            WhisperHallucinationGuard.suppressionReason(text: "hello", noSpeechProb: 0.82, avgLogProb: -0.3, compressionRatio: 1, hitLoopCutoff: false)?
+                .contains("high_no_speech_prob") == true
+        )
+        XCTAssertTrue(
+            WhisperHallucinationGuard.suppressionReason(text: "hello", noSpeechProb: 0.65, avgLogProb: -1.15, compressionRatio: 1, hitLoopCutoff: false)?
+                .contains("no_speech_and_low_logprob") == true
+        )
+        XCTAssertTrue(
+            WhisperHallucinationGuard.suppressionReason(text: "gibberish", noSpeechProb: 0.2, avgLogProb: -1.5, compressionRatio: 1.2, hitLoopCutoff: false)?
+                .contains("very_low_avg_logprob") == true
+        )
+    }
+
+    func testWhisperLanguageConfidenceAndNonSpeechPhantomSuppressionEdgeCases() {
+        // Boundary: empty / tiny logits array returns default en with 0 confidence safely
+        let emptyLang = WhisperHallucinationGuard.detectLanguageAndConfidence(fromSOTLogits: [])
+        XCTAssertEqual(emptyLang.bestLanguageTokenID, 50259)
+        XCTAssertEqual(emptyLang.confidence, 0)
+
+        // Confident English speech SOT logits -> ~0.99+ confidence
+        var speechLogits = [Float](repeating: -10.0, count: WhisperBPETokenizer.vocabSize)
+        speechLogits[50259] = 12.0 // <|en|>
+        speechLogits[50261] = 4.0  // <|de|>
+        let speechLang = WhisperHallucinationGuard.detectLanguageAndConfidence(fromSOTLogits: speechLogits)
+        XCTAssertEqual(speechLang.bestLanguageTokenID, 50259)
+        XCTAssertGreaterThan(speechLang.confidence, 0.99)
+
+        // Diffuse keyboard-click SOT logits (spread across en/ru/fr/es) -> low confidence (<0.55)
+        var clickLogits = [Float](repeating: -6.0, count: WhisperBPETokenizer.vocabSize)
+        clickLogits[50259] = 1.0 // <|en|>
+        clickLogits[50263] = 0.5 // <|ru|>
+        clickLogits[50265] = 0.4 // <|fr|>
+        clickLogits[50262] = 0.3 // <|es|>
+        let clickLang = WhisperHallucinationGuard.detectLanguageAndConfidence(fromSOTLogits: clickLogits)
+        XCTAssertEqual(clickLang.bestLanguageTokenID, 50259)
+        XCTAssertLessThan(clickLang.confidence, 0.50)
+
+        // Even when noSpeechProb == 0 (distilled Whisper v3 Turbo), low language confidence + weak token prob is suppressed
+        let clickSuppressed = WhisperHallucinationGuard.suppressionReason(
+            text: "Okay.",
+            noSpeechProb: 0.0,
+            avgLogProb: -0.45,
+            compressionRatio: 1.0,
+            hitLoopCutoff: false,
+            languageConfidence: 0.42,
+            firstTokenLogProb: -1.1,
+            audioDurationSeconds: 1.1
+        )
+        XCTAssertNotNil(clickSuppressed)
+
+        // Classic phantom ("Thank you.") on low-confidence click is suppressed even with good avgLogProb
+        let phantomSuppressed = WhisperHallucinationGuard.suppressionReason(
+            text: "Thank you.",
+            noSpeechProb: 0.0,
+            avgLogProb: -0.36,
+            compressionRatio: 1.0,
+            hitLoopCutoff: false,
+            languageConfidence: 0.56,
+            firstTokenLogProb: -0.98,
+            audioDurationSeconds: 1.0
+        )
+        XCTAssertNotNil(phantomSuppressed)
+
+        // Clearly spoken genuine "Thank you." (high langConfidence + confident first token) MUST pass
+        let realThankYou = WhisperHallucinationGuard.suppressionReason(
+            text: "Thank you.",
+            noSpeechProb: 0.01,
+            avgLogProb: -0.18,
+            compressionRatio: 1.0,
+            hitLoopCutoff: false,
+            languageConfidence: 0.98,
+            firstTokenLogProb: -0.15,
+            audioDurationSeconds: 1.2
+        )
+        XCTAssertNil(realThankYou)
+
+        // Punctuation-only / empty phantom detection
+        XCTAssertTrue(WhisperHallucinationGuard.isKnownNonSpeechPhantom("..."))
+        XCTAssertTrue(WhisperHallucinationGuard.isKnownNonSpeechPhantom("Thank you!"))
+        XCTAssertFalse(WhisperHallucinationGuard.isKnownNonSpeechPhantom("Deploy the ANE backend"))
+    }
+
+    // MARK: - 3. Pure-Swift Whisper BPE Tokenizer Edge Cases (Multilingual UTF-8 + Language Codes)
+
+    func testWhisperBPETokenizerRoundTripAndMultilingualResolution() throws {
+        let tokURL = repoRootURL().appendingPathComponent("experiments/models/whisper-large-v3-ane/tokenizer.json")
+        let genURL = repoRootURL().appendingPathComponent("experiments/models/whisper-large-v3-ane/generation_config.json")
+        guard FileManager.default.fileExists(atPath: tokURL.path) else {
+            throw XCTSkip("Local Whisper tokenizer.json not present in experiments/models/whisper-large-v3-ane")
+        }
+
+        let tokenizer = try WhisperBPETokenizer(tokenizerURL: tokURL, generationConfigURL: genURL)
+
+        // Language resolution: auto -> nil, English & German aliases -> exact Whisper v3 special IDs
+        XCTAssertNil(tokenizer.resolveLanguageTokenID("auto"))
+        XCTAssertNil(tokenizer.resolveLanguageTokenID(""))
+        XCTAssertEqual(tokenizer.resolveLanguageTokenID("en"), 50259)
+        XCTAssertEqual(tokenizer.resolveLanguageTokenID("English"), 50259)
+        XCTAssertEqual(tokenizer.resolveLanguageTokenID("de"), 50261)
+        XCTAssertEqual(tokenizer.resolveLanguageTokenID("German"), 50261)
+        XCTAssertEqual(tokenizer.resolveLanguageTokenID("Deutsch"), 50261)
+
+        // Round-trip English technical glossary + German UTF-8 umlauts & Eszett
+        let sample = " LLM, LLMs, Qwen3-ASR, Größe, Überprüfung, Straße"
+        let ids = tokenizer.encode(sample)
+        XCTAssertFalse(ids.isEmpty)
+        XCTAssertEqual(tokenizer.decode(ids), sample)
+
+        // Special & timestamp tokens (>= 50257) are stripped during text decode
+        let withSpecials = [WhisperBPETokenizer.sotTokenID, 50259, WhisperBPETokenizer.transcribeTokenID] + ids + [WhisperBPETokenizer.eosTokenID, 50365]
+        XCTAssertEqual(tokenizer.decode(withSpecials), sample)
+        XCTAssertEqual(tokenizer.encode(""), [])
+    }
+
+    // MARK: - 4. Backend Error Path Edge Cases
+
+    func testWhisperBackendRejectsEmptyAudioAndInvalidWAV() async {
+        let cfg = WhisperCoreMLANEConfiguration(
+            variant: .largeV3Turbo,
+            modelDirectory: "/nonexistent/whisper-ane"
+        )
+        let backend = WhisperCoreMLANEBackend(configuration: cfg)
+
+        do {
+            _ = try await backend.transcribe(samples: [])
+            XCTFail("Expected emptyAudio error")
+        } catch let err as WhisperCoreMLANEError {
+            XCTAssertEqual(err.localizedDescription, WhisperCoreMLANEError.emptyAudio.localizedDescription)
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+
+        do {
+            _ = try await backend.transcribe(wavData: Data([0x01, 0x02, 0x03]))
+            XCTFail("Expected invalidWAVData error")
+        } catch let err as WhisperCoreMLANEError {
+            XCTAssertEqual(err.localizedDescription, WhisperCoreMLANEError.invalidWAVData.localizedDescription)
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+    }
+
+    // MARK: - 5. Large Glossary Headroom & >=95% Compute-Bound ANE Roofline Gate
+
+    func testLargeUserGlossaryNeverStarvesFocusedTerminalDynamicVocabulary() {
+        let largeGlossary = (1...45).map { "CustomAcronym\($0)" }
+        let workspace = WorkspaceSnapshot(
+            mode: .guidedHotkey,
+            cursor: CursorContext(
+                appName: "Terminal",
+                bundleIdentifier: "com.apple.Terminal",
+                windowTitle: "skydive — swift",
+                elementRole: "AXTextArea",
+                isEditable: true,
+                isTerminalOrAgentPrompt: true
+            ),
+            terminalTabs: [
+                TerminalTabSnapshot(
+                    windowID: 1,
+                    tabIndex: 1,
+                    windowTitle: "skydive — swift",
+                    customTitle: "Skydive",
+                    tty: "/dev/ttys001",
+                    processes: ["zsh", "swift"],
+                    isBusy: false,
+                    isSelected: true,
+                    isFrontmost: true,
+                    visibleContents: "Compiling WhisperCoreMLANEBackend and UniqueTerminalTokenXYZ"
+                ),
+            ]
+        )
+        let extracted = ContextualVocabularyBuilder.extract(
+            from: workspace,
+            userGlossary: largeGlossary,
+            maxTerms: 32
+        )
+        XCTAssertEqual(extracted.count, 32)
+        XCTAssertTrue(extracted.contains("CustomAcronym1"), "Top user glossary terms must remain highest priority")
+        XCTAssertTrue(
+            extracted.contains("WhisperCoreMLANEBackend") || extracted.contains("UniqueTerminalTokenXYZ"),
+            "Large user glossary must reserve headroom for active focused-terminal terms: \(extracted)"
+        )
+    }
+
+    func testWhisperANEComputeBoundRooflinePasses95PercentGate() throws {
+        let reportURL = repoRootURL().appendingPathComponent("Benchmarks/results/whisper_ane_roofline.json")
+        guard FileManager.default.fileExists(atPath: reportURL.path) else {
+            throw XCTSkip("Benchmarks/results/whisper_ane_roofline.json not found (local-only artifact; generate it with scripts/roofline_whisper_ane.py)")
+        }
+        let data = try Data(contentsOf: reportURL)
+        let root = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(root["all_95_roofline_gates_passed"] as? Bool, true)
+
+        let analysis = try XCTUnwrap(root["compute_bound_analysis"] as? [String: Any])
+        XCTAssertEqual(analysis["strictly_compute_bound"] as? Bool, true)
+        let margin = try XCTUnwrap((analysis["encoder_compute_bound_margin_w8a8_x"] as? NSNumber)?.doubleValue)
+        XCTAssertGreaterThan(margin, 5.0, "Whisper T=1500 encoder must sit well above the ANE W8A8 compute-bound ridge point")
+
+        let benchmarks = try XCTUnwrap(root["benchmarks"] as? [String: [String: Any]])
+        var measurements: [RooflineModeMeasurement] = []
+        for (name, b) in benchmarks.sorted(by: { $0.key < $1.key }) {
+            let ratio = try XCTUnwrap((b["utilization_ratio"] as? NSNumber)?.doubleValue)
+            let cos = try XCTUnwrap((b["cosine_similarity"] as? NSNumber)?.doubleValue)
+            let measured = ((b["measured_tops"] ?? b["measured_tflops"]) as? NSNumber)?.doubleValue ?? 0
+            let ceiling = ((b["ceiling_tops"] ?? b["ceiling_tflops"]) as? NSNumber)?.doubleValue ?? 1
+            XCTAssertEqual(b["is_compute_bound"] as? Bool, true, "\(name) must be compute-bound")
+            XCTAssertGreaterThanOrEqual(ratio, 0.95, "\(name) fell below 95% ANE roofline")
+            XCTAssertGreaterThanOrEqual(cos, 0.999, "\(name) fell below 0.999 cosine fidelity")
+            measurements.append(RooflineModeMeasurement(
+                mode: name,
+                metricName: "TOPS",
+                measuredValue: measured,
+                ceilingValue: ceiling,
+                utilizationRatio: ratio,
+                cosineSimilarity: cos
+            ))
+        }
+        let gate = RooflineGateEvaluator(minUtilizationRatio: 0.95, minCosineSimilarity: 0.999)
+        let verdict = gate.evaluate(measurements: measurements)
+        XCTAssertTrue(verdict.passed, "Whisper ANE compute-bound roofline gate failed: \(verdict.failures.joined(separator: "; "))")
+    }
+}

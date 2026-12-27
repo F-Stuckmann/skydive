@@ -1,0 +1,407 @@
+import AVFAudio
+import Foundation
+import XCTest
+@testable import SkydiveCore
+
+final class ANESpeechInputTests: XCTestCase {
+    func testHysteresisVADRejectsSingleFrameClickAndRetainsMidSentencePause() {
+        var vad = HysteresisVAD(
+            onsetThreshold: 0.05,
+            releaseThreshold: 0.02,
+            onsetFramesRequired: 2,
+            hangoverSeconds: 0.30,
+            maxUtteranceSeconds: 5.0
+        )
+        let rate: Double = 16_000
+        let frame100ms = 1_600
+        let loudFrame = [Float](repeating: 0.25, count: frame100ms)
+        let quietFrame = [Float](repeating: 0.001, count: frame100ms)
+
+        // Empty frame is safe no-op
+        XCTAssertEqual(vad.processFrame(monoSamples: [], sampleRate: rate), .none)
+
+        // Single transient click frame MUST NOT trigger speechStarted
+        XCTAssertEqual(vad.processFrame(monoSamples: loudFrame, sampleRate: rate), .none)
+        XCTAssertEqual(vad.processFrame(monoSamples: quietFrame, sampleRate: rate), .none)
+        XCTAssertFalse(vad.isCurrentlySpeaking)
+
+        // Two consecutive loud frames trigger speechStarted
+        XCTAssertEqual(vad.processFrame(monoSamples: loudFrame, sampleRate: rate), .none)
+        XCTAssertEqual(vad.processFrame(monoSamples: loudFrame, sampleRate: rate), .speechStarted)
+        XCTAssertTrue(vad.isCurrentlySpeaking)
+
+        // 200ms mid-sentence pause (< 300ms hangover) keeps utterance alive
+        XCTAssertEqual(vad.processFrame(monoSamples: quietFrame, sampleRate: rate), .speechContinuing)
+        XCTAssertEqual(vad.processFrame(monoSamples: quietFrame, sampleRate: rate), .speechContinuing)
+
+        // Speaking resumes -> silence counter resets
+        XCTAssertEqual(vad.processFrame(monoSamples: loudFrame, sampleRate: rate), .speechContinuing)
+
+        // 300ms trailing silence -> completes utterance with pre-roll + speech samples
+        XCTAssertEqual(vad.processFrame(monoSamples: quietFrame, sampleRate: rate), .speechContinuing)
+        XCTAssertEqual(vad.processFrame(monoSamples: quietFrame, sampleRate: rate), .speechContinuing)
+        let completion = vad.processFrame(monoSamples: quietFrame, sampleRate: rate)
+        guard case .utteranceComplete(let samples) = completion else {
+            return XCTFail("Expected utteranceComplete after hangover silence, got \(completion)")
+        }
+        XCTAssertGreaterThanOrEqual(samples.count, frame100ms * 7)
+        XCTAssertFalse(vad.isCurrentlySpeaking)
+    }
+
+    func testAdaptiveHysteresisVADReleasesCleanlyInElevatedAmbientRoomNoise() {
+        // Reproduce real room conditions: 0.0033 RMS ambient noise (above fixed 0.0020 releaseThreshold)
+        // surrounding 0.016 RMS speech -> VAD must NOT stay stuck open until hotkey stop.
+        let rate = 16_000.0
+        var vad = HysteresisVAD(
+            onsetThreshold: 0.0040,
+            releaseThreshold: 0.0020,
+            onsetFramesRequired: 3,
+            hangoverSeconds: 0.42,
+            maxUtteranceSeconds: 18.0,
+            analysisFrameSeconds: 0.020,
+            onsetDurationSeconds: 0.060,
+            preRollSeconds: 0.35,
+            adaptiveNoiseFloor: true
+        )
+
+        var waveform: [Float] = []
+        // 0.6s ambient room noise (~0.0033 RMS)
+        for i in 0..<Int(rate * 0.6) {
+            waveform.append(Float(0.0046 * sin(Double(i) * 0.17)))
+        }
+        // 1.5s real speech (~0.016 RMS)
+        for i in 0..<Int(rate * 1.5) {
+            waveform.append(Float(0.023 * sin(Double(i) * 0.09)))
+        }
+        // 1.0s trailing ambient room noise (~0.0033 RMS)
+        for i in 0..<Int(rate * 1.0) {
+            waveform.append(Float(0.0046 * sin(Double(i) * 0.17)))
+        }
+
+        let actions = vad.processFrames(monoSamples: waveform, sampleRate: rate)
+        let startedCount = actions.filter { $0 == .speechStarted }.count
+        let completedCount = actions.filter {
+            if case .utteranceComplete = $0 { return true }
+            return false
+        }.count
+
+        XCTAssertEqual(startedCount, 1, "Ambient room noise must not trigger false speech onset")
+        XCTAssertEqual(completedCount, 1, "VAD must release ~0.42s after speech ends even when room noise is 0.0033 RMS")
+        XCTAssertFalse(vad.isCurrentlySpeaking)
+    }
+
+    func testPCM16WAVEncoderHeaderResamplingAndClippingSafety() {
+        let emptyWAV = PCM16WAVEncoder.encode16kHzMonoWAV(samples: [], sourceSampleRate: 48_000)
+        XCTAssertEqual(emptyWAV.count, 44)
+        XCTAssertEqual(String(data: emptyWAV.subdata(in: 0..<4), encoding: .ascii), "RIFF")
+        XCTAssertEqual(String(data: emptyWAV.subdata(in: 8..<12), encoding: .ascii), "WAVE")
+
+        var samples48k = [Float](repeating: 0.5, count: 24_000)
+        samples48k[0] = 2.5
+        samples48k[3] = -3.0
+
+        let wav = PCM16WAVEncoder.encode16kHzMonoWAV(samples: samples48k, sourceSampleRate: 48_000)
+        XCTAssertEqual(wav.count, 44 + 8_000 * 2)
+
+        let sampleRateLE = wav.subdata(in: 24..<28).withUnsafeBytes { $0.load(as: UInt32.self).littleEndian }
+        XCTAssertEqual(sampleRateLE, 16_000)
+
+        let firstSample = wav.subdata(in: 44..<46).withUnsafeBytes { $0.load(as: Int16.self).littleEndian }
+        XCTAssertEqual(firstSample, 32767)
+
+        let secondSample = wav.subdata(in: 46..<48).withUnsafeBytes { $0.load(as: Int16.self).littleEndian }
+        XCTAssertEqual(secondSample, -32767)
+    }
+
+    func testAppleSpeechAnalyzerLocaleResolutionAndANEFormatConversionEdgeCases() async throws {
+        // 1. Non-standard region locale like `en_DE` resolves cleanly to a supported English locale
+        let resolvedEnDE = await AppleSpeechAnalyzerBackend.resolveBestLocale(
+            preferredLocale: Locale(identifier: "en_DE"),
+            environment: [:]
+        )
+        XCTAssertEqual(resolvedEnDE.language.languageCode?.identifier, "en")
+
+        // 2. Explicit env override `SKYDIVE_STT_LOCALE=de_DE` resolves to German
+        let resolvedDE = await AppleSpeechAnalyzerBackend.resolveBestLocale(
+            preferredLocale: Locale(identifier: "en_US"),
+            environment: ["SKYDIVE_STT_LOCALE": "de_DE"]
+        )
+        XCTAssertEqual(resolvedDE.language.languageCode?.identifier, "de")
+
+        // 3. Static status reports local ANE SpeechAnalyzer
+        let status = AppleSpeechAnalyzerBackend.checkStaticStatus()
+        XCTAssertTrue(status.isLocal)
+        XCTAssertTrue(status.name.contains("ANE"))
+
+        // 4. Multi-channel VoiceProcessingIO layout -> Int16 16 kHz Mono (`SpeechAnalyzer` native format) preserves ch 0
+        let aneFormat = try XCTUnwrap(AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: false))
+        let layout = try XCTUnwrap(AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | 3))
+        let sourceFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, interleaved: false, channelLayout: layout)
+        let converter = try XCTUnwrap(VoiceProcessingAudioCapture.makeConverter(from: sourceFormat, to: aneFormat))
+        let input = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: 512))
+        let output = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: aneFormat, frameCapacity: 512))
+        input.frameLength = 512
+        for ch in 0..<3 {
+            for i in 0..<512 {
+                input.floatChannelData![ch][i] = (ch == 0) ? 0.5 : 0.0
+            }
+        }
+        try converter.convert(to: output, from: input)
+        XCTAssertEqual(output.frameLength, 512)
+        let midVal = try XCTUnwrap(output.int16ChannelData?[0][256])
+        XCTAssertGreaterThan(midVal, 15_000, "Channel 0 signal must map cleanly into Int16 ANE SpeechAnalyzer buffer")
+        XCTAssertGreaterThan(AudioEnergyVAD.rmsLevel(buffer: output), 0.4)
+    }
+
+    func testLosslessAudioCaptureRingBufferBitExactInt16FIFOAndEdgeCases() throws {
+        // 1. Bit-exact Int16 encoding preserves boundary values (including Int16.min = -32768)
+        let boundarySamples: [Int16] = [Int16.min, -12345, -1, 0, 1, 12345, Int16.max]
+        let wav = PCM16WAVEncoder.encodePCM16WAV(int16Samples: boundarySamples, sampleRate: 16_000)
+        XCTAssertEqual(wav.count, 44 + boundarySamples.count * 2)
+        for (idx, expected) in boundarySamples.enumerated() {
+            let offset = 44 + idx * 2
+            let decoded = wav.subdata(in: offset..<(offset + 2)).withUnsafeBytes {
+                $0.load(as: Int16.self).littleEndian
+            }
+            XCTAssertEqual(decoded, expected, "Sample \(idx) must survive Int16 WAV encoding bit-exactly")
+        }
+
+        // Empty Int16 input produces valid 44-byte header
+        let emptyInt16WAV = PCM16WAVEncoder.encodePCM16WAV(int16Samples: [], sampleRate: 16_000)
+        XCTAssertEqual(emptyInt16WAV.count, 44)
+
+        // 2. Synchronous AVAudioPCMBuffer capture preserves bit-exact Int16 values & strict FIFO order
+        let ring = LosslessAudioCaptureRingBuffer(maxDurationSeconds: 1.0, maxQueuedUtterances: 4)
+        XCTAssertNil(ring.snapshotCurrentUtteranceWAV(), "Empty buffer snapshot must return nil")
+        XCTAssertNil(ring.consumeNextUtteranceWAV())
+
+        let fmt16kInt16 = try XCTUnwrap(AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: true))
+        let buf1 = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: fmt16kInt16, frameCapacity: 4))
+        buf1.frameLength = 4
+        let expected1: [Int16] = [101, -202, 303, Int16.min]
+        for i in 0..<4 { buf1.int16ChannelData![0][i] = expected1[i] }
+
+        // Zero-length buffer must be ignored safely
+        let emptyBuf = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: fmt16kInt16, frameCapacity: 4))
+        emptyBuf.frameLength = 0
+        ring.append(buffer: emptyBuf)
+        ring.append(buffer: buf1)
+
+        let snap1 = try XCTUnwrap(ring.snapshotCurrentUtteranceWAV(clearLiveBuffer: true))
+        XCTAssertEqual(snap1.count, 44 + 8)
+        for i in 0..<4 {
+            let val = snap1.subdata(in: (44 + i * 2)..<(46 + i * 2)).withUnsafeBytes {
+                $0.load(as: Int16.self).littleEndian
+            }
+            XCTAssertEqual(val, expected1[i])
+        }
+
+        // 3. Back-to-back utterances stay isolated in FIFO queue (utterance 2 never overwrites utterance 1)
+        let buf2 = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: fmt16kInt16, frameCapacity: 2))
+        buf2.frameLength = 2
+        buf2.int16ChannelData![0][0] = 777
+        buf2.int16ChannelData![0][1] = -888
+        ring.append(buffer: buf2)
+        let snap2 = try XCTUnwrap(ring.snapshotCurrentUtteranceWAV(clearLiveBuffer: true))
+        XCTAssertEqual(snap2.count, 44 + 4)
+
+        XCTAssertEqual(ring.consumeNextUtteranceWAV(), snap1, "First consume must return utterance 1")
+        XCTAssertEqual(ring.consumeNextUtteranceWAV(), snap2, "Second consume must return utterance 2")
+        XCTAssertEqual(ring.consumeNextUtteranceWAV(), snap2, "Fallback returns latest WAV after queue drains")
+
+        // 4. Max-duration ring eviction keeps newest samples and caps memory
+        let huge = [Int16](repeating: 42, count: 20_000) // > 1.0s (16_000 samples)
+        ring.appendInt16(huge, sampleRate: 16_000)
+        ring.appendInt16([9999], sampleRate: 16_000)
+        let capped = try XCTUnwrap(ring.snapshotCurrentUtteranceWAV(clearLiveBuffer: true))
+        XCTAssertEqual(capped.count, 44 + 16_000 * 2)
+        let lastVal = capped.subdata(in: (capped.count - 2)..<capped.count).withUnsafeBytes {
+            $0.load(as: Int16.self).littleEndian
+        }
+        XCTAssertEqual(lastVal, 9999, "Ring eviction must retain newest trailing samples")
+
+        // 5. Reset clears live buffer and queued snapshots
+        ring.reset()
+        XCTAssertNil(ring.latestCapturedWAVData())
+        XCTAssertNil(ring.consumeNextUtteranceWAV())
+
+        // 6. Direct segmented utterance recording encodes exact samples without prior silence
+        ring.appendInt16([Int16](repeating: 0, count: 16_000), sampleRate: 16_000)
+        let directWAV = try XCTUnwrap(ring.recordUtteranceWAV(samples: [0.25, -0.25, 0.5, -0.5], sampleRate: 16_000))
+        XCTAssertEqual(directWAV.count, 44 + 8)
+        XCTAssertEqual(ring.consumeNextUtteranceWAV(), directWAV)
+    }
+
+    func testHysteresisVADMultiFramePreRollPreservesLeadingConsonantsAndRejectsClicks() {
+        var vad = HysteresisVAD(
+            onsetThreshold: 0.010,
+            releaseThreshold: 0.005,
+            onsetFramesRequired: 4,
+            hangoverSeconds: 0.20,
+            maxUtteranceSeconds: 5.0
+        )
+        let rate: Double = 16_000
+        let frame50ms = 800
+        let silence = [Float](repeating: 0.0005, count: frame50ms)
+        let click = [Float](repeating: 0.05, count: frame50ms)
+        let speech = [Float](repeating: 0.03, count: frame50ms)
+
+        // 3 frames of click (< onsetFramesRequired=4) must NOT trigger speechStarted
+        XCTAssertEqual(vad.processFrame(monoSamples: silence, sampleRate: rate), .none)
+        XCTAssertEqual(vad.processFrame(monoSamples: click, sampleRate: rate), .none)
+        XCTAssertEqual(vad.processFrame(monoSamples: click, sampleRate: rate), .none)
+        XCTAssertEqual(vad.processFrame(monoSamples: click, sampleRate: rate), .none)
+        XCTAssertEqual(vad.processFrame(monoSamples: silence, sampleRate: rate), .none)
+        XCTAssertFalse(vad.isCurrentlySpeaking)
+
+        // 4 consecutive speech frames DO trigger, and retain pre-roll frames prior to onset
+        XCTAssertEqual(vad.processFrame(monoSamples: speech, sampleRate: rate), .none)
+        XCTAssertEqual(vad.processFrame(monoSamples: speech, sampleRate: rate), .none)
+        XCTAssertEqual(vad.processFrame(monoSamples: speech, sampleRate: rate), .none)
+        XCTAssertEqual(vad.processFrame(monoSamples: speech, sampleRate: rate), .speechStarted)
+        XCTAssertTrue(vad.isCurrentlySpeaking)
+
+        // 4 silent frames (200ms hangover) complete utterance with all 4 onset frames + pre-roll
+        XCTAssertEqual(vad.processFrame(monoSamples: silence, sampleRate: rate), .speechContinuing)
+        XCTAssertEqual(vad.processFrame(monoSamples: silence, sampleRate: rate), .speechContinuing)
+        XCTAssertEqual(vad.processFrame(monoSamples: silence, sampleRate: rate), .speechContinuing)
+        let done = vad.processFrame(monoSamples: silence, sampleRate: rate)
+        guard case .utteranceComplete(let completed) = done else {
+            return XCTFail("Expected utteranceComplete, got \(done)")
+        }
+        // At least 4 onset + 4 hangover + pre-roll frames preserved
+        XCTAssertGreaterThanOrEqual(completed.count, frame50ms * 9)
+    }
+
+    func testTimeBasedSubFrameVADIsInvariantAcrossVPIO100msAndDirectHAL10msBuffers() {
+        let rate: Double = 16_000.0
+        func makeVAD() -> HysteresisVAD {
+            HysteresisVAD(
+                onsetThreshold: 0.0040,
+                releaseThreshold: 0.0020,
+                onsetFramesRequired: 3,
+                hangoverSeconds: 0.40,
+                maxUtteranceSeconds: 10.0,
+                analysisFrameSeconds: 0.020,
+                onsetDurationSeconds: 0.060,
+                preRollSeconds: 0.35,
+                adaptiveNoiseFloor: true
+            )
+        }
+
+        // Build realistic quiet desk-distance MacBook Pro mic recording:
+        // 0.6s ambient noise (~0.0007 RMS) + 1.0s quiet speech (0.0055 RMS) + 0.6s trailing silence
+        var waveform: [Float] = []
+        let ambientSamples = Int(rate * 0.6)
+        let speechSamples = Int(rate * 1.0)
+        let tailSamples = Int(rate * 0.6)
+        waveform.reserveCapacity(ambientSamples + speechSamples + tailSamples)
+        for i in 0..<ambientSamples {
+            waveform.append(Float(0.0009 * sin(Double(i) * 0.13)))
+        }
+        for i in 0..<speechSamples {
+            // Speech-like modulated amplitude (~0.0055 RMS, peak ~0.009 — below old 0.010 threshold!)
+            waveform.append(Float(0.0085 * sin(Double(i) * 0.09)))
+        }
+        for i in 0..<tailSamples {
+            waveform.append(Float(0.0007 * sin(Double(i) * 0.13)))
+        }
+
+        func run(chunkSize: Int) -> (startedCount: Int, utterances: [[Float]]) {
+            var vad = makeVAD()
+            // Edge cases: empty & invalid rate are safe no-ops
+            XCTAssertTrue(vad.processFrames(monoSamples: [], sampleRate: rate).isEmpty)
+            XCTAssertTrue(vad.processFrames(monoSamples: [0.1, 0.2], sampleRate: 0).isEmpty)
+
+            var started = 0
+            var utterances: [[Float]] = []
+            var idx = 0
+            while idx < waveform.count {
+                let end = min(idx + chunkSize, waveform.count)
+                let slice = Array(waveform[idx..<end])
+                for action in vad.processFrames(monoSamples: slice, sampleRate: rate) {
+                    switch action {
+                    case .speechStarted: started += 1
+                    case .utteranceComplete(let utt): utterances.append(utt)
+                    case .none, .speechContinuing: break
+                    }
+                }
+                idx = end
+            }
+            if let flushed = vad.flush() {
+                utterances.append(flushed)
+            }
+            return (started, utterances)
+        }
+
+        // Run identical quiet speech through BOTH VPIO (~102 ms = 1632 samples) and DirectHAL (~10.7 ms = 171 samples)
+        let vpioResult = run(chunkSize: 1632)
+        let halResult = run(chunkSize: 171)
+
+        XCTAssertEqual(vpioResult.startedCount, 1, "102 ms VPIO tap callbacks must trigger onset on quiet desk speech")
+        XCTAssertEqual(halResult.startedCount, 1, "10.7 ms DirectHAL callbacks must trigger onset on quiet desk speech")
+        XCTAssertEqual(vpioResult.utterances.count, 1)
+        XCTAssertEqual(halResult.utterances.count, 1)
+
+        // Captured lengths must match closely and preserve >= 300ms pre-roll + 1.0s speech + 0.4s hangover
+        let vpioDur = Double(vpioResult.utterances[0].count) / rate
+        let halDur = Double(halResult.utterances[0].count) / rate
+        XCTAssertEqual(vpioDur, halDur, accuracy: 0.05, "VPIO and DirectHAL must segment identical utterance durations")
+        XCTAssertGreaterThanOrEqual(vpioDur, 1.65, "Must preserve 350ms pre-roll + speech + hangover")
+
+        // Edge case: ambient noise + isolated 30 ms transient keyboard click MUST NOT trigger either chunk size
+        var clickWave = [Float](repeating: 0, count: Int(rate * 1.5))
+        for i in 0..<clickWave.count {
+            clickWave[i] = Float(0.0010 * sin(Double(i) * 0.17))
+        }
+        for i in 8_000..<(8_000 + 480) { // 30 ms click (< 60 ms onsetDurationSeconds)
+            clickWave[i] = 0.08
+        }
+        for chunkSize in [1632, 171] {
+            var vad = makeVAD()
+            var triggered = false
+            var idx = 0
+            while idx < clickWave.count {
+                let end = min(idx + chunkSize, clickWave.count)
+                let acts = vad.processFrames(monoSamples: Array(clickWave[idx..<end]), sampleRate: rate)
+                if acts.contains(where: { if case .speechStarted = $0 { return true }; if case .utteranceComplete = $0 { return true }; return false }) {
+                    triggered = true
+                }
+                idx = end
+            }
+            XCTAssertFalse(triggered, "30 ms click in ambient noise must NOT trigger VAD at chunkSize=\(chunkSize)")
+        }
+
+        // Edge case: adaptive noise floor rises above continuous background hum (0.004 RMS) without false-triggering
+        var humVAD = makeVAD()
+        let humFrame = [Float](repeating: 0.0035, count: 320) // 20 ms at 16 kHz, just under 0.0040 base onset
+        for _ in 0..<60 {
+            _ = humVAD.processFrames(monoSamples: humFrame, sampleRate: rate)
+        }
+        XCTAssertGreaterThan(humVAD.currentEffectiveOnsetThreshold, 0.006, "Adaptive noise floor must raise onset above steady hum")
+        XCTAssertLessThanOrEqual(humVAD.currentEffectiveOnsetThreshold, humVAD.maxAdaptiveOnsetThreshold)
+    }
+
+    func testLosslessAudioCaptureRingBufferSnapshotLiveMonoFloatSamplesEdgeCases() {
+        let ring = LosslessAudioCaptureRingBuffer(maxDurationSeconds: 2.0, maxQueuedUtterances: 4)
+        XCTAssertNil(ring.snapshotLiveMonoFloatSamples(), "Empty ring buffer must return nil")
+
+        // Float path + preserve vs clear
+        ring.appendFloats([0.1, -0.2, 0.3], sampleRate: 16_000)
+        let peeked = ring.snapshotLiveMonoFloatSamples(clearLiveBuffer: false)
+        XCTAssertEqual(peeked?.samples.count, 3)
+        XCTAssertEqual(peeked?.sampleRate, 16_000)
+
+        let cleared = ring.snapshotLiveMonoFloatSamples(clearLiveBuffer: true)
+        XCTAssertEqual(cleared?.samples.count, 3)
+        XCTAssertNil(ring.snapshotLiveMonoFloatSamples(), "Live buffer must be empty after clearLiveBuffer: true")
+
+        // Int16 path converts cleanly to normalized floats
+        let intRing = LosslessAudioCaptureRingBuffer(maxDurationSeconds: 2.0, maxQueuedUtterances: 4)
+        intRing.appendInt16([16384, -16384], sampleRate: 16_000)
+        let intSnap = intRing.snapshotLiveMonoFloatSamples(clearLiveBuffer: true)
+        XCTAssertEqual(intSnap?.samples.count, 2)
+        XCTAssertEqual(intSnap?.samples[0] ?? 0, 0.5, accuracy: 1e-4)
+        XCTAssertEqual(intSnap?.samples[1] ?? 0, -0.5, accuracy: 1e-4)
+    }
+}

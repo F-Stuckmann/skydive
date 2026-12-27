@@ -54,5 +54,10 @@ let package = Package(
             dependencies: ["SkydiveCore"],
             path: "Sources/SkydiveCLI"
         ),
+        .testTarget(
+            name: "SkydiveCoreTests",
+            dependencies: ["SkydiveCore"],
+            path: "Tests/SkydiveCoreTests"
+        ),
     ]
 )
