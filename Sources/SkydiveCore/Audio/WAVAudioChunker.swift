@@ -1,0 +1,1016 @@
+import AVFAudio
+import Foundation
+
+/// Deterministic, hysteresis-based Voice Activity Detector (VAD) and utterance chunker.
+/// Prevents single-frame keyboard clicks from falsely triggering barge-in while preserving
+/// natural mid-sentence thinking pauses via configurable silence hangover.
+///
+/// Supports both legacy callback-frame mode and canonical time-based sub-frame mode
+/// (`analysisFrameSeconds` + `onsetDurationSeconds` + `preRollSeconds` + `adaptiveNoiseFloor`),
+/// which guarantees identical speech onset/pre-roll behavior across macOS `AVAudioEngine.installTap`
+/// (~100 ms callbacks) and `DirectHALAudioInputCapture` (~10.7 ms callbacks).
+public struct HysteresisVAD: Sendable {
+    public enum VADAction: Sendable, Equatable {
+        case none
+        case speechStarted
+        case speechContinuing
+        case utteranceComplete([Float])
+    }
+
+    public let onsetThreshold: Float
+    public let releaseThreshold: Float
+    public let onsetFramesRequired: Int
+    public let hangoverSeconds: Double
+    public let maxUtteranceSeconds: Double
+    public let analysisFrameSeconds: Double?
+    public let onsetDurationSeconds: Double?
+    public let preRollSeconds: Double?
+    public let adaptiveNoiseFloor: Bool
+    public let maxAdaptiveOnsetThreshold: Float
+    public let maxAdaptiveReleaseThreshold: Float
+
+    private var consecutiveOnsetFrames: Int = 0
+    private var onsetAccumulatedSeconds: Double = 0
+    private var isSpeaking: Bool = false
+    private var silenceDuration: Double = 0
+    private var accumulatedDuration: Double = 0
+    private var preRollFrames: [[Float]] = []
+    private var preRollSamples: [Float] = []
+    private var pendingSubFrameSamples: [Float] = []
+    private var speechBuffer: [Float] = []
+    private var estimatedNoiseFloor: Float = 0.0005
+    private var noiseFloorWarmupFrames: Int = 0
+    private var activeSpeechPeakRMS: Float = 0
+
+    public init(
+        onsetThreshold: Float = 0.008,
+        releaseThreshold: Float = 0.004,
+        onsetFramesRequired: Int = 2,
+        hangoverSeconds: Double = 0.65,
+        maxUtteranceSeconds: Double = 12.0,
+        analysisFrameSeconds: Double? = nil,
+        onsetDurationSeconds: Double? = nil,
+        preRollSeconds: Double? = nil,
+        adaptiveNoiseFloor: Bool = false,
+        maxAdaptiveOnsetThreshold: Float = 0.025,
+        maxAdaptiveReleaseThreshold: Float = 0.015
+    ) {
+        self.onsetThreshold = max(0, onsetThreshold)
+        self.releaseThreshold = max(0, min(releaseThreshold, onsetThreshold))
+        self.onsetFramesRequired = max(1, onsetFramesRequired)
+        self.hangoverSeconds = max(0.05, hangoverSeconds)
+        self.maxUtteranceSeconds = max(1.0, maxUtteranceSeconds)
+        self.analysisFrameSeconds = analysisFrameSeconds.map { max(0.005, $0) }
+        self.onsetDurationSeconds = onsetDurationSeconds.map { max(0.01, $0) }
+        self.preRollSeconds = preRollSeconds.map { max(0.0, $0) }
+        self.adaptiveNoiseFloor = adaptiveNoiseFloor
+        self.maxAdaptiveOnsetThreshold = max(self.onsetThreshold, maxAdaptiveOnsetThreshold)
+        self.maxAdaptiveReleaseThreshold = max(self.releaseThreshold, maxAdaptiveReleaseThreshold)
+    }
+
+    public var isCurrentlySpeaking: Bool { isSpeaking }
+
+    /// Effective onset RMS threshold (incorporating adaptive ambient noise floor when enabled).
+    public var currentEffectiveOnsetThreshold: Float {
+        guard adaptiveNoiseFloor else { return onsetThreshold }
+        return min(maxAdaptiveOnsetThreshold, max(onsetThreshold, estimatedNoiseFloor * 2.5))
+    }
+
+    /// Effective release RMS threshold (incorporating adaptive ambient noise floor and peak-relative
+    /// release during louder speech so ambient room noise cannot trap VAD open after speech ends).
+    public var currentEffectiveReleaseThreshold: Float {
+        guard adaptiveNoiseFloor else { return releaseThreshold }
+        let noiseBased = max(releaseThreshold, estimatedNoiseFloor * 1.5)
+        let peakBased: Float = (activeSpeechPeakRMS >= onsetThreshold * 2.0)
+            ? min(maxAdaptiveReleaseThreshold, activeSpeechPeakRMS * 0.20)
+            : 0
+        return min(maxAdaptiveReleaseThreshold, max(noiseBased, peakBased))
+    }
+
+    /// Processes an arbitrarily sized incoming audio buffer and returns all VAD transitions emitted.
+    /// When `analysisFrameSeconds` is configured, incoming chunks (e.g. 10.7 ms DirectHAL or 102 ms
+    /// VPIO `installTap`) are evaluated in uniform time-based sub-frames for complete frame-size invariance.
+    public mutating func processFrames(monoSamples: [Float], sampleRate: Double) -> [VADAction] {
+        guard !monoSamples.isEmpty, sampleRate.isFinite, sampleRate > 0 else { return [] }
+
+        guard let subFrameSec = analysisFrameSeconds else {
+            let action = processSingleUnit(monoSamples: monoSamples, sampleRate: sampleRate)
+            return action == .none ? [] : [action]
+        }
+
+        let subFrameCount = max(1, Int((sampleRate * subFrameSec).rounded()))
+        pendingSubFrameSamples.append(contentsOf: monoSamples)
+        var actions: [VADAction] = []
+        var offset = 0
+        while offset + subFrameCount <= pendingSubFrameSamples.count {
+            let slice = Array(pendingSubFrameSamples[offset..<(offset + subFrameCount)])
+            offset += subFrameCount
+            let action = processSingleUnit(monoSamples: slice, sampleRate: sampleRate)
+            if action != .none {
+                actions.append(action)
+            }
+        }
+        if offset > 0 {
+            pendingSubFrameSamples.removeFirst(offset)
+        }
+        return actions
+    }
+
+    public mutating func processFrame(monoSamples: [Float], sampleRate: Double) -> VADAction {
+        guard !monoSamples.isEmpty, sampleRate.isFinite, sampleRate > 0 else { return .none }
+        guard analysisFrameSeconds != nil else {
+            return processSingleUnit(monoSamples: monoSamples, sampleRate: sampleRate)
+        }
+
+        let actions = processFrames(monoSamples: monoSamples, sampleRate: sampleRate)
+        // Prioritize utterance completion, then onset transition, then continuing.
+        for action in actions {
+            if case .utteranceComplete = action {
+                return action
+            }
+        }
+        if actions.contains(.speechStarted) {
+            return .speechStarted
+        }
+        if actions.contains(.speechContinuing) {
+            return .speechContinuing
+        }
+        return .none
+    }
+
+    private mutating func processSingleUnit(monoSamples: [Float], sampleRate: Double) -> VADAction {
+        let frameDuration = Double(monoSamples.count) / sampleRate
+        let rms = Self.computeRMS(monoSamples)
+        let effOnset = currentEffectiveOnsetThreshold
+        let useTimePreRoll = (preRollSeconds != nil)
+        let maxPreRollFrames = max(2, onsetFramesRequired + 2)
+        let maxPreRollSampleCount = preRollSeconds.map { max(0, Int(($0 * sampleRate).rounded())) } ?? 0
+        let maxOnsetCarrySamples = onsetDurationSeconds.map { max(0, Int(($0 * sampleRate).rounded())) } ?? 0
+
+        if !isSpeaking {
+            if rms >= effOnset {
+                consecutiveOnsetFrames += 1
+                onsetAccumulatedSeconds += frameDuration
+                let triggered: Bool
+                if let requiredDuration = onsetDurationSeconds {
+                    triggered = (onsetAccumulatedSeconds + 1e-6) >= requiredDuration
+                } else {
+                    triggered = consecutiveOnsetFrames >= onsetFramesRequired
+                }
+
+                if triggered {
+                    isSpeaking = true
+                    silenceDuration = 0
+                    activeSpeechPeakRMS = rms
+                    speechBuffer.removeAll(keepingCapacity: true)
+                    if useTimePreRoll {
+                        speechBuffer.append(contentsOf: preRollSamples)
+                        preRollSamples.removeAll(keepingCapacity: true)
+                    } else {
+                        for frame in preRollFrames {
+                            speechBuffer.append(contentsOf: frame)
+                        }
+                        preRollFrames.removeAll(keepingCapacity: true)
+                    }
+                    speechBuffer.append(contentsOf: monoSamples)
+                    accumulatedDuration = Double(speechBuffer.count) / sampleRate
+                    return .speechStarted
+                } else {
+                    if useTimePreRoll {
+                        preRollSamples.append(contentsOf: monoSamples)
+                        let cap = maxPreRollSampleCount + maxOnsetCarrySamples + monoSamples.count
+                        if cap > 0 && preRollSamples.count > cap {
+                            preRollSamples.removeFirst(preRollSamples.count - cap)
+                        }
+                    } else {
+                        preRollFrames.append(monoSamples)
+                        if preRollFrames.count > maxPreRollFrames {
+                            preRollFrames.removeFirst(preRollFrames.count - maxPreRollFrames)
+                        }
+                    }
+                    return .none
+                }
+            } else {
+                consecutiveOnsetFrames = 0
+                onsetAccumulatedSeconds = 0
+                if adaptiveNoiseFloor {
+                    let clampedSample = min(rms, 0.01)
+                    // Converge quickly during the first ~300 ms of quiet audio so real room/fan noise
+                    // is learned immediately instead of triggering false onset on ambient background.
+                    let alpha: Float = noiseFloorWarmupFrames < 15 ? 0.25 : 0.05
+                    estimatedNoiseFloor = estimatedNoiseFloor * (1.0 - alpha) + clampedSample * alpha
+                    noiseFloorWarmupFrames += 1
+                }
+                if useTimePreRoll {
+                    if maxPreRollSampleCount > 0 {
+                        preRollSamples.append(contentsOf: monoSamples)
+                        if preRollSamples.count > maxPreRollSampleCount {
+                            preRollSamples.removeFirst(preRollSamples.count - maxPreRollSampleCount)
+                        }
+                    }
+                } else {
+                    preRollFrames.append(monoSamples)
+                    if preRollFrames.count > maxPreRollFrames {
+                        preRollFrames.removeFirst(preRollFrames.count - maxPreRollFrames)
+                    }
+                }
+                return .none
+            }
+        }
+
+        // Currently in active speech
+        speechBuffer.append(contentsOf: monoSamples)
+        accumulatedDuration += frameDuration
+        activeSpeechPeakRMS = max(rms, activeSpeechPeakRMS * 0.998)
+
+        let dynamicEffRelease = currentEffectiveReleaseThreshold
+        if rms >= dynamicEffRelease {
+            silenceDuration = 0
+        } else {
+            silenceDuration += frameDuration
+        }
+
+        if silenceDuration >= hangoverSeconds || accumulatedDuration >= maxUtteranceSeconds {
+            let completed = speechBuffer
+            resetSpeechSegmentOnly()
+            return .utteranceComplete(completed)
+        }
+
+        return .speechContinuing
+    }
+
+    /// Flushes any buffered speech immediately (e.g., when hotkey is toggled off).
+    public mutating func flush() -> [Float]? {
+        if isSpeaking && !pendingSubFrameSamples.isEmpty {
+            speechBuffer.append(contentsOf: pendingSubFrameSamples)
+            pendingSubFrameSamples.removeAll(keepingCapacity: false)
+        }
+        guard !speechBuffer.isEmpty else {
+            reset()
+            return nil
+        }
+        let completed = speechBuffer
+        reset()
+        return completed
+    }
+
+    /// Resets active utterance state after emitting a completed segment while preserving
+    /// learned ambient noise floor and any partial sub-frame remainder.
+    private mutating func resetSpeechSegmentOnly() {
+        consecutiveOnsetFrames = 0
+        onsetAccumulatedSeconds = 0
+        isSpeaking = false
+        silenceDuration = 0
+        accumulatedDuration = 0
+        activeSpeechPeakRMS = 0
+        preRollFrames.removeAll(keepingCapacity: false)
+        preRollSamples.removeAll(keepingCapacity: false)
+        speechBuffer.removeAll(keepingCapacity: false)
+    }
+
+    public mutating func reset() {
+        consecutiveOnsetFrames = 0
+        onsetAccumulatedSeconds = 0
+        isSpeaking = false
+        silenceDuration = 0
+        accumulatedDuration = 0
+        activeSpeechPeakRMS = 0
+        preRollFrames.removeAll(keepingCapacity: false)
+        preRollSamples.removeAll(keepingCapacity: false)
+        pendingSubFrameSamples.removeAll(keepingCapacity: false)
+        speechBuffer.removeAll(keepingCapacity: false)
+        estimatedNoiseFloor = 0.0005
+        noiseFloorWarmupFrames = 0
+        activeSpeechPeakRMS = 0
+    }
+
+    public static func computeRMS(_ samples: [Float]) -> Float {
+        guard !samples.isEmpty else { return 0 }
+        var sumSquares: Float = 0
+        for s in samples {
+            sumSquares += s * s
+        }
+        return sqrt(sumSquares / Float(samples.count))
+    }
+
+    public static func extractMonoFloatSamples(from buffer: AVAudioPCMBuffer) -> [Float] {
+        guard let channelData = buffer.floatChannelData else { return [] }
+        let frameCount = Int(buffer.frameLength)
+        guard frameCount > 0 else { return [] }
+        let channelCount = Int(buffer.format.channelCount)
+        if channelCount <= 1 {
+            return Array(UnsafeBufferPointer(start: channelData[0], count: frameCount))
+        }
+        var mono = [Float](repeating: 0, count: frameCount)
+        let invChannels = 1.0 / Float(channelCount)
+        for ch in 0..<channelCount {
+            let ptr = channelData[ch]
+            for i in 0..<frameCount {
+                mono[i] += ptr[i] * invChannels
+            }
+        }
+        return mono
+    }
+}
+
+/// Deterministic full-utterance audio buffer for hotkey-delimited manual toggle dictation.
+/// Captures all mono audio from start-hotkey to stop-hotkey without premature mid-thought VAD cutoffs
+/// or dropping quiet voices, while rejecting pure digital silence and enforcing a memory safety cap.
+public struct ManualUtteranceRecorder: Sendable {
+    public let silencePeakFloor: Float
+    public let maxDurationSeconds: Double
+
+    private var samples: [Float] = []
+    private var peakAmplitude: Float = 0
+    private var accumulatedDuration: Double = 0
+
+    public init(
+        silencePeakFloor: Float = 0.0015,
+        maxDurationSeconds: Double = 120.0
+    ) {
+        self.silencePeakFloor = max(0, silencePeakFloor)
+        self.maxDurationSeconds = max(1.0, maxDurationSeconds)
+    }
+
+    public var isEmpty: Bool { samples.isEmpty }
+    public var durationSeconds: Double { accumulatedDuration }
+    public var maxAmplitude: Float { peakAmplitude }
+    public var hasAudibleSignal: Bool { peakAmplitude >= silencePeakFloor && !samples.isEmpty }
+
+    /// Appends mono samples while within `maxDurationSeconds`. Returns true when new audio was recorded.
+    @discardableResult
+    public mutating func append(monoSamples: [Float], sampleRate: Double) -> Bool {
+        guard !monoSamples.isEmpty, sampleRate > 0 else { return false }
+        let remainingSeconds = maxDurationSeconds - accumulatedDuration
+        guard remainingSeconds > 0 else { return false }
+
+        let maxAllowedSamples = max(1, Int((remainingSeconds * sampleRate).rounded(.down)))
+        let sliceCount = min(monoSamples.count, maxAllowedSamples)
+        let slice = monoSamples.prefix(sliceCount)
+
+        for s in slice {
+            let a = abs(s)
+            if a > peakAmplitude { peakAmplitude = a }
+        }
+        samples.append(contentsOf: slice)
+        accumulatedDuration += Double(sliceCount) / sampleRate
+        return true
+    }
+
+    /// Flushes and resets the buffer. Returns `nil` if empty or pure digital silence below `silencePeakFloor`.
+    public mutating func flush() -> [Float]? {
+        defer { reset() }
+        guard !samples.isEmpty, peakAmplitude >= silencePeakFloor else {
+            return nil
+        }
+        return samples
+    }
+
+    public mutating func reset() {
+        samples.removeAll(keepingCapacity: false)
+        peakAmplitude = 0
+        accumulatedDuration = 0
+    }
+}
+
+/// Shared voice-processing DSP utilities matching the Codex / Command Code local talk pipeline:
+/// - RMS normalization (`target_rms_dbfs = -20`, `max_gain = 4`, `ceiling = 0.98`) from `vad_recorder.py`
+/// - Digital-silence hallucination guard (`max(abs) >= 1e-4`) from `whisper_stt.py`
+/// - 6 ms onset/offset WAV fade-in/out anti-pop ramp from `tts_backends.sh`
+/// - ~180-character sentence/paragraph chunking for low-latency streaming Supertonic playback
+public enum AudioSignalProcessor {
+    public static func hasAudiblePeak(_ samples: [Float], minPeak: Float = 1e-4) -> Bool {
+        guard !samples.isEmpty else { return false }
+        var peak: Float = 0
+        for s in samples {
+            guard s.isFinite else { continue }
+            let a = abs(s)
+            if a > peak { peak = a }
+        }
+        return peak >= minPeak
+    }
+
+    /// Rejects isolated transient clicks, keystrokes, or breaths that have a brief amplitude spike
+    /// without sustained vocal energy, while retaining short real spoken words (e.g. "Yes", "Do it").
+    public static func hasSustainedSpeech(
+        _ samples: [Float],
+        sampleRate: Double = 16_000.0,
+        minActiveSeconds: Double = 0.16,
+        frameRMSFloor: Float = 0.006,
+        minPeak: Float = 0.004
+    ) -> Bool {
+        guard !samples.isEmpty, sampleRate.isFinite, sampleRate > 0 else { return false }
+        guard hasAudiblePeak(samples, minPeak: minPeak) else { return false }
+
+        let windowSamples = max(1, Int((sampleRate * 0.020).rounded()))
+        let minActiveFrames = max(1, Int((minActiveSeconds / 0.020).rounded(.up)))
+        var activeFrames = 0
+        var idx = 0
+        while idx < samples.count {
+            let end = min(idx + windowSamples, samples.count)
+            let count = end - idx
+            var sumSq: Float = 0
+            for i in idx..<end {
+                let s = samples[i]
+                if s.isFinite { sumSq += s * s }
+            }
+            let rms = sqrt(sumSq / Float(count))
+            if rms >= frameRMSFloor {
+                activeFrames += 1
+                if activeFrames >= minActiveFrames {
+                    return true
+                }
+            }
+            idx = end
+        }
+        return false
+    }
+
+    public static func normalizeRMS(
+        _ samples: [Float],
+        targetRMSdBFS: Float = -20.0,
+        maxGain: Float = 4.0,
+        ceiling: Float = 0.98
+    ) -> [Float] {
+        guard !samples.isEmpty else { return [] }
+        var sumSq: Double = 0
+        for s in samples {
+            let d = Double(s)
+            sumSq += d * d
+        }
+        let rms = sqrt(sumSq / Double(samples.count))
+        guard rms.isFinite, rms >= 1e-10 else {
+            return samples
+        }
+        let target = pow(10.0, Double(targetRMSdBFS) / 20.0)
+        let gain = Float(min(Double(maxGain), target / rms))
+        let limit = abs(ceiling)
+        return samples.map { max(-limit, min(limit, $0 * gain)) }
+    }
+
+    /// Applies a short linear fade-in/fade-out ramp in place to PCM16 little-endian WAV bytes
+    /// to eliminate onset/offset clicks on neural TTS chunks (e.g., Supertonic 3).
+    public static func applyFadeEdgesPCM16WAV(_ wavData: Data, fadeMs: Double = 6.0) -> Data {
+        guard fadeMs > 0, wavData.count >= 44 else { return wavData }
+        guard String(data: wavData.subdata(in: 0..<4), encoding: .ascii) == "RIFF",
+              String(data: wavData.subdata(in: 8..<12), encoding: .ascii) == "WAVE"
+        else {
+            return wavData
+        }
+
+        // Parse fmt & data subchunks cleanly (handles non-44-byte extended RIFF headers too).
+        var offset = 12
+        var channels = 1
+        var sampleRate = 16_000
+        var bitsPerSample = 16
+        var audioFormat = 1
+        var dataOffset: Int?
+        var dataSize = 0
+
+        while offset + 8 <= wavData.count {
+            let id = String(data: wavData.subdata(in: offset..<(offset + 4)), encoding: .ascii) ?? ""
+            let chunkSize = Int(wavData.subdata(in: (offset + 4)..<(offset + 8)).withUnsafeBytes {
+                $0.load(as: UInt32.self).littleEndian
+            })
+            let bodyStart = offset + 8
+            guard bodyStart + chunkSize <= wavData.count else { break }
+
+            if id == "fmt ", chunkSize >= 16 {
+                audioFormat = Int(wavData.subdata(in: bodyStart..<(bodyStart + 2)).withUnsafeBytes { $0.load(as: UInt16.self).littleEndian })
+                channels = max(1, Int(wavData.subdata(in: (bodyStart + 2)..<(bodyStart + 4)).withUnsafeBytes { $0.load(as: UInt16.self).littleEndian }))
+                sampleRate = max(1, Int(wavData.subdata(in: (bodyStart + 4)..<(bodyStart + 8)).withUnsafeBytes { $0.load(as: UInt32.self).littleEndian }))
+                bitsPerSample = Int(wavData.subdata(in: (bodyStart + 14)..<(bodyStart + 16)).withUnsafeBytes { $0.load(as: UInt16.self).littleEndian })
+            } else if id == "data" {
+                dataOffset = bodyStart
+                dataSize = chunkSize
+                break
+            }
+
+            offset = bodyStart + chunkSize + (chunkSize & 1)
+        }
+
+        guard audioFormat == 1, bitsPerSample == 16, let pcmStart = dataOffset, dataSize >= 4 else {
+            return wavData
+        }
+
+        let totalSamples = dataSize / 2
+        let fadeSamples = Int(Double(sampleRate) * fadeMs / 1000.0) * channels
+        guard fadeSamples > 0, totalSamples > fadeSamples * 2 else {
+            return wavData
+        }
+
+        var out = wavData
+        out.withUnsafeMutableBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            let pcmPtr = base.advanced(by: pcmStart).assumingMemoryBound(to: Int16.self)
+            for i in 0..<fadeSamples {
+                let g = Double(i) / Double(fadeSamples)
+                let head = Int16(clamping: Int((Double(Int16(littleEndian: pcmPtr[i])) * g).rounded()))
+                let tailIdx = totalSamples - 1 - i
+                let tail = Int16(clamping: Int((Double(Int16(littleEndian: pcmPtr[tailIdx])) * g).rounded()))
+                pcmPtr[i] = head.littleEndian
+                pcmPtr[tailIdx] = tail.littleEndian
+            }
+        }
+        return out
+    }
+
+    /// Splits spoken replies into roughly `maxCharacters` (~180 char) sentence/paragraph chunks
+    /// so playback starts immediately on the first chunk while the next chunk synthesizes in parallel.
+    public static func splitForSpokenChunks(_ text: String, maxCharacters: Int = 180) -> [String] {
+        let normalized = text
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else { return [] }
+        let limit = max(40, maxCharacters)
+        if normalized.count <= limit {
+            return [normalized]
+        }
+
+        // Split on sentence punctuation boundaries first.
+        var sentences: [String] = []
+        var current = ""
+        for ch in normalized {
+            current.append(ch)
+            if ch == "." || ch == "!" || ch == "?" {
+                let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { sentences.append(trimmed) }
+                current = ""
+            }
+        }
+        let remainder = current.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !remainder.isEmpty { sentences.append(remainder) }
+
+        var chunks: [String] = []
+        var buffer = ""
+        for sentence in sentences {
+            if sentence.count > limit {
+                if !buffer.isEmpty {
+                    chunks.append(buffer)
+                    buffer = ""
+                }
+                // Word-wrap overly long single sentence.
+                var wordBuf = ""
+                for word in sentence.split(separator: " ") {
+                    let w = String(word)
+                    if wordBuf.isEmpty {
+                        wordBuf = w
+                    } else if wordBuf.count + 1 + w.count <= limit {
+                        wordBuf += " " + w
+                    } else {
+                        chunks.append(wordBuf)
+                        wordBuf = w
+                    }
+                }
+                if !wordBuf.isEmpty { chunks.append(wordBuf) }
+                continue
+            }
+
+            if buffer.isEmpty {
+                buffer = sentence
+            } else if buffer.count + 1 + sentence.count <= limit {
+                buffer += " " + sentence
+            } else {
+                chunks.append(buffer)
+                buffer = sentence
+            }
+        }
+        if !buffer.isEmpty {
+            chunks.append(buffer)
+        }
+        return chunks
+    }
+}
+
+/// Pure Swift 16 kHz Mono Int16 RIFF/WAVE encoder for local Whisper HTTP and CLI engines.
+public enum PCM16WAVEncoder {
+    public static let targetSampleRate: Double = 16_000.0
+
+    public static func resampleTo16kHzMono(samples: [Float], sourceSampleRate: Double) -> [Float] {
+        guard !samples.isEmpty, sourceSampleRate > 0 else { return [] }
+        if abs(sourceSampleRate - targetSampleRate) <= 1.0 {
+            return samples
+        }
+        let ratio = sourceSampleRate / targetSampleRate
+        let outputCount = max(1, Int((Double(samples.count) / ratio).rounded(.down)))
+        var output = [Float](repeating: 0, count: outputCount)
+        for i in 0..<outputCount {
+            let srcPos = Double(i) * ratio
+            let idx0 = min(Int(srcPos), samples.count - 1)
+            let idx1 = min(idx0 + 1, samples.count - 1)
+            let frac = Float(srcPos - Double(idx0))
+            output[i] = samples[idx0] * (1.0 - frac) + samples[idx1] * frac
+        }
+        return output
+    }
+
+    public static func encode16kHzMonoWAV(samples: [Float], sourceSampleRate: Double = 16_000.0) -> Data {
+        let mono16k = resampleTo16kHzMono(samples: samples, sourceSampleRate: sourceSampleRate)
+        let numChannels: UInt16 = 1
+        let sampleRate: UInt32 = 16_000
+        let bitsPerSample: UInt16 = 16
+        let byteRate: UInt32 = sampleRate * UInt32(numChannels) * UInt32(bitsPerSample / 8)
+        let blockAlign: UInt16 = numChannels * (bitsPerSample / 8)
+        let dataSize: UInt32 = UInt32(mono16k.count * MemoryLayout<Int16>.size)
+        let riffChunkSize: UInt32 = 36 + dataSize
+
+        var data = Data(capacity: 44 + Int(dataSize))
+
+        func appendASCII(_ str: String) {
+            data.append(contentsOf: str.utf8)
+        }
+        func appendLE<T: FixedWidthInteger>(_ value: T) {
+            var le = value.littleEndian
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        }
+
+        // RIFF header
+        appendASCII("RIFF")
+        appendLE(riffChunkSize)
+        appendASCII("WAVE")
+
+        // fmt subchunk
+        appendASCII("fmt ")
+        appendLE(UInt32(16)) // PCM subchunk size
+        appendLE(UInt16(1))  // AudioFormat = 1 (PCM)
+        appendLE(numChannels)
+        appendLE(sampleRate)
+        appendLE(byteRate)
+        appendLE(blockAlign)
+        appendLE(bitsPerSample)
+
+        // data subchunk
+        appendASCII("data")
+        appendLE(dataSize)
+
+        for sample in mono16k {
+            let clamped = max(-1.0, min(1.0, sample))
+            let scaled = Int16((clamped * 32767.0).rounded())
+            appendLE(scaled)
+        }
+
+        return data
+    }
+
+    /// Bit-exact PCM16 RIFF/WAVE encoder for already-quantized Int16 mono samples (e.g. macOS
+    /// `SpeechAnalyzer.bestAvailableAudioFormat` at 16 kHz Int16). Avoids lossy Int16 -> Float -> Int16 drift.
+    public static func encodePCM16WAV(int16Samples: [Int16], sampleRate: Double = 16_000.0) -> Data {
+        let clampedRate = max(1_000.0, sampleRate.isFinite ? sampleRate : 16_000.0)
+        if abs(clampedRate - targetSampleRate) > 1.0 {
+            let floats = int16Samples.map { Float($0) / 32768.0 }
+            return encode16kHzMonoWAV(samples: floats, sourceSampleRate: clampedRate)
+        }
+        let numChannels: UInt16 = 1
+        let rateU32: UInt32 = 16_000
+        let bitsPerSample: UInt16 = 16
+        let byteRate: UInt32 = rateU32 * UInt32(numChannels) * UInt32(bitsPerSample / 8)
+        let blockAlign: UInt16 = numChannels * (bitsPerSample / 8)
+        let dataSize: UInt32 = UInt32(int16Samples.count * MemoryLayout<Int16>.size)
+        let riffChunkSize: UInt32 = 36 + dataSize
+
+        var data = Data(capacity: 44 + Int(dataSize))
+
+        func appendASCII(_ str: String) {
+            data.append(contentsOf: str.utf8)
+        }
+        func appendLE<T: FixedWidthInteger>(_ value: T) {
+            var le = value.littleEndian
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        }
+
+        appendASCII("RIFF")
+        appendLE(riffChunkSize)
+        appendASCII("WAVE")
+        appendASCII("fmt ")
+        appendLE(UInt32(16))
+        appendLE(UInt16(1))
+        appendLE(numChannels)
+        appendLE(rateU32)
+        appendLE(byteRate)
+        appendLE(blockAlign)
+        appendLE(bitsPerSample)
+        appendASCII("data")
+        appendLE(dataSize)
+
+        for sample in int16Samples {
+            appendLE(sample)
+        }
+
+        return data
+    }
+
+    /// Parses RIFF/WAVE `fmt ` + `data` chunks to compute exact audio duration in seconds.
+    /// Returns `nil` for empty, truncated, non-WAVE, or invalid-header data.
+    public static func wavDurationSeconds(data: Data) -> Double? {
+        guard data.count >= 44 else { return nil }
+        guard String(data: data.subdata(in: 0..<4), encoding: .ascii) == "RIFF",
+              String(data: data.subdata(in: 8..<12), encoding: .ascii) == "WAVE"
+        else {
+            return nil
+        }
+
+        var offset = 12
+        var byteRate: UInt32 = 0
+        var dataSize: UInt32?
+
+        while offset + 8 <= data.count {
+            let id = String(data: data.subdata(in: offset..<(offset + 4)), encoding: .ascii) ?? ""
+            let chunkSize = data.subdata(in: (offset + 4)..<(offset + 8)).withUnsafeBytes {
+                $0.load(as: UInt32.self).littleEndian
+            }
+            let bodyStart = offset + 8
+            guard bodyStart <= data.count else { break }
+
+            if id == "fmt ", chunkSize >= 16, bodyStart + 16 <= data.count {
+                let channels = data.subdata(in: (bodyStart + 2)..<(bodyStart + 4)).withUnsafeBytes {
+                    $0.load(as: UInt16.self).littleEndian
+                }
+                let sampleRate = data.subdata(in: (bodyStart + 4)..<(bodyStart + 8)).withUnsafeBytes {
+                    $0.load(as: UInt32.self).littleEndian
+                }
+                let headerByteRate = data.subdata(in: (bodyStart + 8)..<(bodyStart + 12)).withUnsafeBytes {
+                    $0.load(as: UInt32.self).littleEndian
+                }
+                let bitsPerSample = data.subdata(in: (bodyStart + 14)..<(bodyStart + 16)).withUnsafeBytes {
+                    $0.load(as: UInt16.self).littleEndian
+                }
+                if headerByteRate > 0 {
+                    byteRate = headerByteRate
+                } else if sampleRate > 0, channels > 0, bitsPerSample >= 8 {
+                    byteRate = sampleRate * UInt32(channels) * UInt32(bitsPerSample / 8)
+                }
+            } else if id == "data" {
+                let available = UInt32(max(0, data.count - bodyStart))
+                dataSize = min(chunkSize, available)
+                break
+            }
+
+            let step = Int(chunkSize) + (Int(chunkSize) & 1)
+            guard step >= 0, bodyStart + step <= data.count else { break }
+            offset = bodyStart + step
+        }
+
+        guard byteRate > 0, let pcmBytes = dataSize else { return nil }
+        return Double(pcmBytes) / Double(byteRate)
+    }
+}
+
+/// Thread-safe, strictly-FIFO synchronous audio ring buffer for lossless flight-recorder & flagging capture.
+/// Eliminates unstructured `Task {}` reordering races from CoreAudio tap callbacks, preserves bit-exact
+/// 16 kHz Int16 samples when available, and queues per-utterance WAV snapshots so rapid follow-up
+/// utterances never overwrite an in-flight interaction's audio.
+public final class LosslessAudioCaptureRingBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private let maxDurationSeconds: Double
+    private let maxQueuedUtterances: Int
+
+    private var liveInt16Samples: [Int16] = []
+    private var liveFloatSamples: [Float] = []
+    private var isCapturingInt16: Bool = true
+    private var sampleRate: Double = PCM16WAVEncoder.targetSampleRate
+
+    private var queuedUtteranceWAVs: [Data] = []
+    private var latestWAV: Data?
+
+    public init(maxDurationSeconds: Double = 60.0, maxQueuedUtterances: Int = 8) {
+        self.maxDurationSeconds = max(1.0, maxDurationSeconds)
+        self.maxQueuedUtterances = max(1, maxQueuedUtterances)
+    }
+
+    public func reset() {
+        lock.lock()
+        defer { lock.unlock() }
+        liveInt16Samples.removeAll(keepingCapacity: false)
+        liveFloatSamples.removeAll(keepingCapacity: false)
+        isCapturingInt16 = true
+        sampleRate = PCM16WAVEncoder.targetSampleRate
+        queuedUtteranceWAVs.removeAll(keepingCapacity: false)
+        latestWAV = nil
+    }
+
+    /// Synchronously appends mono audio from an `AVAudioPCMBuffer` in strict callback order.
+    public func append(buffer: AVAudioPCMBuffer) {
+        let frameCount = Int(buffer.frameLength)
+        let sr = buffer.format.sampleRate
+        guard frameCount > 0, sr.isFinite, sr > 0 else { return }
+
+        let channels = max(1, Int(buffer.format.channelCount))
+        let isInterleaved = buffer.format.isInterleaved
+
+        if let int16Ptr = buffer.int16ChannelData?[0] {
+            var chunk = [Int16]()
+            chunk.reserveCapacity(frameCount)
+            if isInterleaved && channels > 1 {
+                for i in 0..<frameCount {
+                    chunk.append(int16Ptr[i * channels])
+                }
+            } else {
+                chunk.append(contentsOf: UnsafeBufferPointer(start: int16Ptr, count: frameCount))
+            }
+            appendInt16(chunk, sampleRate: sr)
+            return
+        }
+
+        if let floatPtr = buffer.floatChannelData?[0] {
+            var chunk = [Float]()
+            chunk.reserveCapacity(frameCount)
+            if isInterleaved && channels > 1 {
+                for i in 0..<frameCount {
+                    chunk.append(floatPtr[i * channels])
+                }
+            } else {
+                chunk.append(contentsOf: UnsafeBufferPointer(start: floatPtr, count: frameCount))
+            }
+            appendFloats(chunk, sampleRate: sr)
+            return
+        }
+
+        if let int32Ptr = buffer.int32ChannelData?[0] {
+            var chunk = [Float]()
+            chunk.reserveCapacity(frameCount)
+            let scale = 1.0 / Float(Int32.max)
+            let stride = (isInterleaved && channels > 1) ? channels : 1
+            for i in 0..<frameCount {
+                chunk.append(Float(int32Ptr[i * stride]) * scale)
+            }
+            appendFloats(chunk, sampleRate: sr)
+        }
+    }
+
+    public func appendInt16(_ samples: [Int16], sampleRate: Double) {
+        guard !samples.isEmpty, sampleRate.isFinite, sampleRate > 0 else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        self.sampleRate = sampleRate
+        if isCapturingInt16 {
+            liveInt16Samples.append(contentsOf: samples)
+            let maxSamples = max(16_000, Int((sampleRate * maxDurationSeconds).rounded(.up)))
+            if liveInt16Samples.count > maxSamples {
+                liveInt16Samples.removeFirst(liveInt16Samples.count - maxSamples)
+            }
+        } else {
+            liveFloatSamples.append(contentsOf: samples.map { Float($0) / 32768.0 })
+            let maxSamples = max(16_000, Int((sampleRate * maxDurationSeconds).rounded(.up)))
+            if liveFloatSamples.count > maxSamples {
+                liveFloatSamples.removeFirst(liveFloatSamples.count - maxSamples)
+            }
+        }
+    }
+
+    public func appendFloats(_ samples: [Float], sampleRate: Double) {
+        guard !samples.isEmpty, sampleRate.isFinite, sampleRate > 0 else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        self.sampleRate = sampleRate
+        if isCapturingInt16 {
+            if !liveInt16Samples.isEmpty {
+                liveFloatSamples = liveInt16Samples.map { Float($0) / 32768.0 }
+                liveInt16Samples.removeAll(keepingCapacity: false)
+            }
+            isCapturingInt16 = false
+        }
+        liveFloatSamples.append(contentsOf: samples)
+        let maxSamples = max(16_000, Int((sampleRate * maxDurationSeconds).rounded(.up)))
+        if liveFloatSamples.count > maxSamples {
+            liveFloatSamples.removeFirst(liveFloatSamples.count - maxSamples)
+        }
+    }
+
+    /// Returns any unflushed live audio samples as mono Float samples (optionally clearing the live buffer)
+    /// so `stopListening()` can recover short or quiet speech that did not trigger VAD onset before stop.
+    public func snapshotLiveMonoFloatSamples(clearLiveBuffer: Bool = false) -> (samples: [Float], sampleRate: Double)? {
+        lock.lock()
+        defer { lock.unlock() }
+        let sr = sampleRate
+        if isCapturingInt16 {
+            guard !liveInt16Samples.isEmpty else { return nil }
+            let floats = liveInt16Samples.map { Float($0) / 32768.0 }
+            if clearLiveBuffer {
+                liveInt16Samples.removeAll(keepingCapacity: true)
+            }
+            return (floats, sr)
+        } else {
+            guard !liveFloatSamples.isEmpty else { return nil }
+            let copy = liveFloatSamples
+            if clearLiveBuffer {
+                liveFloatSamples.removeAll(keepingCapacity: true)
+            }
+            return (copy, sr)
+        }
+    }
+
+    /// Snapshots accumulated live audio as a 16 kHz mono PCM16 WAV and queues it for the finalized utterance.
+    @discardableResult
+    public func snapshotCurrentUtteranceWAV(clearLiveBuffer: Bool = true) -> Data? {
+        lock.lock()
+        let wav: Data?
+        if isCapturingInt16 {
+            if liveInt16Samples.isEmpty {
+                wav = nil
+            } else {
+                let copy = liveInt16Samples
+                let sr = sampleRate
+                if clearLiveBuffer {
+                    liveInt16Samples.removeAll(keepingCapacity: true)
+                }
+                wav = PCM16WAVEncoder.encodePCM16WAV(int16Samples: copy, sampleRate: sr)
+            }
+        } else {
+            if liveFloatSamples.isEmpty {
+                wav = nil
+            } else {
+                let copy = liveFloatSamples
+                let sr = sampleRate
+                if clearLiveBuffer {
+                    liveFloatSamples.removeAll(keepingCapacity: true)
+                }
+                wav = PCM16WAVEncoder.encode16kHzMonoWAV(samples: copy, sourceSampleRate: sr)
+            }
+        }
+        if let wav {
+            latestWAV = wav
+            queuedUtteranceWAVs.append(wav)
+            if queuedUtteranceWAVs.count > maxQueuedUtterances {
+                queuedUtteranceWAVs.removeFirst(queuedUtteranceWAVs.count - maxQueuedUtterances)
+            }
+        }
+        lock.unlock()
+        return wav
+    }
+
+    /// Encodes and enqueues a specific segmented utterance directly (avoiding prepending
+    /// multi-second pre-speech silence from the live ring buffer) and clears the live buffer.
+    @discardableResult
+    public func recordUtteranceWAV(
+        samples: [Float],
+        sampleRate: Double = PCM16WAVEncoder.targetSampleRate,
+        clearLiveBuffer: Bool = true
+    ) -> Data? {
+        guard !samples.isEmpty, sampleRate.isFinite, sampleRate > 0 else { return nil }
+        let wav = PCM16WAVEncoder.encode16kHzMonoWAV(samples: samples, sourceSampleRate: sampleRate)
+        lock.lock()
+        if clearLiveBuffer {
+            liveInt16Samples.removeAll(keepingCapacity: true)
+            liveFloatSamples.removeAll(keepingCapacity: true)
+        }
+        latestWAV = wav
+        queuedUtteranceWAVs.append(wav)
+        if queuedUtteranceWAVs.count > maxQueuedUtterances {
+            queuedUtteranceWAVs.removeFirst(queuedUtteranceWAVs.count - maxQueuedUtterances)
+        }
+        lock.unlock()
+        return wav
+    }
+
+    /// Consumes the oldest finalized utterance WAV in strict FIFO order (falling back to `latestWAV` if empty).
+    public func consumeNextUtteranceWAV() -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        if !queuedUtteranceWAVs.isEmpty {
+            return queuedUtteranceWAVs.removeFirst()
+        }
+        return latestWAV
+    }
+
+    /// Returns the most recently snapshotted utterance WAV without dequeuing.
+    public func latestCapturedWAVData() -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        return latestWAV
+    }
+}
+
+/// Builds a concise developer-biased Whisper `initial_prompt` seeded with active workspace
+/// code symbols, CLI tools, and Antigravity terms so Whisper avoids mishearing jargon.
+public enum TechnicalVocabularyPromptBuilder {
+    private static let baselineDeveloperTerms: [String] = [
+        "Claude Code", "Codex", "Antigravity", "Skydive", "agy",
+        "FSM", "LoRA", "MLX", "Swift", "Package.swift", "JSONL",
+        "Whisper", "Terminal", "GitHub", "stdout",
+    ]
+
+    public static func buildInitialPrompt(contextualStrings: [String], maxCharacters: Int = 580) -> String {
+        var seen = Set<String>()
+        var merged: [String] = []
+
+        for term in baselineDeveloperTerms + contextualStrings {
+            let cleaned = term.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty else { continue }
+            if seen.insert(cleaned.lowercased()).inserted {
+                merged.append(cleaned)
+            }
+        }
+
+        let prefix = "Technical macOS developer dictation with CLI flags and code symbols: "
+        var result = prefix
+        for (index, term) in merged.enumerated() {
+            let separator = index == 0 ? "" : ", "
+            let candidate = result + separator + term
+            if candidate.count > maxCharacters {
+                break
+            }
+            result = candidate
+        }
+        return result
+    }
+}
