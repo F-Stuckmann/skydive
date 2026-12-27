@@ -12,6 +12,10 @@ let package = Package(
             targets: ["SkydiveCore"]
         ),
         .executable(
+            name: "skydive-app",
+            targets: ["SkydiveApp"]
+        ),
+        .executable(
             name: "skydive",
             targets: ["SkydiveCLI"]
         ),
@@ -32,6 +36,17 @@ let package = Package(
                 .linkedFramework("ApplicationServices"),
                 .linkedFramework("ScreenCaptureKit"),
                 .linkedFramework("Carbon"),
+            ]
+        ),
+        .executableTarget(
+            name: "SkydiveApp",
+            dependencies: ["SkydiveCore"],
+            path: "Sources/SkydiveApp",
+            linkerSettings: [
+                .linkedFramework("AppKit"),
+                .linkedFramework("SwiftUI"),
+                .linkedFramework("Carbon"),
+                .linkedFramework("IOKit"),
             ]
         ),
         .executableTarget(

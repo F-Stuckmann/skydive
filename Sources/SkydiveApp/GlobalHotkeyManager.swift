@@ -1,0 +1,604 @@
+import AppKit
+import ApplicationServices
+import Carbon.HIToolbox
+import Foundation
+import IOKit.hid
+import SkydiveCore
+
+/// Backwards-compatible alias for `SkydiveHotkeyTrigger`.
+public typealias SkydiveHotkeyAction = SkydiveHotkeyTrigger
+
+/// Events emitted while `GlobalHotkeyManager` is in live shortcut-recording mode.
+public enum HotkeyRecordingEvent: Sendable, Equatable {
+    case captured(RecordedHotkeyCapture)
+    case rejectedInvalidKey(String)
+    case cancelled
+}
+
+/// Registers system-wide macOS global hotkeys without requiring focus on Skydive:
+/// - Primary dictation toggle:
+///   - Default (`Fn + Space` on Apple keyboards) + user-configurable per-keyboard overrides
+///     (e.g. `Left Option + Space` on Razer Ornata Chroma `5426:542`).
+///   - Supports live click-to-record shortcut capture with automatic physical keyboard detection via `IOHIDManager`.
+/// - Secondary shortcuts (`⌥⇧Space`, `⌥⇧F`): registered via Carbon `RegisterEventHotKey`.
+@MainActor
+public final class GlobalHotkeyManager {
+    private static let signature: OSType = 0x534B5944 // 'SKYD'
+    private static let leftAltDeviceFlagMask: UInt64 = 0x00000020  // NX_DEVICELALTKEYMASK
+    private static let rightAltDeviceFlagMask: UInt64 = 0x00000040 // NX_DEVICERALTKEYMASK
+
+    public private(set) var isFnSpaceTapActive: Bool = false
+    public private(set) var isRecordingShortcut: Bool = false
+    public private(set) var attachedKeyboards: [AttachedKeyboardInfo] = []
+    public var onTapStatusChange: (@MainActor (Bool) -> Void)?
+    public var onAttachedKeyboardsChange: (@MainActor ([AttachedKeyboardInfo]) -> Void)?
+    /// Synchronous predicate queried by the `CGEventTap` callback on the main RunLoop to decide
+    /// whether bare `Escape` should be consumed to abort active voice/insertion or passed through
+    /// untouched to the focused application.
+    public var shouldInterceptEscapeAbort: (@MainActor () -> Bool)?
+
+    private var eventHandlerRef: EventHandlerRef?
+    private var hotKeyRefs: [EventHotKeyRef] = []
+    private var callback: (@MainActor (SkydiveHotkeyTrigger) -> Void)?
+    private var recordingCallback: (@MainActor (HotkeyRecordingEvent) -> Void)?
+    private var suppressedRecordingKeyCodes: Set<UInt16> = []
+
+    private var eventTap: CFMachPort?
+    private var runLoopSource: CFRunLoopSource?
+    private var hidManager: IOHIDManager?
+    private var recentKeyboardTracker = RecentKeyboardDeviceTracker(maxAgeSeconds: 0.25)
+    private var matcher = GlobalHotkeyEventMatcher(bindings: GlobalHotkeyEventMatcher.defaultBindings)
+    private var retryTimer: Timer?
+
+    public init() {}
+
+    public func registerDefaults(
+        configuration: SkydiveHotkeyConfiguration = .default,
+        onTrigger: @escaping @MainActor (SkydiveHotkeyTrigger) -> Void
+    ) {
+        unregisterAll()
+        self.callback = onTrigger
+        self.matcher = GlobalHotkeyEventMatcher(bindings: configuration.buildBindings())
+
+        installCarbonSecondaryHotkeys()
+        installHIDKeyboardObserver()
+        refreshAttachedKeyboards()
+        _ = installFnSpaceEventTap()
+
+        // If Accessibility permission is not yet granted at launch, automatically retry arming
+        // the Fn+Space CGEventTap every 2 seconds until permission is granted.
+        if !isFnSpaceTapActive {
+            startRetryTimer()
+        }
+    }
+
+    /// Hot-reloads the active hotkey bindings from `SkydiveHotkeyConfiguration` without restarting the tap.
+    public func applyConfiguration(_ configuration: SkydiveHotkeyConfiguration) {
+        matcher = GlobalHotkeyEventMatcher(bindings: configuration.buildBindings())
+    }
+
+    /// Enters live shortcut-recording mode: the next valid keypress is captured (with physical keyboard
+    /// auto-detection when not masked by a virtual HID driver) and swallowed without triggering dictation.
+    public func beginRecording(onEvent: @escaping @MainActor (HotkeyRecordingEvent) -> Void) {
+        cancelRecording(notify: false)
+        refreshAttachedKeyboards()
+        suppressedRecordingKeyCodes.removeAll()
+        recentKeyboardTracker.reset()
+        recordingCallback = onEvent
+        isRecordingShortcut = true
+    }
+
+    /// Exits live shortcut-recording mode without modifying bindings.
+    public func cancelRecording(notify: Bool = true) {
+        let cb = recordingCallback
+        recordingCallback = nil
+        isRecordingShortcut = false
+        if notify {
+            cb?(.cancelled)
+        }
+    }
+
+    /// Re-scans all physically attached HID keyboards (excluding Karabiner / iCUE virtual keyboards).
+    @discardableResult
+    public func refreshAttachedKeyboards() -> [AttachedKeyboardInfo] {
+        let discovered = Self.enumeratePhysicalKeyboards(using: hidManager)
+        if attachedKeyboards != discovered {
+            attachedKeyboards = discovered
+            onAttachedKeyboardsChange?(discovered)
+        }
+        return discovered
+    }
+
+    /// Attempts to install (or re-verify) the `Fn + Space` `CGEventTap`.
+    @discardableResult
+    public func ensureEventTapInstalled() -> Bool {
+        if hidManager == nil {
+            installHIDKeyboardObserver()
+        }
+        if let tap = eventTap {
+            if !CGEvent.tapIsEnabled(tap: tap) {
+                CGEvent.tapEnable(tap: tap, enable: true)
+            }
+            let enabled = CGEvent.tapIsEnabled(tap: tap)
+            updateTapActive(enabled)
+            if enabled {
+                stopRetryTimer()
+                return true
+            }
+            teardownEventTap()
+        }
+        let installed = installFnSpaceEventTap()
+        if installed {
+            stopRetryTimer()
+        }
+        return installed
+    }
+
+    public func unregisterAll() {
+        cancelRecording(notify: false)
+        stopRetryTimer()
+        teardownEventTap()
+        teardownHIDKeyboardObserver()
+
+        for ref in hotKeyRefs {
+            UnregisterEventHotKey(ref)
+        }
+        hotKeyRefs.removeAll()
+        if let handler = eventHandlerRef {
+            RemoveEventHandler(handler)
+            eventHandlerRef = nil
+        }
+    }
+
+    // MARK: - Non-Seized IOHID Keyboard Source Observer & Enumeration
+
+    private func installHIDKeyboardObserver() {
+        teardownHIDKeyboardObserver()
+
+        let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
+        let match: [String: Any] = [
+            kIOHIDDeviceUsagePageKey as String: kHIDPage_GenericDesktop,
+            kIOHIDDeviceUsageKey as String: kHIDUsage_GD_Keyboard,
+        ]
+        IOHIDManagerSetDeviceMatching(manager, match as CFDictionary)
+
+        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+        IOHIDManagerRegisterInputValueCallback(
+            manager,
+            { context, _, _, value in
+                guard let context else { return }
+                let mgr = Unmanaged<GlobalHotkeyManager>.fromOpaque(context).takeUnretainedValue()
+                mgr.handleHIDInputValue(value)
+            },
+            selfPtr
+        )
+        IOHIDManagerRegisterDeviceMatchingCallback(
+            manager,
+            { context, _, _, _ in
+                guard let context else { return }
+                let mgr = Unmanaged<GlobalHotkeyManager>.fromOpaque(context).takeUnretainedValue()
+                _ = mgr.refreshAttachedKeyboards()
+            },
+            selfPtr
+        )
+        IOHIDManagerRegisterDeviceRemovalCallback(
+            manager,
+            { context, _, _, _ in
+                guard let context else { return }
+                let mgr = Unmanaged<GlobalHotkeyManager>.fromOpaque(context).takeUnretainedValue()
+                _ = mgr.refreshAttachedKeyboards()
+            },
+            selfPtr
+        )
+        IOHIDManagerScheduleWithRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
+
+        let status = IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
+        if status == kIOReturnSuccess {
+            self.hidManager = manager
+        } else {
+            // Even if Input Monitoring isn't granted for live HID value callbacks, keep a non-open
+            // enumeration pass working via enumeratePhysicalKeyboards(using: nil).
+            IOHIDManagerRegisterInputValueCallback(manager, nil, nil)
+            IOHIDManagerRegisterDeviceMatchingCallback(manager, nil, nil)
+            IOHIDManagerRegisterDeviceRemovalCallback(manager, nil, nil)
+            IOHIDManagerUnscheduleFromRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
+        }
+    }
+
+    private func teardownHIDKeyboardObserver() {
+        if let manager = hidManager {
+            IOHIDManagerRegisterInputValueCallback(manager, nil, nil)
+            IOHIDManagerRegisterDeviceMatchingCallback(manager, nil, nil)
+            IOHIDManagerRegisterDeviceRemovalCallback(manager, nil, nil)
+            IOHIDManagerUnscheduleFromRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
+            IOHIDManagerClose(manager, IOOptionBits(kIOHIDOptionsTypeNone))
+            hidManager = nil
+        }
+        recentKeyboardTracker.reset()
+    }
+
+    private static func isVirtualKeyboardProduct(_ productName: String) -> Bool {
+        productName.localizedCaseInsensitiveContains("Karabiner")
+            || productName.localizedCaseInsensitiveContains("VirtualHID")
+    }
+
+    private static func extractKeyboardInfo(from device: IOHIDDevice) -> (info: AttachedKeyboardInfo, isVirtual: Bool)? {
+        let productName = (IOHIDDeviceGetProperty(device, kIOHIDProductKey as CFString) as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let isVirtual = isVirtualKeyboardProduct(productName)
+        let isBuiltIn = (IOHIDDeviceGetProperty(device, kIOHIDBuiltInKey as CFString) as? NSNumber)?.boolValue ?? false
+        let transport = (IOHIDDeviceGetProperty(device, kIOHIDTransportKey as CFString) as? String) ?? (isBuiltIn ? "Built-in" : "USB")
+
+        let rawVID = (IOHIDDeviceGetProperty(device, kIOHIDVendorIDKey as CFString) as? NSNumber)?.intValue
+        let rawPID = (IOHIDDeviceGetProperty(device, kIOHIDProductIDKey as CFString) as? NSNumber)?.intValue
+
+        let identifier: KeyboardDeviceIdentifier
+        let resolvedName: String
+        if isBuiltIn {
+            identifier = KeyboardDeviceIdentifier(
+                vendorID: rawVID ?? KeyboardDeviceIdentifier.appleInternalKeyboard.vendorID,
+                productID: rawPID ?? KeyboardDeviceIdentifier.appleInternalKeyboard.productID,
+                isBuiltIn: true
+            )
+            resolvedName = productName.isEmpty ? "Apple Internal Keyboard" : productName
+        } else {
+            guard let vid = rawVID, let pid = rawPID, vid > 0, pid > 0 else {
+                return nil
+            }
+            identifier = KeyboardDeviceIdentifier(vendorID: vid, productID: pid, isBuiltIn: false)
+            resolvedName = productName.isEmpty ? "USB Keyboard (\(vid):\(pid))" : productName
+        }
+
+        return (
+            AttachedKeyboardInfo(device: identifier, productName: resolvedName, transport: transport),
+            isVirtual
+        )
+    }
+
+    private static func enumeratePhysicalKeyboards(using existingManager: IOHIDManager?) -> [AttachedKeyboardInfo] {
+        let manager: IOHIDManager
+        if let existingManager {
+            manager = existingManager
+        } else {
+            manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
+            let match: [String: Any] = [
+                kIOHIDDeviceUsagePageKey as String: kHIDPage_GenericDesktop,
+                kIOHIDDeviceUsageKey as String: kHIDUsage_GD_Keyboard,
+            ]
+            IOHIDManagerSetDeviceMatching(manager, match as CFDictionary)
+        }
+
+        guard let deviceSet = IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice> else {
+            return []
+        }
+
+        var byKey: [String: AttachedKeyboardInfo] = [:]
+        for dev in deviceSet {
+            guard let extracted = extractKeyboardInfo(from: dev), !extracted.isVirtual else {
+                continue
+            }
+            byKey[extracted.info.id] = extracted.info
+        }
+
+        return byKey.values.sorted { lhs, rhs in
+            if lhs.isBuiltIn != rhs.isBuiltIn {
+                return !lhs.isBuiltIn // show attached external keyboards first
+            }
+            return lhs.productName.localizedCaseInsensitiveCompare(rhs.productName) == .orderedAscending
+        }
+    }
+
+    private func handleHIDInputValue(_ value: IOHIDValue) {
+        let element = IOHIDValueGetElement(value)
+        let usagePage = IOHIDElementGetUsagePage(element)
+        let usage = IOHIDElementGetUsage(element)
+        // Observe standard keyboard/keypad usages (0x04..0xE7) on press so we know which physical
+        // keyboard generated the current chord without interfering with any key delivery.
+        guard usagePage == UInt32(kHIDPage_KeyboardOrKeypad),
+              usage >= 0x04, usage <= 0xE7,
+              IOHIDValueGetIntegerValue(value) != 0
+        else {
+            return
+        }
+
+        let device = IOHIDElementGetDevice(element)
+        guard let extracted = Self.extractKeyboardInfo(from: device) else {
+            return
+        }
+
+        recentKeyboardTracker.recordKeyActivity(
+            device: extracted.info.device,
+            at: ProcessInfo.processInfo.systemUptime,
+            isVirtualKeyboard: extracted.isVirtual
+        )
+    }
+
+    // MARK: - Fn + Space & Device-Scoped CGEventTap
+
+    @discardableResult
+    private func installFnSpaceEventTap() -> Bool {
+        teardownEventTap()
+
+        let mask = (CGEventMask(1) << CGEventType.keyDown.rawValue)
+            | (CGEventMask(1) << CGEventType.keyUp.rawValue)
+
+        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+        guard let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: { _, type, event, userData -> Unmanaged<CGEvent>? in
+                guard let userData else {
+                    return Unmanaged.passUnretained(event)
+                }
+                let manager = Unmanaged<GlobalHotkeyManager>.fromOpaque(userData).takeUnretainedValue()
+                return manager.handleCGEvent(type: type, event: event)
+            },
+            userInfo: selfPtr
+        ) else {
+            updateTapActive(false)
+            return false
+        }
+
+        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+
+        self.eventTap = tap
+        self.runLoopSource = source
+        self.matcher.reset()
+        updateTapActive(true)
+        return true
+    }
+
+    private func teardownEventTap() {
+        if let source = runLoopSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            runLoopSource = nil
+        }
+        if let tap = eventTap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+            CFMachPortInvalidate(tap)
+            eventTap = nil
+        }
+        matcher.reset()
+        suppressedRecordingKeyCodes.removeAll()
+        updateTapActive(false)
+    }
+
+    private func handleCGEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            matcher.reset()
+            recentKeyboardTracker.reset()
+            suppressedRecordingKeyCodes.removeAll()
+            if let tap = eventTap {
+                CGEvent.tapEnable(tap: tap, enable: true)
+            }
+            return Unmanaged.passUnretained(event)
+        }
+
+        let kind: HotkeyKeyEventKind
+        switch type {
+        case .keyDown:
+            kind = .keyDown
+        case .keyUp:
+            kind = .keyUp
+        default:
+            return Unmanaged.passUnretained(event)
+        }
+
+        let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
+        let isAutorepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+        let modifiers = Self.convertModifiers(event.flags)
+        let optionSide = Self.extractOptionSide(event.flags)
+        let sourceDevice = recentKeyboardTracker.currentDevice(at: ProcessInfo.processInfo.systemUptime)
+
+        // Swallow orphaned keyUp from a just-recorded shortcut so it never leaks to the frontmost app.
+        if kind == .keyUp && suppressedRecordingKeyCodes.remove(keyCode) != nil {
+            return nil
+        }
+
+        if let recordHandler = recordingCallback {
+            return handleRecordingEvent(
+                keyCode: keyCode,
+                kind: kind,
+                modifiers: modifiers,
+                isAutorepeat: isAutorepeat,
+                sourceDevice: sourceDevice,
+                optionSide: optionSide,
+                handler: recordHandler
+            )
+        }
+
+        let isAbortActive = shouldInterceptEscapeAbort?() ?? false
+        let outcome = matcher.handleKeyEvent(
+            keyCode: keyCode,
+            kind: kind,
+            modifiers: modifiers,
+            isAutorepeat: isAutorepeat,
+            sourceDevice: sourceDevice,
+            optionSide: optionSide,
+            isAbortContextActive: isAbortActive
+        )
+
+        if let action = outcome.triggeredAction {
+            // Event tap source is attached to CFRunLoopGetMain(), so invoking dispatch directly avoids
+            // an extra MainActor Task hop before microphone capture starts (callback itself is non-blocking).
+            self.dispatch(action)
+        }
+
+        if outcome.shouldConsumeEvent {
+            return nil
+        }
+        return Unmanaged.passUnretained(event)
+    }
+
+    private func handleRecordingEvent(
+        keyCode: UInt16,
+        kind: HotkeyKeyEventKind,
+        modifiers: HotkeyModifiers,
+        isAutorepeat: Bool,
+        sourceDevice: KeyboardDeviceIdentifier?,
+        optionSide: HotkeyModifierSide?,
+        handler: @escaping @MainActor (HotkeyRecordingEvent) -> Void
+    ) -> Unmanaged<CGEvent>? {
+        guard kind == .keyDown else {
+            return nil
+        }
+        if isAutorepeat || HotkeyKeyCodeCatalog.modifierOnlyKeyCodes.contains(keyCode) {
+            return nil
+        }
+
+        suppressedRecordingKeyCodes.insert(keyCode)
+
+        if keyCode == HotkeyKeyCodeCatalog.escapeKeyCode && modifiers.isEmpty {
+            recordingCallback = nil
+            isRecordingShortcut = false
+            handler(.cancelled)
+            return nil
+        }
+
+        guard HotkeyKeyCodeCatalog.isValidHotkey(keyCode: keyCode, modifiers: modifiers) else {
+            handler(.rejectedInvalidKey("Use a modifier (Fn, Option, Ctrl, Cmd) + key, or a function key (F1–F20)."))
+            return nil
+        }
+
+        let chord = HotkeyChord(
+            keyCode: keyCode,
+            modifiers: modifiers,
+            displayName: HotkeyKeyCodeCatalog.formatChord(
+                keyCode: keyCode,
+                modifiers: modifiers,
+                optionSide: optionSide
+            )
+        )
+        let deviceName = sourceDevice.flatMap { dev in
+            attachedKeyboards.first(where: { $0.device == dev })?.productName
+        }
+
+        recordingCallback = nil
+        isRecordingShortcut = false
+        handler(
+            .captured(
+                RecordedHotkeyCapture(
+                    chord: chord,
+                    optionSide: modifiers.contains(.option) ? optionSide : nil,
+                    detectedDevice: sourceDevice,
+                    detectedDeviceName: deviceName
+                )
+            )
+        )
+        return nil
+    }
+
+    private static func convertModifiers(_ flags: CGEventFlags) -> HotkeyModifiers {
+        var result: HotkeyModifiers = []
+        if flags.contains(.maskSecondaryFn) { result.insert(.fn) }
+        if flags.contains(.maskCommand) { result.insert(.command) }
+        if flags.contains(.maskAlternate) { result.insert(.option) }
+        if flags.contains(.maskControl) { result.insert(.control) }
+        if flags.contains(.maskShift) { result.insert(.shift) }
+        return result
+    }
+
+    private static func extractOptionSide(_ flags: CGEventFlags) -> HotkeyModifierSide? {
+        guard flags.contains(.maskAlternate) else { return nil }
+        let raw = flags.rawValue
+        let hasLeft = (raw & leftAltDeviceFlagMask) != 0
+        let hasRight = (raw & rightAltDeviceFlagMask) != 0
+        switch (hasLeft, hasRight) {
+        case (true, false): return .left
+        case (false, true): return .right
+        case (true, true): return .both
+        case (false, false): return nil
+        }
+    }
+
+    private func startRetryTimer() {
+        stopRetryTimer()
+        retryTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if AXIsProcessTrusted() {
+                    _ = self.ensureEventTapInstalled()
+                }
+            }
+        }
+    }
+
+    private func stopRetryTimer() {
+        retryTimer?.invalidate()
+        retryTimer = nil
+    }
+
+    private func updateTapActive(_ active: Bool) {
+        if isFnSpaceTapActive != active {
+            isFnSpaceTapActive = active
+            onTapStatusChange?(active)
+        }
+    }
+
+    // MARK: - Carbon Secondary Hotkeys
+
+    private func installCarbonSecondaryHotkeys() {
+        var eventType = EventTypeSpec(
+            eventClass: OSType(kEventClassKeyboard),
+            eventKind: UInt32(kEventHotKeyPressed)
+        )
+
+        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+        InstallEventHandler(
+            GetApplicationEventTarget(),
+            { _, eventRef, userData -> OSStatus in
+                guard let userData, let eventRef else { return OSStatus(eventNotHandledErr) }
+                var hotKeyID = EventHotKeyID()
+                let status = GetEventParameter(
+                    eventRef,
+                    EventParamName(kEventParamDirectObject),
+                    EventParamType(typeEventHotKeyID),
+                    nil,
+                    MemoryLayout<EventHotKeyID>.size,
+                    nil,
+                    &hotKeyID
+                )
+                guard status == noErr, let action = SkydiveHotkeyTrigger(rawValue: hotKeyID.id) else {
+                    return OSStatus(eventNotHandledErr)
+                }
+                let manager = Unmanaged<GlobalHotkeyManager>.fromOpaque(userData).takeUnretainedValue()
+                Task { @MainActor in
+                    manager.dispatch(action)
+                }
+                return noErr
+            },
+            1,
+            &eventType,
+            selfPtr,
+            &eventHandlerRef
+        )
+
+        registerCarbonHotKey(
+            id: SkydiveHotkeyTrigger.toggleInteractionMode.rawValue,
+            keyCode: UInt32(kVK_Space),
+            modifiers: UInt32(optionKey | shiftKey)
+        )
+        registerCarbonHotKey(
+            id: SkydiveHotkeyTrigger.flagLastInteraction.rawValue,
+            keyCode: UInt32(kVK_ANSI_F),
+            modifiers: UInt32(optionKey | shiftKey)
+        )
+    }
+
+    private func registerCarbonHotKey(id: UInt32, keyCode: UInt32, modifiers: UInt32) {
+        let hotKeyID = EventHotKeyID(signature: Self.signature, id: id)
+        var ref: EventHotKeyRef?
+        let status = RegisterEventHotKey(keyCode, modifiers, hotKeyID, GetApplicationEventTarget(), 0, &ref)
+        if status == noErr, let ref {
+            hotKeyRefs.append(ref)
+        }
+    }
+
+    private func dispatch(_ action: SkydiveHotkeyTrigger) {
+        callback?(action)
+    }
+}

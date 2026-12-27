@@ -1,0 +1,426 @@
+import AppKit
+import ApplicationServices
+import AVFoundation
+import SkydiveCore
+import SwiftUI
+
+@main
+struct SkydiveMacApp: App {
+    @NSApplicationDelegateAdaptor(SkydiveAppDelegate.self) var appDelegate
+
+    var body: some Scene {
+        MenuBarExtra {
+            SkydiveMenuBarView(
+                viewModel: appDelegate.viewModel,
+                onToggleHUD: { appDelegate.toggleHUD() },
+                onOpenCuratorWindow: { interactionID in
+                    appDelegate.openCuratorWindow(selectingInteractionID: interactionID)
+                },
+                onPromptAccessibility: { appDelegate.promptAccessibilityPermission() },
+                onOpenAccessibilitySettings: { appDelegate.openPrivacySettings(anchor: "Privacy_Accessibility") },
+                onRequestMicrophone: { appDelegate.requestMicrophonePermission() },
+                onOpenMicrophoneSettings: { appDelegate.openPrivacySettings(anchor: "Privacy_Microphone") },
+                onStartHotkeyRecording: { target in
+                    appDelegate.startHotkeyRecording(for: target)
+                },
+                onCancelHotkeyRecording: { appDelegate.cancelHotkeyRecording() },
+                onAssignPendingCapture: { keyboard in
+                    appDelegate.assignPendingCapture(to: keyboard)
+                },
+                onRemoveKeyboardOverride: { device in
+                    appDelegate.removeKeyboardOverride(for: device)
+                },
+                onUpdateHotkeyOptions: { enablePerKeyboard, syncKarabiner in
+                    appDelegate.updateHotkeyOptions(
+                        enablePerKeyboard: enablePerKeyboard,
+                        syncKarabiner: syncKarabiner
+                    )
+                },
+                onResetAllHotkeys: { appDelegate.resetAllHotkeysToDefaults() },
+                onRefreshKeyboards: { appDelegate.refreshAttachedKeyboards() }
+            )
+        } label: {
+            SkydiveMenuBarLabel(viewModel: appDelegate.viewModel)
+        }
+        .menuBarExtraStyle(.window)
+    }
+}
+
+/// Live macOS Menu Bar status indicator reflecting idle, recording, transcribing, and setup states.
+private struct SkydiveMenuBarLabel: View {
+    @ObservedObject var viewModel: SkydiveViewModel
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: iconName)
+                .symbolRenderingMode(.hierarchical)
+            if let badge = shortBadge {
+                Text(badge)
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+            }
+        }
+        .help(tooltipText)
+    }
+
+    private var iconName: String {
+        if viewModel.state.isListening { return "record.circle.fill" }
+        if viewModel.state.isProcessing { return "ellipsis.circle.fill" }
+        if viewModel.state.isSpeaking { return "speaker.wave.2.fill" }
+        if !viewModel.accessibilityTrusted || !viewModel.hotkeyTapActive {
+            return "exclamationmark.triangle.fill"
+        }
+        return "waveform.circle"
+    }
+
+    private var shortBadge: String? {
+        if viewModel.state.isListening { return "REC" }
+        if viewModel.state.isProcessing { return "..." }
+        return nil
+    }
+
+    private var tooltipText: String {
+        let shortcut = viewModel.activeHotkeySummary
+        if viewModel.state.isListening { return "Skydive: Listening (press \(shortcut) to stop)" }
+        if viewModel.state.isProcessing { return "Skydive: \(viewModel.state.lastOverlayMessage)" }
+        if !viewModel.accessibilityTrusted || !viewModel.hotkeyTapActive {
+            return "Skydive: Grant Accessibility permission to enable \(shortcut) dictation"
+        }
+        return "Skydive: Ready (\(shortcut) to dictate)"
+    }
+}
+
+@MainActor
+final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
+    let highlightOverlay = WindowHighlightOverlayController()
+    let hotkeyManager = GlobalHotkeyManager()
+    let hotkeyConfigStore = HotkeyConfigurationStore()
+    lazy var viewModel: SkydiveViewModel = {
+        SkydiveViewModel(
+            orchestrator: SkydiveOrchestrator.makeDefault(
+                initialDeliveryMode: .directCursorDictation,
+                initialSpeechRefinementEnabled: false
+            ),
+            highlightOverlay: highlightOverlay
+        )
+    }()
+
+    private var hudPanel: NonActivatingHUDPanel?
+    private var curatorWindowController: FlaggedDatasetCuratorWindowController?
+    private var permissionPollTimer: Timer?
+    private var wakeObserver: NSObjectProtocol?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+        SkydiveRuntimeLogger.shared.configure(mirrorToStderr: true, enabled: true)
+        SkydiveRuntimeLogger.shared.info(
+            "app",
+            "launched logFile=\"\(SkydiveRuntimeLogger.shared.currentLogFileURL.path)\" stt=\"\(viewModel.state.activeSpeechBackendName)\" llm=\"\(viewModel.state.activeBackendName)\""
+        )
+
+        let panel = NonActivatingHUDPanel(
+            rootView: SkydiveHUDView(
+                viewModel: viewModel,
+                onOpenCuratorWindow: { [weak self] in
+                    self?.openCuratorWindow(selectingInteractionID: nil)
+                }
+            )
+        )
+        self.hudPanel = panel
+        viewModel.isHUDVisible = false
+
+        let loadedHotkeyConfig = hotkeyConfigStore.load()
+        viewModel.hotkeyConfig = loadedHotkeyConfig
+        viewModel.karabinerConfigDetected = KarabinerHotkeySync.isKarabinerConfigPresent()
+
+        hotkeyManager.onTapStatusChange = { [weak self] active in
+            self?.viewModel.hotkeyTapActive = active
+        }
+        hotkeyManager.onAttachedKeyboardsChange = { [weak self] keyboards in
+            self?.viewModel.attachedKeyboards = keyboards
+        }
+        hotkeyManager.shouldInterceptEscapeAbort = { [weak self] in
+            self?.viewModel.orchestrator.hasAbortableVoiceOrInsertion ?? false
+        }
+
+        hotkeyManager.registerDefaults(configuration: loadedHotkeyConfig) { [weak self] action in
+            guard let self else { return }
+            switch action {
+            case .primaryVoiceToggle:
+                Task(priority: .high) { await self.viewModel.orchestrator.handlePrimaryHotkey() }
+            case .abortCurrentInsertion:
+                // Synchronously invalidate epochs and cancel any in-flight insertion BEFORE
+                // returning from CGEventTap so zero queued transcripts or Cmd+V pastes slip through.
+                if let abortToken = self.viewModel.orchestrator.beginImmediateAbort() {
+                    Task(priority: .high) {
+                        await self.viewModel.orchestrator.finishImmediateAbort(token: abortToken)
+                    }
+                }
+            case .toggleInteractionMode:
+                self.hudPanel?.showWithoutActivating()
+                self.viewModel.isHUDVisible = true
+                Task { await self.viewModel.orchestrator.toggleMode() }
+            case .flagLastInteraction:
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if await self.viewModel.orchestrator.flagLastInteraction(source: .globalHotkey) != nil {
+                        self.hudPanel?.showWithoutActivating()
+                        self.viewModel.isHUDVisible = true
+                    }
+                }
+            }
+        }
+        viewModel.hotkeyTapActive = hotkeyManager.isFnSpaceTapActive
+        viewModel.attachedKeyboards = hotkeyManager.attachedKeyboards
+
+        if viewModel.karabinerConfigDetected {
+            _ = KarabinerHotkeySync.sync(configuration: loadedHotkeyConfig)
+        }
+
+        // Periodically refresh Accessibility/Microphone trust so granting permission in System Settings
+        // immediately updates the Menu Bar status and arms the Fn+Space tap without restarting.
+        permissionPollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.syncPermissionAndTapState()
+            }
+        }
+
+        // Pre-warm Qwen3-ASR ANE encoder/decoder (or Apple SpeechAnalyzer) off the main thread
+        // at app launch so the very first Fn+Space hotkey press opens the microphone instantaneously.
+        viewModel.orchestrator.prewarmSpeechBackend()
+        // Automatically follow active app/window/terminal-tab switches so workspace & ASR context
+        // stay synchronized wherever the user currently is.
+        viewModel.orchestrator.startFocusMonitoring()
+        // Purge any expired unflagged audio/transcripts left over from before launch or across sleep/wake.
+        Task {
+            _ = await viewModel.orchestrator.purgeExpiredUnflaggedTranscriptionsIfNeeded()
+        }
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.viewModel.orchestrator.refreshAudioStandby()
+                _ = await self.viewModel.orchestrator.purgeExpiredUnflaggedTranscriptionsIfNeeded()
+            }
+        }
+        viewModel.refresh()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        viewModel.orchestrator.stopFocusMonitoring()
+        viewModel.orchestrator.cancelRetentionTimer()
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+            self.wakeObserver = nil
+        }
+        permissionPollTimer?.invalidate()
+        permissionPollTimer = nil
+        hotkeyManager.unregisterAll()
+    }
+
+    func toggleHUD() {
+        guard let hudPanel else { return }
+        if hudPanel.isVisible {
+            hudPanel.orderOut(nil)
+            viewModel.isHUDVisible = false
+        } else {
+            hudPanel.showWithoutActivating()
+            viewModel.isHUDVisible = true
+        }
+    }
+
+    func openCuratorWindow(selectingInteractionID interactionID: String? = nil) {
+        if curatorWindowController == nil {
+            curatorWindowController = FlaggedDatasetCuratorWindowController(
+                orchestrator: viewModel.orchestrator
+            ) { [weak self] in
+                Task { @MainActor [weak self] in
+                    _ = await self?.viewModel.orchestrator.refreshFlaggedDatasetSummary()
+                }
+            }
+        }
+        curatorWindowController?.show(selectingInteractionID: interactionID)
+    }
+
+    func promptAccessibilityPermission() {
+        let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(options)
+        syncPermissionAndTapState()
+    }
+
+    func requestMicrophonePermission() {
+        AVCaptureDevice.requestAccess(for: .audio) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.syncPermissionAndTapState()
+            }
+        }
+    }
+
+    func openPrivacySettings(anchor: String) {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(anchor)") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    // MARK: - Interactive Per-Keyboard Hotkey Configuration
+
+    func refreshAttachedKeyboards() {
+        viewModel.attachedKeyboards = hotkeyManager.refreshAttachedKeyboards()
+        viewModel.karabinerConfigDetected = KarabinerHotkeySync.isKarabinerConfigPresent()
+    }
+
+    func startHotkeyRecording(for targetKeyboard: AttachedKeyboardInfo?) {
+        guard hotkeyManager.isFnSpaceTapActive else {
+            viewModel.hotkeyStatusFeedback = "Grant Accessibility permission to record hotkeys."
+            return
+        }
+        refreshAttachedKeyboards()
+        viewModel.recordingTargetKeyboard = targetKeyboard
+        viewModel.pendingManualKeyboardCapture = nil
+        viewModel.hotkeyStatusFeedback = nil
+        viewModel.isRecordingHotkey = true
+
+        hotkeyManager.beginRecording { [weak self] event in
+            self?.handleHotkeyRecordingEvent(event)
+        }
+    }
+
+    func cancelHotkeyRecording() {
+        hotkeyManager.cancelRecording(notify: false)
+        viewModel.isRecordingHotkey = false
+        viewModel.recordingTargetKeyboard = nil
+        viewModel.pendingManualKeyboardCapture = nil
+    }
+
+    func assignPendingCapture(to keyboard: AttachedKeyboardInfo) {
+        guard let capture = viewModel.pendingManualKeyboardCapture else { return }
+        viewModel.pendingManualKeyboardCapture = nil
+        saveKeyboardOverride(capture: capture, device: keyboard.device, deviceName: keyboard.productName)
+    }
+
+    func removeKeyboardOverride(for device: KeyboardDeviceIdentifier) {
+        var updated = viewModel.hotkeyConfig
+        updated.removeOverride(for: device)
+        applyAndPersistHotkeyConfig(updated, feedback: "Reverted keyboard to default (\(updated.defaultPrimaryChord.displayName)).")
+    }
+
+    func updateHotkeyOptions(enablePerKeyboard: Bool? = nil, syncKarabiner: Bool? = nil) {
+        var updated = viewModel.hotkeyConfig
+        if let enablePerKeyboard {
+            updated.enablePerKeyboardOverrides = enablePerKeyboard
+        }
+        if let syncKarabiner {
+            updated.syncWithKarabiner = syncKarabiner
+        }
+        applyAndPersistHotkeyConfig(updated, feedback: nil)
+    }
+
+    func resetAllHotkeysToDefaults() {
+        cancelHotkeyRecording()
+        applyAndPersistHotkeyConfig(.default, feedback: "Reset hotkeys to defaults.")
+    }
+
+    private func handleHotkeyRecordingEvent(_ event: HotkeyRecordingEvent) {
+        switch event {
+        case .cancelled:
+            viewModel.isRecordingHotkey = false
+            viewModel.recordingTargetKeyboard = nil
+            viewModel.hotkeyStatusFeedback = "Recording cancelled."
+
+        case .rejectedInvalidKey(let message):
+            viewModel.hotkeyStatusFeedback = message
+
+        case .captured(let capture):
+            viewModel.isRecordingHotkey = false
+            let explicitTarget = viewModel.recordingTargetKeyboard
+            viewModel.recordingTargetKeyboard = nil
+
+            if let target = explicitTarget {
+                saveKeyboardOverride(capture: capture, device: target.device, deviceName: target.productName)
+            } else if let detected = capture.detectedDevice {
+                let name = capture.detectedDeviceName
+                    ?? viewModel.attachedKeyboards.first(where: { $0.device == detected })?.productName
+                    ?? (detected.isBuiltIn ? "Apple Internal Keyboard" : "Keyboard (\(detected.vendorID):\(detected.productID))")
+                saveKeyboardOverride(capture: capture, device: detected, deviceName: name, autoDetected: true)
+            } else if viewModel.attachedKeyboards.count == 1, let single = viewModel.attachedKeyboards.first {
+                saveKeyboardOverride(capture: capture, device: single.device, deviceName: single.productName, autoDetected: true)
+            } else if !viewModel.attachedKeyboards.isEmpty {
+                // Karabiner virtualized the HID stream while multiple keyboards are attached;
+                // let the user confirm which physical keyboard with 1 click.
+                viewModel.pendingManualKeyboardCapture = capture
+                viewModel.hotkeyStatusFeedback =
+                    "Recorded \(capture.chord.displayName) — Karabiner masked source keyboard. Pick keyboard:"
+            } else {
+                var updated = viewModel.hotkeyConfig
+                updated.defaultPrimaryChord = capture.chord
+                updated.defaultOptionSide = capture.optionSide
+                applyAndPersistHotkeyConfig(updated, feedback: "Updated default hotkey to \(capture.chord.displayName).")
+            }
+        }
+    }
+
+    private func saveKeyboardOverride(
+        capture: RecordedHotkeyCapture,
+        device: KeyboardDeviceIdentifier,
+        deviceName: String,
+        autoDetected: Bool = false
+    ) {
+        var updated = viewModel.hotkeyConfig
+        updated.enablePerKeyboardOverrides = true
+        updated.setOverride(
+            for: device,
+            deviceName: deviceName,
+            chord: capture.chord,
+            optionSide: capture.optionSide
+        )
+        let prefix = autoDetected ? "Auto-detected" : "Saved"
+        applyAndPersistHotkeyConfig(updated, feedback: "\(prefix) \(deviceName) → \(capture.chord.displayName)")
+    }
+
+    private func applyAndPersistHotkeyConfig(_ config: SkydiveHotkeyConfiguration, feedback: String?) {
+        viewModel.hotkeyConfig = config
+        _ = hotkeyConfigStore.save(config)
+        hotkeyManager.applyConfiguration(config)
+        viewModel.karabinerConfigDetected = KarabinerHotkeySync.isKarabinerConfigPresent()
+        if viewModel.karabinerConfigDetected {
+            let syncResult = KarabinerHotkeySync.sync(configuration: config)
+            if case .failed(let err) = syncResult {
+                viewModel.hotkeyStatusFeedback = "Saved locally; Karabiner sync failed: \(err)"
+                return
+            }
+        }
+        viewModel.hotkeyStatusFeedback = feedback
+    }
+
+    private func syncPermissionAndTapState() {
+        let trusted = AXCursorInspector().isAccessibilityTrusted()
+        if viewModel.accessibilityTrusted != trusted {
+            viewModel.accessibilityTrusted = trusted
+        }
+        let micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+        let micJustAuthorized = (viewModel.microphoneStatus != .authorized && micStatus == .authorized)
+        if viewModel.microphoneStatus != micStatus {
+            viewModel.microphoneStatus = micStatus
+        }
+        if micJustAuthorized {
+            viewModel.orchestrator.refreshAudioStandby()
+        }
+        Task.detached(priority: .utility) { [weak self] in
+            let routeSummary = AudioInputRouter.shared.resolveFastRoutingDecision().menuBarSummary
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if self.viewModel.audioInputRouteSummary != routeSummary {
+                    self.viewModel.audioInputRouteSummary = routeSummary
+                }
+            }
+        }
+        if trusted && !hotkeyManager.isFnSpaceTapActive {
+            _ = hotkeyManager.ensureEventTapInstalled()
+        }
+        if viewModel.hotkeyTapActive != hotkeyManager.isFnSpaceTapActive {
+            viewModel.hotkeyTapActive = hotkeyManager.isFnSpaceTapActive
+        }
+    }
+}

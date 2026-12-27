@@ -1,0 +1,1195 @@
+import AppKit
+import AVFoundation
+import SkydiveCore
+import SwiftUI
+
+/// Rich macOS Menu Bar status popover showing live dictation status, `Fn + Space` hotkey health,
+/// Accessibility/Microphone permissions, active STT/LLM stack, cursor target, and recent output.
+public struct SkydiveMenuBarView: View {
+    @ObservedObject var viewModel: SkydiveViewModel
+    let onToggleHUD: () -> Void
+    let onOpenCuratorWindow: (String?) -> Void
+    let onPromptAccessibility: () -> Void
+    let onOpenAccessibilitySettings: () -> Void
+    let onRequestMicrophone: () -> Void
+    let onOpenMicrophoneSettings: () -> Void
+    let onStartHotkeyRecording: (AttachedKeyboardInfo?) -> Void
+    let onCancelHotkeyRecording: () -> Void
+    let onAssignPendingCapture: (AttachedKeyboardInfo) -> Void
+    let onRemoveKeyboardOverride: (KeyboardDeviceIdentifier) -> Void
+    let onUpdateHotkeyOptions: (Bool?, Bool?) -> Void
+    let onResetAllHotkeys: () -> Void
+    let onRefreshKeyboards: () -> Void
+
+    @State private var expectedTranscriptDraft: String = ""
+    @State private var dismissedFlagBannerID: String?
+    @State private var showCustomVocabulary: Bool = false
+    @State private var newVocabularyDraft: String = ""
+    @State private var vocabularyFeedback: String?
+    @State private var showHotkeySettings: Bool = false
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            statusHeader
+            primaryToggleButton
+            transcriptSection
+            if let bundle = activeFlaggedBannerBundle {
+                flaggedEvalDatasetBanner(bundle: bundle)
+            }
+            if !viewModel.state.recentTranscriptions.isEmpty {
+                recentTranscriptionsSection
+            }
+            flaggedDatasetCuratorBox
+            Divider()
+            modeSection
+            Divider()
+            customVocabularySection
+            Divider()
+            hotkeySettingsSection
+            Divider()
+            healthAndPermissionsSection
+            Divider()
+            footerActions
+        }
+        .padding(14)
+        .frame(width: 360)
+        .onAppear {
+            onRefreshKeyboards()
+            Task {
+                _ = await viewModel.orchestrator.purgeExpiredUnflaggedTranscriptionsIfNeeded()
+                _ = await viewModel.orchestrator.reloadCustomVocabulary()
+            }
+        }
+        .onDisappear {
+            if viewModel.isRecordingHotkey {
+                onCancelHotkeyRecording()
+            }
+        }
+        .onChange(of: viewModel.state.lastFlaggedBundle?.interactionID) { _, newID in
+            if newID != nil {
+                dismissedFlagBannerID = nil
+                expectedTranscriptDraft = viewModel.state.lastFlaggedBundle?.expectedTranscript ?? ""
+            }
+        }
+    }
+
+    private var activeFlaggedBannerBundle: FlaggedInteractionBundle? {
+        guard let bundle = viewModel.state.lastFlaggedBundle,
+              bundle.interactionID != dismissedFlagBannerID
+        else {
+            return nil
+        }
+        return bundle
+    }
+
+    private var isLatestTranscriptionFlagged: Bool {
+        guard let latestID = viewModel.state.lastInteractionID else { return false }
+        if viewModel.state.lastFlaggedBundle?.interactionID == latestID { return true }
+        return viewModel.state.recentTranscriptions.first(where: { $0.id == latestID })?.isFlagged == true
+    }
+
+    private var statusHeader: some View {
+        HStack(spacing: 10) {
+            ZStack {
+                Circle()
+                    .fill(statusColor.opacity(0.18))
+                    .frame(width: 28, height: 28)
+                Circle()
+                    .fill(statusColor)
+                    .frame(width: 10, height: 10)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text("Skydive")
+                        .font(.system(size: 14, weight: .bold))
+                    Text(statusBadgeText)
+                        .font(.system(size: 10, weight: .semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(statusColor.opacity(0.16), in: Capsule())
+                        .foregroundStyle(statusColor)
+                }
+                Text(viewModel.state.lastOverlayMessage)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer()
+
+            Button {
+                viewModel.refresh()
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 12, weight: .medium))
+            }
+            .buttonStyle(.borderless)
+            .help("Refresh permissions, STT/LLM status, and cursor")
+        }
+    }
+
+    private var primaryToggleButton: some View {
+        Button {
+            Task { await viewModel.orchestrator.handlePrimaryHotkey() }
+        } label: {
+            HStack {
+                Image(systemName: viewModel.state.isListening ? "stop.circle.fill" : "mic.fill")
+                Text(viewModel.state.isListening ? "Disable Dictation" : "Enable Live Dictation")
+                    .fontWeight(.semibold)
+                Spacer()
+                Text(viewModel.activeHotkeySummary)
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .lineLimit(1)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.white.opacity(0.18), in: RoundedRectangle(cornerRadius: 4))
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 4)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(viewModel.state.isListening ? .red : .accentColor)
+    }
+
+    private var transcriptSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 5) {
+                Image(systemName: "cursorarrow.rays")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                Text("Cursor: \(viewModel.state.workspace.cursor.appName)")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                if !viewModel.state.workspace.cursor.windowTitle.isEmpty {
+                    Text("· \(viewModel.state.workspace.cursor.windowTitle)")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                if viewModel.state.isListening {
+                    if !viewModel.state.livePartialTranscript.isEmpty {
+                        Text(viewModel.state.livePartialTranscript)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.primary)
+                            .lineLimit(3)
+                    } else {
+                        Text("Streaming live — speak naturally and text inserts as you pause. Press Esc to abort current voice, or \(viewModel.activeHotkeySummary) to disable.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                } else if viewModel.state.isProcessing {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text(viewModel.state.lastOverlayMessage)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                } else if !viewModel.state.lastRefinedText.isEmpty {
+                    HStack(alignment: .top) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Last inserted")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                            Text(viewModel.state.lastRefinedText)
+                                .font(.system(size: 12))
+                                .lineLimit(3)
+                        }
+                        Spacer(minLength: 6)
+                        HStack(spacing: 6) {
+                            Button {
+                                Task {
+                                    _ = await viewModel.orchestrator.flagLastInteraction(source: .menuBarButton)
+                                }
+                            } label: {
+                                Image(systemName: isLatestTranscriptionFlagged ? "flag.fill" : "flag")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(isLatestTranscriptionFlagged ? Color.orange : Color.secondary)
+                            }
+                            .buttonStyle(.borderless)
+                            .help("Flag bad transcription & auto-add to eval dataset")
+
+                            Button {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(viewModel.state.lastRefinedText, forType: .string)
+                            } label: {
+                                Image(systemName: "doc.on.doc")
+                                    .font(.system(size: 11))
+                            }
+                            .buttonStyle(.borderless)
+                            .help("Copy last dictated text")
+                        }
+                    }
+                } else {
+                    Text("Press \(viewModel.activeHotkeySummary) anywhere to start dictating; press again to stop.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+
+                if let err = viewModel.state.lastError, !err.isEmpty {
+                    Text(err)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.red)
+                        .lineLimit(3)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(8)
+            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+        }
+    }
+
+    private func flaggedEvalDatasetBanner(bundle: FlaggedInteractionBundle) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "flag.fill")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.orange)
+                Text(bundle.addedToEvalDataset ? "Added to Eval Dataset" : "Flagged Bad Transcription")
+                    .font(.system(size: 11, weight: .semibold))
+                if let total = bundle.evalDatasetTotalCases {
+                    Text("· \(total) cases")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+                if let dur = bundle.audioDurationSeconds, dur > 0 {
+                    Text(String(format: "· %.1fs WAV", dur))
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button {
+                    dismissedFlagBannerID = bundle.interactionID
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+                .help("Dismiss banner")
+            }
+
+            if !bundle.rawTranscript.isEmpty {
+                Text("Heard: \"\(bundle.rawTranscript)\"")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+
+            if let datasetPath = bundle.evalDatasetPath {
+                Text(URL(fileURLWithPath: datasetPath).lastPathComponent)
+                    .font(.system(size: 9, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+            }
+
+            if let saved = bundle.expectedTranscript, !saved.isEmpty {
+                HStack(spacing: 4) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.green)
+                    Text("Expected: \(saved)")
+                        .font(.system(size: 10, weight: .medium))
+                        .lineLimit(2)
+                }
+            }
+
+            HStack(spacing: 6) {
+                TextField("Expected transcript (optional)...", text: $expectedTranscriptDraft)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 11))
+                    .onSubmit {
+                        saveDraftExpectedTranscript(for: bundle.interactionID)
+                    }
+                Button("Save") {
+                    saveDraftExpectedTranscript(for: bundle.interactionID)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(expectedTranscriptDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                Button {
+                    onOpenCuratorWindow(bundle.interactionID)
+                } label: {
+                    Image(systemName: "macwindow.badge.plus")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Open in Flagged Dataset Curator window")
+            }
+        }
+        .padding(8)
+        .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(Color.orange.opacity(0.28), lineWidth: 1)
+        )
+    }
+
+    private func saveDraftExpectedTranscript(for interactionID: String) {
+        let trimmed = expectedTranscriptDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        Task {
+            _ = await viewModel.orchestrator.saveExpectedTranscript(
+                interactionID: interactionID,
+                expectedTranscript: trimmed
+            )
+        }
+    }
+
+    private var recentTranscriptionsSection: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text("Recent Transcriptions")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if viewModel.state.isListening {
+                    Text("Kept while dictating")
+                        .font(.system(size: 9))
+                        .foregroundStyle(.tertiary)
+                } else if let expiresAt = viewModel.state.unflaggedRetentionExpiresAt {
+                    TimelineView(.periodic(from: .now, by: 1.0)) { timeline in
+                        let remaining = max(0, Int(ceil(expiresAt.timeIntervalSince(timeline.date))))
+                        Text(Self.formatRetentionCountdown(remainingSeconds: remaining))
+                            .font(.system(size: 9, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                    }
+                } else {
+                    Text("Click flag to add to eval dataset")
+                        .font(.system(size: 9))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+
+            VStack(spacing: 4) {
+                ForEach(viewModel.state.recentTranscriptions.prefix(4)) { item in
+                    HStack(spacing: 6) {
+                        Text(item.displayText)
+                            .font(.system(size: 11))
+                            .foregroundStyle(item.isFlagged ? .primary : .secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+
+                        Spacer(minLength: 4)
+
+                        if item.hasAudio {
+                            Image(systemName: "waveform")
+                                .font(.system(size: 9))
+                                .foregroundStyle(.tertiary)
+                                .help("Audio WAV captured")
+                        }
+
+                        Button {
+                            Task {
+                                _ = await viewModel.orchestrator.flagTranscription(
+                                    interactionID: item.id,
+                                    source: .menuBarButton
+                                )
+                            }
+                        } label: {
+                            Image(systemName: item.isFlagged ? "flag.fill" : "flag")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(item.isFlagged ? Color.orange : Color.secondary)
+                        }
+                        .buttonStyle(.borderless)
+                        .help(
+                            item.addedToEvalDataset
+                                ? "Already added to transcription_eval.jsonl (click to edit expected text)"
+                                : "Flag bad transcription & auto-add to transcription_eval.jsonl"
+                        )
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background(
+                        item.isFlagged ? Color.orange.opacity(0.08) : Color.primary.opacity(0.03),
+                        in: RoundedRectangle(cornerRadius: 6)
+                    )
+                }
+            }
+        }
+    }
+
+    private var flaggedDatasetCuratorBox: some View {
+        let summary = viewModel.state.flaggedDatasetSummary
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "tray.full.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                Text("Flagged Dataset & Fine-Tuning")
+                    .font(.system(size: 11, weight: .semibold))
+                Spacer()
+                Text("\(summary.totalFlagged) flagged")
+                    .font(.system(size: 10, weight: .medium, design: .rounded))
+                    .foregroundStyle(.secondary)
+            }
+
+            if summary.totalFlagged > 0 {
+                HStack(spacing: 6) {
+                    if summary.needsManualReviewCount > 0 {
+                        curatorCountChip("\(summary.needsManualReviewCount) review", color: .orange)
+                    }
+                    if summary.pendingPreprocessCount > 0 {
+                        curatorCountChip("\(summary.pendingPreprocessCount) pending", color: .gray)
+                    }
+                    if summary.preliminaryApprovedCount > 0 {
+                        curatorCountChip("\(summary.preliminaryApprovedCount) prelim", color: .mint)
+                    }
+                    if summary.approvedCount > 0 {
+                        curatorCountChip("\(summary.approvedCount) approved", color: .green)
+                    }
+                    Spacer()
+                }
+            } else {
+                let modelCount = viewModel.orchestrator.datasetCurator.availableModelNames.count
+                Text("Pre-process with \(modelCount) local ASR model\(modelCount == 1 ? "" : "s") (current + runner-up), listen, edit, approve, or delete flagged clips.")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+
+            Button {
+                onOpenCuratorWindow(nil)
+            } label: {
+                HStack {
+                    Image(systemName: "macwindow")
+                    Text("Open Dataset Curator Window…")
+                        .font(.system(size: 11, weight: .semibold))
+                    Spacer()
+                    Image(systemName: "arrow.up.forward.app")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+        .padding(9)
+        .background(Color.accentColor.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(Color.accentColor.opacity(0.22), lineWidth: 1)
+        )
+    }
+
+    private func curatorCountChip(_ label: String, color: Color) -> some View {
+        Text(label)
+            .font(.system(size: 9, weight: .semibold))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.15), in: Capsule())
+            .foregroundStyle(color)
+    }
+
+    private var modeSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Dictation Mode")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(.secondary)
+
+            Picker(
+                "Delivery Mode",
+                selection: Binding(
+                    get: { viewModel.state.deliveryMode },
+                    set: { newMode in
+                        viewModel.orchestrator.setDeliveryMode(newMode)
+                    }
+                )
+            ) {
+                Text("Direct Dictation").tag(DictationDeliveryMode.directCursorDictation)
+                Text("Agent + Dictation").tag(DictationDeliveryMode.agentAndDictation)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+
+            if viewModel.state.deliveryMode == .directCursorDictation {
+                Toggle(
+                    "LLM Cleanup (Qwen3-1.7B filler/stutter polish)",
+                    isOn: Binding(
+                        get: { viewModel.state.speechRefinementEnabled },
+                        set: { enabled in
+                            viewModel.orchestrator.setSpeechRefinementEnabled(enabled)
+                            Task { _ = await viewModel.orchestrator.probeStackHealth() }
+                        }
+                    )
+                )
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .font(.system(size: 11))
+            } else {
+                Picker(
+                    "Interaction Mode",
+                    selection: Binding(
+                        get: { viewModel.state.mode },
+                        set: { newMode in
+                            Task { await viewModel.orchestrator.setMode(newMode) }
+                        }
+                    )
+                ) {
+                    Text("Guided · Hotkey").tag(InteractionMode.guidedHotkey)
+                    Text("Live · Hands-Free").tag(InteractionMode.liveHandsFree)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+            }
+        }
+    }
+
+    private var customVocabularySection: some View {
+        let terms = viewModel.state.customVocabularyTerms
+        return VStack(alignment: .leading, spacing: 8) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    showCustomVocabulary.toggle()
+                }
+                if showCustomVocabulary {
+                    Task { _ = await viewModel.orchestrator.reloadCustomVocabulary() }
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "text.book.closed")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                    Text("Custom Vocabulary")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    Text(terms.isEmpty ? "Empty" : "\(terms.count) \(terms.count == 1 ? "term" : "terms")")
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                    Image(systemName: showCustomVocabulary ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if showCustomVocabulary {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Prioritized in ASR biasing & LLM Cleanup (~/.skydive/vocabulary.txt).")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+
+                    HStack(spacing: 6) {
+                        TextField("Add term(s), e.g. LLM, LLMs, macq", text: $newVocabularyDraft)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11))
+                            .onSubmit {
+                                addCustomVocabularyFromDraft()
+                            }
+
+                        Button {
+                            addCustomVocabularyFromDraft()
+                        } label: {
+                            Image(systemName: "plus")
+                                .font(.system(size: 10, weight: .bold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(newVocabularyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .help("Add term(s) to custom vocabulary")
+                    }
+
+                    if !terms.isEmpty {
+                        ScrollView {
+                            VocabularyChipFlowLayout(spacing: 5) {
+                                ForEach(terms, id: \.self) { term in
+                                    HStack(spacing: 4) {
+                                        Text(term)
+                                            .font(.system(size: 10, weight: .medium))
+                                            .lineLimit(1)
+                                        Button {
+                                            removeCustomVocabularyTerm(term)
+                                        } label: {
+                                            Image(systemName: "xmark")
+                                                .font(.system(size: 8, weight: .bold))
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help("Remove \"\(term)\"")
+                                    }
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(Color.accentColor.opacity(0.12), in: Capsule())
+                                    .overlay(
+                                        Capsule()
+                                            .stroke(Color.accentColor.opacity(0.25), lineWidth: 0.75)
+                                    )
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.vertical, 2)
+                        }
+                        .frame(maxHeight: 96)
+                    } else {
+                        Text("No custom terms yet. Add acronyms, product names, or domain jargon above.")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.tertiary)
+                    }
+
+                    if let feedback = vocabularyFeedback {
+                        Text(feedback)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+
+                    HStack(spacing: 8) {
+                        Button {
+                            do {
+                                let url = try viewModel.orchestrator.ensureCustomVocabularyFileExists()
+                                NSWorkspace.shared.open(url)
+                                vocabularyFeedback = "Opened \(url.lastPathComponent)."
+                            } catch {
+                                vocabularyFeedback = "Could not open file: \(error.localizedDescription)"
+                            }
+                        } label: {
+                            Label("Edit File…", systemImage: "doc.text")
+                                .font(.system(size: 10, weight: .medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+
+                        Button {
+                            Task {
+                                let count = await viewModel.orchestrator.reloadCustomVocabulary().count
+                                vocabularyFeedback = "Reloaded \(count) \(count == 1 ? "term" : "terms")."
+                            }
+                        } label: {
+                            Label("Reload", systemImage: "arrow.clockwise")
+                                .font(.system(size: 10, weight: .medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+
+                        Spacer()
+                    }
+                }
+                .padding(8)
+                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+                )
+            }
+        }
+    }
+
+    private func addCustomVocabularyFromDraft() {
+        let draft = newVocabularyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !draft.isEmpty else { return }
+        newVocabularyDraft = ""
+        Task {
+            do {
+                let added = try await viewModel.orchestrator.addCustomVocabularyTerms(from: draft)
+                if added.isEmpty {
+                    vocabularyFeedback = "Already in custom vocabulary."
+                } else {
+                    vocabularyFeedback = "Added \(added.joined(separator: ", "))."
+                }
+            } catch {
+                vocabularyFeedback = "Failed to save: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func removeCustomVocabularyTerm(_ term: String) {
+        Task {
+            do {
+                _ = try await viewModel.orchestrator.removeCustomVocabularyTerm(term)
+                vocabularyFeedback = "Removed \"\(term)\"."
+            } catch {
+                vocabularyFeedback = "Failed to remove: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private var hotkeySettingsSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    showHotkeySettings.toggle()
+                }
+                if showHotkeySettings {
+                    onRefreshKeyboards()
+                } else if viewModel.isRecordingHotkey {
+                    onCancelHotkeyRecording()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "keyboard")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                    Text("Hotkey Settings")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    Text(viewModel.activeHotkeySummary)
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Image(systemName: showHotkeySettings ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if showHotkeySettings {
+                VStack(alignment: .leading, spacing: 8) {
+                    // Click-to-record primary button (auto-detects physical keyboard)
+                    Button {
+                        if viewModel.isRecordingHotkey {
+                            onCancelHotkeyRecording()
+                        } else {
+                            onStartHotkeyRecording(nil)
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: viewModel.isRecordingHotkey ? "record.circle.fill" : "plus.circle.fill")
+                                .font(.system(size: 11))
+                            if viewModel.isRecordingHotkey {
+                                if let target = viewModel.recordingTargetKeyboard {
+                                    Text("Press shortcut for \(target.productName)… (Esc cancels)")
+                                        .lineLimit(1)
+                                } else {
+                                    Text("Press shortcut on target keyboard… (Esc cancels)")
+                                        .lineLimit(1)
+                                }
+                            } else {
+                                Text("Click & Press to Record Keyboard Hotkey")
+                            }
+                            Spacer()
+                        }
+                        .font(.system(size: 11, weight: .semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 3)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(viewModel.isRecordingHotkey ? .red : .accentColor)
+                    .controlSize(.small)
+                    .disabled(!viewModel.hotkeyTapActive)
+
+                    if let feedback = viewModel.hotkeyStatusFeedback, !feedback.isEmpty {
+                        Text(feedback)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(viewModel.pendingManualKeyboardCapture != nil ? .orange : .secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    // If Karabiner masked the physical keyboard while multiple keyboards are attached,
+                    // let the user assign the captured chord in 1 click.
+                    if viewModel.pendingManualKeyboardCapture != nil {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                ForEach(viewModel.attachedKeyboards) { kb in
+                                    Button(kb.productName) {
+                                        onAssignPendingCapture(kb)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                }
+                                Button("Cancel") {
+                                    onCancelHotkeyRecording()
+                                }
+                                .buttonStyle(.borderless)
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+
+                    // Attached keyboards & per-keyboard overrides
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Attached Keyboards")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button {
+                                onRefreshKeyboards()
+                            } label: {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.system(size: 9, weight: .medium))
+                            }
+                            .buttonStyle(.borderless)
+                            .help("Refresh attached keyboards")
+                        }
+
+                        if viewModel.attachedKeyboards.isEmpty {
+                            Text("No physical keyboards detected.")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.tertiary)
+                        } else {
+                            ForEach(viewModel.attachedKeyboards) { kb in
+                                attachedKeyboardRow(kb)
+                            }
+                        }
+
+                        // Offline saved overrides (configured keyboards not currently plugged in)
+                        let attachedIDs = Set(viewModel.attachedKeyboards.map(\.id))
+                        let offlineOverrides = viewModel.hotkeyConfig.keyboardOverrides.filter { !attachedIDs.contains($0.id) }
+                        if !offlineOverrides.isEmpty {
+                            Text("Saved Offline Keyboards")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(.tertiary)
+                                .padding(.top, 2)
+                            ForEach(offlineOverrides) { ov in
+                                HStack(spacing: 6) {
+                                    Text(ov.deviceName)
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text(ov.displayShortcut)
+                                        .font(.system(size: 9, weight: .medium, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                    Button {
+                                        onRemoveKeyboardOverride(ov.device)
+                                    } label: {
+                                        Image(systemName: "xmark.circle")
+                                            .font(.system(size: 10))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .help("Remove saved override")
+                                }
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 3)
+                                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 5))
+                            }
+                        }
+                    }
+
+                    // Hotkey configuration options
+                    VStack(alignment: .leading, spacing: 5) {
+                        Toggle(
+                            "Enable per-keyboard hotkey overrides",
+                            isOn: Binding(
+                                get: { viewModel.hotkeyConfig.enablePerKeyboardOverrides },
+                                set: { enabled in
+                                    onUpdateHotkeyOptions(enabled, nil)
+                                }
+                            )
+                        )
+                        .toggleStyle(.switch)
+                        .controlSize(.mini)
+                        .font(.system(size: 10))
+
+                        if viewModel.karabinerConfigDetected {
+                            Toggle(
+                                "Sync per-keyboard overrides to Karabiner-Elements",
+                                isOn: Binding(
+                                    get: { viewModel.hotkeyConfig.syncWithKarabiner },
+                                    set: { enabled in
+                                        onUpdateHotkeyOptions(nil, enabled)
+                                    }
+                                )
+                            )
+                            .toggleStyle(.switch)
+                            .controlSize(.mini)
+                            .font(.system(size: 10))
+                        }
+
+                        HStack {
+                            Text("Default: \(viewModel.hotkeyConfig.defaultPrimaryChord.displayName)")
+                                .font(.system(size: 9, design: .monospaced))
+                                .foregroundStyle(.tertiary)
+                            Spacer()
+                            Button("Reset Defaults") {
+                                onResetAllHotkeys()
+                            }
+                            .buttonStyle(.borderless)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .padding(8)
+                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+            }
+        }
+    }
+
+    private func attachedKeyboardRow(_ kb: AttachedKeyboardInfo) -> some View {
+        let activeOverride = viewModel.hotkeyConfig.override(for: kb.device)
+        let isRecordingThis = viewModel.isRecordingHotkey && viewModel.recordingTargetKeyboard?.id == kb.id
+        let shortcutLabel = activeOverride?.displayShortcut ?? viewModel.hotkeyConfig.defaultPrimaryChord.displayName
+
+        return HStack(spacing: 6) {
+            Image(systemName: kb.isBuiltIn ? "laptopcomputer" : "keyboard")
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(kb.productName)
+                    .font(.system(size: 10, weight: .medium))
+                    .lineLimit(1)
+                Text(kb.isBuiltIn ? "Built-in" : "\(kb.transport) · \(kb.device.vendorID):\(kb.device.productID)")
+                    .font(.system(size: 9))
+                    .foregroundStyle(.tertiary)
+            }
+            Spacer(minLength: 4)
+            Text(shortcutLabel)
+                .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                .padding(.horizontal, 5)
+                .padding(.vertical, 2)
+                .background(
+                    (activeOverride != nil ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.06)),
+                    in: RoundedRectangle(cornerRadius: 4)
+                )
+                .foregroundStyle(activeOverride != nil ? Color.accentColor : Color.secondary)
+
+            Button {
+                if isRecordingThis {
+                    onCancelHotkeyRecording()
+                } else {
+                    onStartHotkeyRecording(kb)
+                }
+            } label: {
+                Text(isRecordingThis ? "Stop" : "Set")
+                    .font(.system(size: 9, weight: .semibold))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            .disabled(!viewModel.hotkeyTapActive)
+            .help("Record a new dictation shortcut specifically for \(kb.productName)")
+
+            if activeOverride != nil {
+                Button {
+                    onRemoveKeyboardOverride(kb.device)
+                } label: {
+                    Image(systemName: "arrow.uturn.backward")
+                        .font(.system(size: 9, weight: .semibold))
+                }
+                .buttonStyle(.borderless)
+                .help("Revert \(kb.productName) to default (\(viewModel.hotkeyConfig.defaultPrimaryChord.displayName))")
+            }
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 4)
+        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+    }
+
+    private var healthAndPermissionsSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Status & Permissions")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(.secondary)
+
+            statusRow(
+                label: "Hotkey (\(viewModel.activeHotkeySummary))",
+                value: viewModel.hotkeyTapActive ? "Armed" : "Needs Accessibility",
+                ok: viewModel.hotkeyTapActive
+            )
+
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(viewModel.accessibilityTrusted ? Color.green : Color.orange)
+                    .frame(width: 7, height: 7)
+                Text("Accessibility")
+                    .font(.system(size: 11))
+                Spacer()
+                if viewModel.accessibilityTrusted {
+                    Text("Granted")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                } else {
+                    Button("Grant...") {
+                        onPromptAccessibility()
+                        onOpenAccessibilitySettings()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+            }
+
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(viewModel.microphoneStatus == .authorized ? Color.green : Color.orange)
+                    .frame(width: 7, height: 7)
+                Text("Microphone")
+                    .font(.system(size: 11))
+                Spacer()
+                switch viewModel.microphoneStatus {
+                case .authorized:
+                    Text("Granted")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                case .notDetermined:
+                    Button("Request") {
+                        onRequestMicrophone()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                default:
+                    Button("Settings...") {
+                        onOpenMicrophoneSettings()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+            }
+
+            if viewModel.microphoneStatus == .authorized {
+                statusRow(
+                    label: "Mic Input",
+                    value: viewModel.audioInputRouteSummary,
+                    ok: true
+                )
+            }
+
+            statusRow(
+                label: "STT Engine",
+                value: viewModel.state.activeSpeechBackendName,
+                ok: !viewModel.state.activeSpeechBackendName.localizedCaseInsensitiveContains("no stt")
+            )
+
+            statusRow(
+                label: "Refiner",
+                value: viewModel.state.activeBackendName,
+                ok: true
+            )
+        }
+    }
+
+    private static func formatRetentionCountdown(remainingSeconds: Int) -> String {
+        if remainingSeconds <= 0 {
+            return "Expiring…"
+        }
+        let minutes = remainingSeconds / 60
+        let seconds = remainingSeconds % 60
+        if minutes > 0 {
+            return String(format: "Auto-deletes in %dm %02ds", minutes, seconds)
+        }
+        return "Auto-deletes in \(seconds)s"
+    }
+
+    private var footerActions: some View {
+        let canFlag = viewModel.state.hasFlaggableRecentTranscription
+        return HStack(spacing: 8) {
+            Button(viewModel.isHUDVisible ? "Hide HUD" : "Show HUD") {
+                onToggleHUD()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+            Button {
+                Task {
+                    _ = await viewModel.orchestrator.flagLastInteraction(source: .menuBarButton)
+                }
+            } label: {
+                Label(
+                    isLatestTranscriptionFlagged ? "Flagged" : "Flag Bad",
+                    systemImage: isLatestTranscriptionFlagged ? "flag.fill" : "flag"
+                )
+            }
+            .buttonStyle(.bordered)
+            .tint(isLatestTranscriptionFlagged ? .orange : nil)
+            .controlSize(.small)
+            .disabled(!canFlag)
+            .help(
+                canFlag
+                    ? "Flag last bad transcription & automatically add to eval dataset (⌥⇧F)"
+                    : "No recent transcription in the 2-minute retention grace window"
+            )
+
+            Spacer()
+
+            Button("Quit") {
+                NSApplication.shared.terminate(nil)
+            }
+            .buttonStyle(.borderless)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(.secondary)
+        }
+    }
+
+    private func statusRow(label: String, value: String, ok: Bool) -> some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(ok ? Color.green : Color.orange)
+                .frame(width: 7, height: 7)
+            Text(label)
+                .font(.system(size: 11))
+            Spacer(minLength: 8)
+            Text(value)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+    }
+
+    private var statusBadgeText: String {
+        if viewModel.state.isListening { return "LISTENING" }
+        if viewModel.state.isProcessing { return "PROCESSING" }
+        if viewModel.state.isSpeaking { return "SPEAKING" }
+        if !viewModel.accessibilityTrusted || !viewModel.hotkeyTapActive { return "SETUP NEEDED" }
+        if viewModel.state.lastError != nil { return "ERROR" }
+        return "READY"
+    }
+
+    private var statusColor: Color {
+        if viewModel.state.isListening { return .red }
+        if viewModel.state.isProcessing { return .orange }
+        if viewModel.state.isSpeaking { return .purple }
+        if !viewModel.accessibilityTrusted || !viewModel.hotkeyTapActive { return .orange }
+        if viewModel.state.lastError != nil { return .red }
+        return .green
+    }
+}
+
+/// Compact wrapping flow layout for vocabulary term chips in Menu Bar and Curator views.
+struct VocabularyChipFlowLayout: Layout {
+    var spacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var currentX: CGFloat = 0
+        var currentY: CGFloat = 0
+        var lineHeight: CGFloat = 0
+        var measuredWidth: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > 0 && currentX + size.width > maxWidth {
+                currentX = 0
+                currentY += lineHeight + spacing
+                lineHeight = 0
+            }
+            measuredWidth = max(measuredWidth, currentX + size.width)
+            currentX += size.width + spacing
+            lineHeight = max(lineHeight, size.height)
+        }
+        return CGSize(width: measuredWidth, height: currentY + lineHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var currentX = bounds.minX
+        var currentY = bounds.minY
+        var lineHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > bounds.minX && currentX + size.width > bounds.maxX {
+                currentX = bounds.minX
+                currentY += lineHeight + spacing
+                lineHeight = 0
+            }
+            subview.place(
+                at: CGPoint(x: currentX, y: currentY),
+                proposal: ProposedViewSize(width: size.width, height: size.height)
+            )
+            currentX += size.width + spacing
+            lineHeight = max(lineHeight, size.height)
+        }
+    }
+}
