@@ -118,7 +118,7 @@ public struct WhisperCoreMLANEConfiguration: Sendable, Equatable {
         modelDirectory: String,
         language: String = "auto",
         maxTokens: Int = 220,
-        maxPromptTokens: Int = 62,
+        maxPromptTokens: Int = 60,
         noSpeechThreshold: Float = 0.60,
         logProbThreshold: Float = -1.0,
         compressionRatioThreshold: Double = 2.2,
@@ -911,6 +911,28 @@ public enum WhisperHallucinationGuard {
                 }
             }
         }
+
+        // Check 3: Leading prefix-fragment continuation echo (e.g. "uses p50. Actual speech...")
+        // triggered when a `<|startofprev|>` prompt ends mid-clause or Whisper spills a short fragment.
+        if let termIdx = transcript.firstIndex(where: { $0 == "." || $0 == "!" || $0 == "?" }) {
+            let afterTerm = transcript[transcript.index(after: termIdx)...]
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !afterTerm.isEmpty {
+                let leadingRaw = String(transcript[..<termIdx])
+                let leadingNorm = TranscriptConsensusAnalyzer.normalizeForComparison(
+                    leadingRaw,
+                    mode: .normalizedWords
+                )
+                let leadWords = leadingNorm.split(separator: " ").map(String.init)
+                if leadWords.count >= 2,
+                   leadWords.count <= 6,
+                   leadWords.contains(where: { !echoStopWords.contains($0) }),
+                   (" " + normPrompt + " ").contains(" " + leadingNorm + " ")
+                {
+                    return true
+                }
+            }
+        }
         return false
     }
 
@@ -1264,7 +1286,7 @@ extension WhisperANERunnerProtocol {
     }
 }
 
-private enum WhisperBeamScoring {
+internal enum WhisperBeamScoring {
     static func maskLogits(
         _ logits: inout [Float],
         tokenizer: WhisperBPETokenizer,
@@ -1345,6 +1367,59 @@ private enum WhisperBeamScoring {
         }
     }
 
+    private static func finalizePromptText(
+        _ raw: String,
+        tokenizer: WhisperBPETokenizer,
+        maxTokens: Int
+    ) -> (text: String, tokenIDs: [Int]) {
+        guard maxTokens > 0 else { return ("", []) }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return ("", []) }
+
+        func ensureTerminalPunctuation(_ s: String) -> String {
+            var out = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            while let last = out.last, ",:;–—-/([" .contains(last) {
+                out.removeLast()
+                out = out.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            guard !out.isEmpty else { return "" }
+            if let last = out.last, last == "." || last == "!" || last == "?" {
+                return out
+            }
+            return out + "."
+        }
+
+        let directTerminated = ensureTerminalPunctuation(trimmed)
+        let directEncoded = tokenizer.encode(directTerminated)
+        if directEncoded.count <= maxTokens {
+            return (directTerminated, directEncoded)
+        }
+
+        // Reserve 1 token budget for the terminal period so Whisper treats `<|startofprev|>` as finished prose.
+        let bodyBudget = max(1, maxTokens - 1)
+        let fullEncoded = tokenizer.encode(trimmed)
+        let truncatedText = tokenizer.decode(Array(fullEncoded.prefix(bodyBudget)))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !truncatedText.isEmpty else { return ("", []) }
+
+        let chosenBody: String
+        if let lastSent = truncatedText.lastIndex(where: { $0 == "." || $0 == "!" || $0 == "?" }),
+           truncatedText.distance(from: truncatedText.startIndex, to: lastSent) + 1 >= Int(Double(truncatedText.count) * 0.40)
+        {
+            chosenBody = String(truncatedText[...lastSent])
+        } else if let lastSpace = truncatedText.lastIndex(where: \.isWhitespace) {
+            chosenBody = String(truncatedText[..<lastSpace])
+        } else {
+            chosenBody = truncatedText
+        }
+
+        let finalized = ensureTerminalPunctuation(chosenBody)
+        guard !finalized.isEmpty else { return ("", []) }
+        let encoded = tokenizer.encode(finalized)
+        let capped = encoded.count <= maxTokens ? encoded : Array(encoded.prefix(maxTokens))
+        return (finalized, capped)
+    }
+
     static func resolvePromptTextAndIDs(
         options: WhisperDecodingOptions,
         tokenizer: WhisperBPETokenizer,
@@ -1354,18 +1429,13 @@ private enum WhisperBeamScoring {
         if let rawProse = options.initialPromptText?.trimmingCharacters(in: .whitespacesAndNewlines),
            !rawProse.isEmpty
         {
-            let encoded = tokenizer.encode(rawProse)
-            let capped = encoded.count <= maxTokens ? encoded : Array(encoded.prefix(maxTokens))
-            return (rawProse, capped)
+            return finalizePromptText(rawProse, tokenizer: tokenizer, maxTokens: maxTokens)
         }
         let cleaned = options.promptTerms
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         guard !cleaned.isEmpty else { return ("", []) }
-        let joined = cleaned.joined(separator: ", ")
-        let encoded = tokenizer.encode(joined)
-        let capped = encoded.count <= maxTokens ? encoded : Array(encoded.prefix(maxTokens))
-        return (joined, capped)
+        return finalizePromptText(cleaned.joined(separator: ", "), tokenizer: tokenizer, maxTokens: maxTokens)
     }
 
     static func buildPromptTokenIDs(
@@ -1938,11 +2008,90 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
             maxTokens: effectivePromptCap
         )
 
+        var cachedAutoLang: (langID: Int, langCode: String, confidence: Float, sotNoSpeechProb: Float)?
+        func detectAutoLanguageOnceLocked() throws -> (langID: Int, langCode: String, confidence: Float, sotNoSpeechProb: Float) {
+            if let existing = cachedAutoLang {
+                return existing
+            }
+            if let explicitID = tokenizer.resolveLanguageTokenID(configuration.language) {
+                let code = tokenizer.idToLanguageCode[explicitID] ?? configuration.language
+                let info = (langID: explicitID, langCode: code, confidence: Float(1.0), sotNoSpeechProb: Float(0.0))
+                cachedAutoLang = info
+                return info
+            }
+            // Run bare `[<|sot|>]` at position 0 BEFORE `<|startofprev|>` so prompt prose
+            // never corrupts Whisper's native language-ID certainty distribution.
+            let zeroVal = Float16(0.0)
+            let oneVal = Float16(1.0)
+            let negInf = Float16(-10000.0)
+            let decMaskPtr = decMask.dataPointer.assumingMemoryBound(to: Float16.self)
+            let decWritePtr = decWrite.dataPointer.assumingMemoryBound(to: Float16.self)
+            let decEmbPtr = decEmbed.dataPointer.assumingMemoryBound(to: Float16.self)
+            writeTokenPosEmbed(tokenID: WhisperBPETokenizer.sotTokenID, position: 0, into: decEmbPtr)
+            decMaskPtr[0] = zeroVal
+            for k in 1..<Self.maxDecSeq { decMaskPtr[k] = negInf }
+            memset(decWrite.dataPointer, 0, decWrite.count * MemoryLayout<Float16>.stride)
+            decWritePtr[0] = oneVal
+
+            let sotOut = try decodeModel.prediction(
+                from: MLDictionaryFeatureProvider(dictionary: [
+                    "input_embeds": MLFeatureValue(multiArray: decEmbed),
+                    "cross_k": MLFeatureValue(multiArray: crossK),
+                    "cross_v": MLFeatureValue(multiArray: crossV),
+                    "attention_mask": MLFeatureValue(multiArray: decMask),
+                    "write_mask": MLFeatureValue(multiArray: decWrite),
+                ]),
+                using: state
+            )
+            guard let sotLogits = sotOut.featureValue(for: "logits")?.multiArrayValue else {
+                throw WhisperCoreMLANEError.inferenceFailed("TextDecoder_v2 bare SOT decode missing logits")
+            }
+            convertLogits(sotLogits, into: &logitsScratch)
+            let sotNoSpeech = WhisperCoreMLANEEngine.softmaxProbability(
+                at: WhisperBPETokenizer.noSpeechTokenID,
+                logits: logitsScratch
+            )
+            let (detectedLangID, confidence) = WhisperHallucinationGuard.detectLanguageAndConfidence(
+                fromSOTLogits: logitsScratch
+            )
+            let code = tokenizer.idToLanguageCode[detectedLangID] ?? "en"
+            let info = (langID: detectedLangID, langCode: code, confidence: confidence, sotNoSpeechProb: sotNoSpeech)
+            cachedAutoLang = info
+            return info
+        }
+
         func runDecoderPass(activeBeamSize: Int, promptTokenIDs: [Int]) throws -> DecodedPassOutput {
-            let prefixTokens: [Int] = promptTokenIDs.isEmpty
-                ? [WhisperBPETokenizer.sotTokenID]
-                : ([WhisperBPETokenizer.startOfPrevTokenID] + promptTokenIDs + [WhisperBPETokenizer.sotTokenID])
             let tDec0 = CFAbsoluteTimeGetCurrent()
+            let langInfo = try detectAutoLanguageOnceLocked()
+            let langTokenID = langInfo.langID
+            let detectedLangCode = langInfo.langCode
+            let langConfidence = langInfo.confidence
+            let sotNoSpeechProb = langInfo.sotNoSpeechProb
+
+            if sotNoSpeechProb >= 0.85 {
+                return DecodedPassOutput(
+                    rawText: "",
+                    detectedLanguage: detectedLangCode,
+                    generatedTokenCount: 0,
+                    generatedTokenIDs: [],
+                    noSpeechProb: sotNoSpeechProb,
+                    languageConfidence: langConfidence,
+                    firstTokenLogProb: 0,
+                    minTokenLogProb: 0,
+                    avgLogProb: 0,
+                    compressionRatio: 1.0,
+                    hitLoopCutoff: false,
+                    suppressionReason: String(format: "sot_no_speech_fast_exit(%.2f)", sotNoSpeechProb),
+                    decodeMs: (CFAbsoluteTimeGetCurrent() - tDec0) * 1000.0,
+                    usedBeamRescore: false,
+                    speculativeStats: nil
+                )
+            }
+
+            // Pack `[..., <|sot|>, <|lang|>, <|transcribe|>]` into the single `prefill(T=64)` call!
+            let prefixTokens: [Int] = promptTokenIDs.isEmpty
+                ? [WhisperBPETokenizer.sotTokenID, langTokenID, WhisperBPETokenizer.transcribeTokenID]
+                : ([WhisperBPETokenizer.startOfPrevTokenID] + promptTokenIDs + [WhisperBPETokenizer.sotTokenID, langTokenID, WhisperBPETokenizer.transcribeTokenID])
             let prefixLen = prefixTokens.count
             let chunks = WhisperV2PrefillChunkPlanner.planChunks(prefixLength: prefixLen, prefillT: Self.prefillT)
 
@@ -1958,7 +2107,7 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
             let sWriteK = preWrite.strides[2].intValue
             let sWriteT = preWrite.strides[3].intValue
 
-            var finalSOTLogits: MLMultiArray?
+            var finalLogits: MLMultiArray?
             for chunk in chunks {
                 memset(preEmbeds.dataPointer, 0, preEmbeds.count * MemoryLayout<Float16>.stride)
                 memset(preWrite.dataPointer, 0, preWrite.count * MemoryLayout<Float16>.stride)
@@ -1990,49 +2139,18 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                 guard let logitsChunk = preOut.featureValue(for: "logits")?.multiArrayValue else {
                     throw WhisperCoreMLANEError.inferenceFailed("TextDecoder_v2 prefill missing logits")
                 }
-                finalSOTLogits = logitsChunk
+                finalLogits = logitsChunk
             }
-            guard let sotLogits = finalSOTLogits else {
+            guard let transcribeLogits = finalLogits else {
                 throw WhisperCoreMLANEError.inferenceFailed("TextDecoder_v2 prefill missing logits")
             }
 
-            convertLogits(sotLogits, into: &logitsScratch)
-            let sotNoSpeechProb = WhisperCoreMLANEEngine.softmaxProbability(
+            convertLogits(transcribeLogits, into: &logitsScratch)
+            let postTranscribeNoSpeechProb = WhisperCoreMLANEEngine.softmaxProbability(
                 at: WhisperBPETokenizer.noSpeechTokenID,
                 logits: logitsScratch
             )
-            let (detectedLangID, langConfidence) = WhisperHallucinationGuard.detectLanguageAndConfidence(
-                fromSOTLogits: logitsScratch
-            )
-            let langTokenID: Int
-            let detectedLangCode: String
-            if let explicitID = tokenizer.resolveLanguageTokenID(configuration.language) {
-                langTokenID = explicitID
-                detectedLangCode = tokenizer.idToLanguageCode[explicitID] ?? configuration.language
-            } else {
-                langTokenID = detectedLangID
-                detectedLangCode = tokenizer.idToLanguageCode[detectedLangID] ?? "en"
-            }
-
-            if sotNoSpeechProb >= 0.85 {
-                return DecodedPassOutput(
-                    rawText: "",
-                    detectedLanguage: detectedLangCode,
-                    generatedTokenCount: 0,
-                    generatedTokenIDs: [],
-                    noSpeechProb: sotNoSpeechProb,
-                    languageConfidence: langConfidence,
-                    firstTokenLogProb: 0,
-                    minTokenLogProb: 0,
-                    avgLogProb: 0,
-                    compressionRatio: 1.0,
-                    hitLoopCutoff: false,
-                    suppressionReason: String(format: "sot_no_speech_fast_exit(%.2f)", sotNoSpeechProb),
-                    decodeMs: (CFAbsoluteTimeGetCurrent() - tDec0) * 1000.0,
-                    usedBeamRescore: false,
-                    speculativeStats: nil
-                )
-            }
+            let noSpeechProb = max(sotNoSpeechProb, postTranscribeNoSpeechProb)
 
             // O(1) MLState decode helper
             let decMaskPtr = decMask.dataPointer.assumingMemoryBound(to: Float16.self)
@@ -2072,17 +2190,6 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                 }
                 return logits
             }
-
-            _ = try decodeStep(tokenID: langTokenID, position: curPos, usingState: state)
-            curPos += 1
-            let transcribeLogits = try decodeStep(tokenID: WhisperBPETokenizer.transcribeTokenID, position: curPos, usingState: state)
-            curPos += 1
-            convertLogits(transcribeLogits, into: &logitsScratch)
-            let postTranscribeNoSpeechProb = WhisperCoreMLANEEngine.softmaxProbability(
-                at: WhisperBPETokenizer.noSpeechTokenID,
-                logits: logitsScratch
-            )
-            let noSpeechProb = max(sotNoSpeechProb, postTranscribeNoSpeechProb)
             if noSpeechProb >= 0.85 {
                 return DecodedPassOutput(
                     rawText: "",

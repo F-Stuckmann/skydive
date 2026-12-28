@@ -88,7 +88,7 @@ public struct WhisperSpeculativePairConfiguration: Sendable, Equatable {
             variant: .largeV3Turbo,
             modelDirectory: turboResolved.path,
             language: language,
-            maxPromptTokens: 62,
+            maxPromptTokens: 60,
             computePreference: computePref,
             allowLegacyV1: false
         )
@@ -96,7 +96,7 @@ public struct WhisperSpeculativePairConfiguration: Sendable, Equatable {
             variant: .largeV3,
             modelDirectory: largeResolved.path,
             language: language,
-            maxPromptTokens: 62,
+            maxPromptTokens: 60,
             computePreference: computePref,
             allowLegacyV1: false
         )

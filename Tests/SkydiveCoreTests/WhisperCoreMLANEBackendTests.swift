@@ -827,13 +827,13 @@ final class WhisperCoreMLANEBackendTests: XCTestCase {
         )
         XCTAssertEqual(maxV2.reduce(0) { $0 + $1.count }, 162)
 
-        // Configuration maxPromptTokens clamping (0...224, default 62)
+        // Configuration maxPromptTokens clamping (0...224, default 60 so startofprev + 60 + sot + lang + transcribe == 64)
         let negCfg = WhisperCoreMLANEConfiguration(modelDirectory: "/tmp/m", maxPromptTokens: -10)
         let defCfg = WhisperCoreMLANEConfiguration(modelDirectory: "/tmp/m")
         let fullCfg = WhisperCoreMLANEConfiguration(modelDirectory: "/tmp/m", maxPromptTokens: 224)
         let highCfg = WhisperCoreMLANEConfiguration(modelDirectory: "/tmp/m", maxPromptTokens: 500)
         XCTAssertEqual(negCfg.maxPromptTokens, 0)
-        XCTAssertEqual(defCfg.maxPromptTokens, 62)
+        XCTAssertEqual(defCfg.maxPromptTokens, 60)
         XCTAssertEqual(fullCfg.maxPromptTokens, 224)
         XCTAssertEqual(highCfg.maxPromptTokens, 224)
 
@@ -1146,6 +1146,82 @@ final class WhisperCoreMLANEBackendTests: XCTestCase {
         XCTAssertEqual(shortCollected.values, ["verified"])
         XCTAssertEqual(drafterEngine.transcribeCalls, 1, "Short utterances (< 1.5s) must skip fallback Turbo draft")
         XCTAssertEqual(verifierEngine.recordedDraftTokens.last, [])
+    }
+
+    func testPromptSentenceBoundaryTruncationAndPrefixEchoGuardEdgeCases() throws {
+        // 1. Prefix-fragment echo guard edge cases
+        let prompt = "Path A now uses p50 and p80 over a 0.40s trailing window."
+        XCTAssertTrue(
+            WhisperHallucinationGuard.isLikelyPromptEcho(
+                transcript: "uses p50. Well, the second sentence didn't actually work.",
+                promptText: prompt
+            ),
+            "Leading prompt fragment followed by actual speech must be caught as prompt echo"
+        )
+        XCTAssertFalse(
+            WhisperHallucinationGuard.isLikelyPromptEcho(
+                transcript: "We should check p50 latency soon. That sounds good.",
+                promptText: prompt
+            ),
+            "Normal speech sharing a single technical term must NOT trigger echo guard"
+        )
+        XCTAssertFalse(
+            WhisperHallucinationGuard.isLikelyPromptEcho(
+                transcript: "Can we check p50 latency?",
+                promptText: prompt
+            )
+        )
+        XCTAssertFalse(
+            WhisperHallucinationGuard.isLikelyPromptEcho(
+                transcript: "It is. Really.",
+                promptText: "It is a test window."
+            ),
+            "Pure stopword leading fragment must NOT trigger echo guard"
+        )
+
+        // 2. Sentence/word boundary truncation and terminal punctuation (when tokenizer.json exists in checkout)
+        let tokURL = URL(fileURLWithPath: "experiments/models/whisper-large-v3-turbo-ane/tokenizer.json")
+        guard FileManager.default.fileExists(atPath: tokURL.path) else { return }
+        let tokenizer = try WhisperBPETokenizer(tokenizerURL: tokURL)
+
+        // maxTokens == 0 yields empty prompt
+        let empty = WhisperBeamScoring.resolvePromptTextAndIDs(
+            options: WhisperDecodingOptions(initialPromptText: "Working on CoreML"),
+            tokenizer: tokenizer,
+            maxTokens: 0
+        )
+        XCTAssertEqual(empty.text, "")
+        XCTAssertTrue(empty.tokenIDs.isEmpty)
+
+        // Unterminated prose gets terminal period
+        let short = WhisperBeamScoring.resolvePromptTextAndIDs(
+            options: WhisperDecodingOptions(initialPromptText: "Working on Whisper V2, CoreML:"),
+            tokenizer: tokenizer,
+            maxTokens: 60
+        )
+        XCTAssertTrue(short.text.hasSuffix("."), "Expected terminal period, got '\(short.text)'")
+        XCTAssertFalse(short.text.contains(":."), "Dangling colon should be stripped before period")
+        XCTAssertLessThanOrEqual(short.tokenIDs.count, 60)
+
+        // Term list gets terminal period
+        let terms = WhisperBeamScoring.resolvePromptTextAndIDs(
+            options: WhisperDecodingOptions(promptTerms: ["Skydive", "CoreML", "MLState"]),
+            tokenizer: tokenizer,
+            maxTokens: 60
+        )
+        XCTAssertTrue(terms.text.hasSuffix("."))
+
+        // Long multi-sentence prompt truncates cleanly at sentence/word boundary within maxTokens
+        let longProse = "We are optimizing Skydive voice dictation on Apple Neural Engine with Whisper Large V3. "
+            + "Path A now uses p50 and p80 percentile tracking over a 0.40s trailing window and avoids mid-sentence truncation completely."
+        let truncated = WhisperBeamScoring.resolvePromptTextAndIDs(
+            options: WhisperDecodingOptions(initialPromptText: longProse),
+            tokenizer: tokenizer,
+            maxTokens: 24
+        )
+        XCTAssertTrue(truncated.text.hasSuffix("."), "Truncated prompt must end cleanly with period: '\(truncated.text)'")
+        XCTAssertLessThanOrEqual(truncated.tokenIDs.count, 24)
+        XCTAssertTrue(truncated.text.contains("Whisper Large V3."))
     }
 }
 
