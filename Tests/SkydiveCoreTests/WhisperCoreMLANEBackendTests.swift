@@ -53,6 +53,27 @@ final class WhisperCoreMLANEBackendTests: XCTestCase {
         let speech = (0..<1600).map { i in Float(sin(Double(i) * 0.1)) * 0.08 }
         XCTAssertTrue(WhisperHallucinationGuard.hasSpeechEnergy(samples: speech))
 
+        // Quiet short off-axis utterance (160ms @ ~0.0035 RMS, peak 0.012) padded with 1.15s silence MUST pass windowed fallback
+        var paddedShort = [Float](repeating: 0.0001, count: 9_600) // 0.6s leading silence
+        paddedShort.append(contentsOf: (0..<2_560).map { i in Float(sin(Double(i) * 0.13)) * 0.012 }) // 160ms quiet speech
+        paddedShort.append(contentsOf: [Float](repeating: 0.0001, count: 8_800)) // 0.55s trailing silence
+        XCTAssertTrue(
+            WhisperHallucinationGuard.hasSpeechEnergy(samples: paddedShort),
+            "Short quiet off-axis utterance padded with pre-roll+hangover silence must pass windowed energy check"
+        )
+
+        // Single-frame click (10ms, peak=0.015 >= minPeakAmplitude, whole-clip RMS=0.0015 < minRMS) inside silence
+        // MUST fail windowed fallback (only 1 active 20ms window < 5 required).
+        var clickInSilence = [Float](repeating: 0.0001, count: 16_000)
+        for i in 4_000..<4_160 {
+            clickInSilence[i] = 0.015
+        }
+        XCTAssertFalse(WhisperHallucinationGuard.hasSpeechEnergy(samples: clickInSilence))
+
+        // Sub-peak ambient noise fails even when long
+        let subPeak = (0..<16_000).map { i in Float(sin(Double(i) * 0.1)) * 0.005 }
+        XCTAssertFalse(WhisperHallucinationGuard.hasSpeechEnergy(samples: subPeak))
+
         // Runaway single-token repetition detected at 6 identical tail tokens, not 5
         XCTAssertFalse(WhisperHallucinationGuard.isRunawayTokenLoop([10, 20, 42, 42, 42, 42, 42]))
         XCTAssertTrue(WhisperHallucinationGuard.isRunawayTokenLoop([10, 20, 42, 42, 42, 42, 42, 42]))

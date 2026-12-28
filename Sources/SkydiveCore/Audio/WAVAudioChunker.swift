@@ -448,6 +448,105 @@ public enum AudioSignalProcessor {
         return samples.map { max(-limit, min(limit, $0 * gain)) }
     }
 
+    /// Speech-aware active-RMS normalization for ASR frontends (Whisper & Qwen3-ASR).
+    /// Removes DC offset, estimates active speech RMS over 20 ms frames (ignoring pre-roll and
+    /// hangover silence padding), and boosts quiet off-axis microphone recordings toward
+    /// `targetRMSdBFS` while clamping both true peak (`ceiling`) and background noise floor
+    /// (`maxAmplifiedNoiseFloor`).
+    public static func normalizeSpeechForASR(
+        _ samples: [Float],
+        sampleRate: Double = 16_000.0,
+        targetRMSdBFS: Float = -20.0,
+        maxGain: Float = 14.0,
+        ceiling: Float = 0.95,
+        minPeakToBoost: Float = 0.002,
+        bypassActiveRMSAbove: Float = 0.08,
+        maxAmplifiedNoiseFloor: Float = 0.020
+    ) -> [Float] {
+        guard !samples.isEmpty else { return [] }
+
+        var sum: Double = 0
+        var centered = [Float](repeating: 0, count: samples.count)
+        for i in 0..<samples.count {
+            let s = samples[i]
+            let clean: Float = s.isFinite ? s : 0
+            centered[i] = clean
+            sum += Double(clean)
+        }
+        let mean = Float(sum / Double(samples.count))
+        var peak: Float = 0
+        for i in 0..<centered.count {
+            let v = centered[i] - mean
+            centered[i] = v
+            let a = abs(v)
+            if a > peak { peak = a }
+        }
+        guard peak >= minPeakToBoost else {
+            return centered
+        }
+
+        let safeRate = max(1_000.0, sampleRate.isFinite ? sampleRate : 16_000.0)
+        let win = max(1, Int((safeRate * 0.020).rounded()))
+        var frameRMS: [Float] = []
+        frameRMS.reserveCapacity((centered.count + win - 1) / win)
+        var idx = 0
+        while idx < centered.count {
+            let end = min(idx + win, centered.count)
+            let count = end - idx
+            var sumSq: Double = 0
+            for i in idx..<end {
+                let d = Double(centered[i])
+                sumSq += d * d
+            }
+            frameRMS.append(Float(sqrt(sumSq / Double(count))))
+            idx = end
+        }
+        guard !frameRMS.isEmpty else { return centered }
+
+        let sorted = frameRMS.sorted()
+        let p10Idx = Int(0.10 * Double(sorted.count - 1))
+        let p90Idx = Int(0.90 * Double(sorted.count - 1))
+        let p10 = sorted[p10Idx]
+        let p90 = sorted[p90Idx]
+
+        let activeThreshold = max(0.0025, min(p10 * 2.5, p90 * 0.40))
+        let activeFrames = frameRMS.filter { $0 >= activeThreshold }
+        let selectedFrames: [Float]
+        if !activeFrames.isEmpty {
+            selectedFrames = activeFrames
+        } else {
+            let topStart = Int(0.75 * Double(sorted.count - 1))
+            selectedFrames = Array(sorted[topStart...])
+        }
+
+        var activeSumSq: Double = 0
+        for r in selectedFrames {
+            let d = Double(r)
+            activeSumSq += d * d
+        }
+        let activeRMS = sqrt(activeSumSq / Double(selectedFrames.count))
+        guard activeRMS.isFinite, activeRMS >= 1e-10, activeRMS < Double(bypassActiveRMSAbove) else {
+            return centered
+        }
+
+        let target = pow(10.0, Double(targetRMSdBFS) / 20.0)
+        let limit = abs(ceiling)
+        var gain = min(Double(max(1.0, maxGain)), target / activeRMS)
+        gain = min(gain, Double(limit) / Double(peak))
+        if p10 > 0.0005 && p90 > p10 * 2.0 {
+            gain = min(gain, Double(maxAmplifiedNoiseFloor) / Double(p10))
+        }
+        guard gain > 1.02 else {
+            return centered
+        }
+
+        let gainF = Float(gain)
+        for i in 0..<centered.count {
+            centered[i] = max(-limit, min(limit, centered[i] * gainF))
+        }
+        return centered
+    }
+
     /// Applies a short linear fade-in/fade-out ramp in place to PCM16 little-endian WAV bytes
     /// to eliminate onset/offset clicks on neural TTS chunks (e.g., Supertonic 3).
     public static func applyFadeEdgesPCM16WAV(_ wavData: Data, fadeMs: Double = 6.0) -> Data {

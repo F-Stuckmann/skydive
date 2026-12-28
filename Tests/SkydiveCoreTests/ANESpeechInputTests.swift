@@ -404,4 +404,59 @@ final class ANESpeechInputTests: XCTestCase {
         XCTAssertEqual(intSnap?.samples[0] ?? 0, 0.5, accuracy: 1e-4)
         XCTAssertEqual(intSnap?.samples[1] ?? 0, -0.5, accuracy: 1e-4)
     }
+
+    func testNormalizeSpeechForASROffAxisQuietSpeechAndEdgeCases() {
+        let rate = 16_000.0
+
+        // 1. Empty input
+        XCTAssertTrue(AudioSignalProcessor.normalizeSpeechForASR([]).isEmpty)
+
+        // 2. NaN / Inf sanitization & pure silence untouched
+        let dirtySilence: [Float] = [.nan, .infinity, -.infinity, 0.0, 0.0002, -0.0002]
+        let cleanedSilence = AudioSignalProcessor.normalizeSpeechForASR(dirtySilence)
+        XCTAssertEqual(cleanedSilence.count, dirtySilence.count)
+        XCTAssertTrue(cleanedSilence.allSatisfy(\.isFinite))
+        XCTAssertLessThan(cleanedSilence.map(abs).max() ?? 1, 0.001)
+
+        // 3. DC offset removal
+        let dcOnly = [Float](repeating: 0.05, count: 1600)
+        let centered = AudioSignalProcessor.normalizeSpeechForASR(dcOnly)
+        XCTAssertLessThan(centered.map(abs).max() ?? 1, 1e-5)
+
+        // 4. Quiet off-axis speech (actRMS ~0.008, peak ~0.066) padded with silence boosts > 4x toward -20 dBFS
+        var offAxis: [Float] = [Float](repeating: 0.0003, count: Int(rate * 1.2))
+        var speechPart: [Float] = []
+        for i in 0..<Int(rate * 1.2) {
+            let env: Float = (i % 4000 < 200) ? 0.066 : 0.0113
+            speechPart.append(env * sin(Float(i) * 0.12))
+        }
+        offAxis.append(contentsOf: speechPart)
+        offAxis.append(contentsOf: [Float](repeating: 0.0003, count: Int(rate * 1.0)))
+
+        let boosted = AudioSignalProcessor.normalizeSpeechForASR(offAxis, sampleRate: rate)
+        let origPeak = offAxis.map(abs).max() ?? 0
+        let boostedPeak = boosted.map(abs).max() ?? 0
+        let gainRatio = boostedPeak / max(origPeak, 1e-9)
+        XCTAssertGreaterThan(gainRatio, 6.0, "Off-axis quiet speech must receive more than legacy 4x whole-clip gain cap")
+        XCTAssertLessThanOrEqual(boostedPeak, 0.9501, "Peak must be capped safely at ceiling=0.95")
+
+        // 5. Already-loud speech (activeRMS >= 0.08) is untouched (modulo DC removal)
+        let loud = (0..<Int(rate * 0.5)).map { i in Float(0.25 * sin(Double(i) * 0.1)) }
+        let loudOut = AudioSignalProcessor.normalizeSpeechForASR(loud, sampleRate: rate)
+        XCTAssertEqual(loudOut.map(abs).max() ?? 0, loud.map(abs).max() ?? 0, accuracy: 0.01)
+
+        // 6. Noisy background floor (p10 = 0.003, p90 = 0.015) caps gain so amplified noise floor <= 0.020
+        var noisy: [Float] = []
+        for i in 0..<Int(rate * 0.8) {
+            noisy.append(Float(0.00425 * sin(Double(i) * 0.37))) // p10 ~0.0030
+        }
+        for i in 0..<Int(rate * 0.8) {
+            noisy.append(Float(0.0212 * sin(Double(i) * 0.11))) // p90 ~0.015
+        }
+        let noisyOut = AudioSignalProcessor.normalizeSpeechForASR(noisy, sampleRate: rate, maxAmplifiedNoiseFloor: 0.020)
+        let origNoisyPeak = noisy.map(abs).max() ?? 1
+        let outNoisyPeak = noisyOut.map(abs).max() ?? 0
+        let noisyGain = outNoisyPeak / origNoisyPeak
+        XCTAssertLessThanOrEqual(noisyGain * 0.0030, 0.021, "Amplified background noise floor must stay <= 0.020")
+    }
 }

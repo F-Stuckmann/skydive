@@ -1157,22 +1157,10 @@ public actor Qwen3ASRHybridBackend: OfflineCapableSpeechInputBackend {
             let durationSec = Double(mono16kSamples.count) / Double(WhisperMelSpectrogramExtractor.sampleRate)
 
             // 1. Pure-Swift Accelerate Whisper 128-bin log-mel extraction
-            // Apply bounded RMS boost for quiet desk-distance MacBook microphones so Whisper's
-            // non-gain-invariant `(log10(mel) + 4.0) * 0.25` features stay in-distribution without boosting silence.
+            // Apply speech-aware active-RMS normalization for quiet off-axis MacBook microphones so
+            // Whisper's non-gain-invariant `(log10(mel) + 4.0) * 0.25` features stay in-distribution without boosting silence.
             let tMel0 = CFAbsoluteTimeGetCurrent()
-            let effectiveSamples: [Float]
-            if AudioSignalProcessor.hasAudiblePeak(mono16kSamples, minPeak: 0.003),
-               HysteresisVAD.computeRMS(mono16kSamples) < 0.04
-            {
-                effectiveSamples = AudioSignalProcessor.normalizeRMS(
-                    mono16kSamples,
-                    targetRMSdBFS: -20.0,
-                    maxGain: 4.0,
-                    ceiling: 0.98
-                )
-            } else {
-                effectiveSamples = mono16kSamples
-            }
+            let effectiveSamples = AudioSignalProcessor.normalizeSpeechForASR(mono16kSamples)
             let windows = WhisperMelSpectrogramExtractor.buildEncoderWindows(mono16kSamples: effectiveSamples)
             guard !windows.isEmpty else { throw Qwen3ASRError.emptyAudio }
             let melMs = (CFAbsoluteTimeGetCurrent() - tMel0) * 1000.0

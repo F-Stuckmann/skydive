@@ -234,6 +234,8 @@ public enum WhisperCoreMLANEError: Error, Sendable, LocalizedError {
 /// low-confidence gibberish, and runaway token repetition loops.
 public enum WhisperHallucinationGuard {
     /// Returns true if the PCM clip has sufficient peak & RMS speech energy to justify running ANE inference.
+    /// Checks whole-clip RMS first, then falls back to scanning 20 ms windows so short quiet off-axis
+    /// utterances padded with pre-roll + hangover silence are not falsely dropped.
     public static func hasSpeechEnergy(
         samples: [Float],
         minPeakAmplitude: Float = 0.008,
@@ -247,8 +249,33 @@ public enum WhisperHallucinationGuard {
             if a > peak { peak = a }
             sumSq += Double(s) * Double(s)
         }
+        guard peak >= minPeakAmplitude else { return false }
         let rms = Float(sqrt(sumSq / Double(samples.count)))
-        return peak >= minPeakAmplitude && rms >= minRMS
+        if rms >= minRMS { return true }
+
+        // Windowed fallback: >= 100 ms (5 x 20 ms windows @ 16 kHz) above minRMS * 1.25.
+        let windowSamples = 320
+        let windowFloor = minRMS * 1.25
+        let requiredActiveWindows = 5
+        var activeWindows = 0
+        var idx = 0
+        while idx < samples.count {
+            let end = min(idx + windowSamples, samples.count)
+            let count = end - idx
+            var winSumSq: Double = 0
+            for i in idx..<end {
+                let d = Double(samples[i])
+                winSumSq += d * d
+            }
+            if Float(sqrt(winSumSq / Double(count))) >= windowFloor {
+                activeWindows += 1
+                if activeWindows >= requiredActiveWindows {
+                    return true
+                }
+            }
+            idx = end
+        }
+        return false
     }
 
     /// Detects runaway token loops during live autoregressive decoding so we abort immediately
@@ -799,19 +826,7 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
             )
         }
 
-        let effectiveSamples: [Float]
-        if AudioSignalProcessor.hasAudiblePeak(samples, minPeak: 0.003),
-           HysteresisVAD.computeRMS(samples) < 0.04
-        {
-            effectiveSamples = AudioSignalProcessor.normalizeRMS(
-                samples,
-                targetRMSdBFS: -20.0,
-                maxGain: 4.0,
-                ceiling: 0.98
-            )
-        } else {
-            effectiveSamples = samples
-        }
+        let effectiveSamples = AudioSignalProcessor.normalizeSpeechForASR(samples)
 
         var chunkTexts: [String] = []
         var totalMelMs = 0.0
@@ -1315,20 +1330,8 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
             )
         }
 
-        // Apply bounded RMS boost for quiet desk-distance MacBook microphones without boosting silence.
-        let effectiveSamples: [Float]
-        if AudioSignalProcessor.hasAudiblePeak(samples, minPeak: 0.003),
-           HysteresisVAD.computeRMS(samples) < 0.04
-        {
-            effectiveSamples = AudioSignalProcessor.normalizeRMS(
-                samples,
-                targetRMSdBFS: -20.0,
-                maxGain: 4.0,
-                ceiling: 0.98
-            )
-        } else {
-            effectiveSamples = samples
-        }
+        // Apply speech-aware active-RMS normalization for quiet off-axis microphones without boosting silence.
+        let effectiveSamples = AudioSignalProcessor.normalizeSpeechForASR(samples)
 
         // Split long utterances (>30s) into 30s chunks cleanly.
         var chunkTexts: [String] = []
