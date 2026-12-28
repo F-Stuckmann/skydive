@@ -50,6 +50,7 @@ public struct HysteresisVAD: Sendable {
     private var activeSpeechPeakRMS: Float = 0
     private var utterancePeakRMS: Float = 0
     private var recentFrameRMS: [Float] = []
+    private var recentFrameCrestFactors: [Float] = []
     private var preEncodeEmittedForCurrentSilence: Bool = false
     public private(set) var lastCompletionReason: CompletionReason = .none
 
@@ -84,12 +85,27 @@ public struct HysteresisVAD: Sendable {
     /// Current learned ambient noise floor RMS estimate.
     public var currentNoiseFloorEstimate: Float { estimatedNoiseFloor }
 
+    /// Physical upper bound for the adaptive noise floor, derived directly from
+    /// `maxAdaptiveReleaseThreshold` rather than a hardcoded room-noise guess.
+    public var maxAdaptiveNoiseFloor: Float {
+        max(releaseThreshold, maxAdaptiveReleaseThreshold / 1.5)
+    }
+
+    /// Scale-invariant sustained-speech gate thresholds derived from the active adaptive
+    /// ambient floor so all STT backends share one canonical boundary.
+    public var sustainedSpeechGateThresholds: (frameRMSFloor: Float, minPeak: Float) {
+        let floor = max(releaseThreshold, estimatedNoiseFloor)
+        let frameFloor = max(0.0022, min(maxAdaptiveOnsetThreshold, floor * 1.6))
+        let minPeak = max(0.0030, min(maxAdaptiveOnsetThreshold * 2.0, floor * 2.5))
+        return (frameFloor, minPeak)
+    }
+
     /// Feeds ambient/non-speech segment RMS back into the adaptive noise floor estimate so
-    /// rejected clicks or breathing bursts raise the threshold against repeated false triggers.
+    /// rejected clicks or breathing bursts calibrate the threshold against repeated false triggers.
     public mutating func observeAmbientNoise(rms: Float) {
         guard adaptiveNoiseFloor, rms.isFinite, rms > 0 else { return }
-        let clamped = min(rms, 0.012)
-        let alpha: Float = 0.20
+        let clamped = min(rms, maxAdaptiveNoiseFloor)
+        let alpha: Float = 0.45
         estimatedNoiseFloor = max(estimatedNoiseFloor, estimatedNoiseFloor * (1.0 - alpha) + clamped * alpha)
     }
 
@@ -106,8 +122,8 @@ public struct HysteresisVAD: Sendable {
             onsetDurationSeconds: 0.080,
             preRollSeconds: 0.40,
             adaptiveNoiseFloor: true,
-            maxAdaptiveOnsetThreshold: 0.035,
-            maxAdaptiveReleaseThreshold: 0.022
+            maxAdaptiveOnsetThreshold: 0.35,
+            maxAdaptiveReleaseThreshold: 0.25
         )
     }
 
@@ -195,10 +211,19 @@ public struct HysteresisVAD: Sendable {
         let maxOnsetCarrySamples = onsetDurationSeconds.map { max(0, Int(($0 * sampleRate).rounded())) } ?? 0
 
         if adaptiveNoiseFloor {
-            recentFrameRMS.append(min(rms, 0.035))
+            var framePeak: Float = 0
+            for s in monoSamples {
+                let a = abs(s)
+                if a > framePeak { framePeak = a }
+            }
+            recentFrameRMS.append(min(rms, 1.0))
+            recentFrameCrestFactors.append(rms > 1e-6 ? (framePeak / rms) : 1.0)
             let windowCapacity = max(25, Int((2.5 / max(frameDuration, 0.01)).rounded()))
             if recentFrameRMS.count > windowCapacity {
                 recentFrameRMS.removeFirst(recentFrameRMS.count - windowCapacity)
+            }
+            if recentFrameCrestFactors.count > windowCapacity {
+                recentFrameCrestFactors.removeFirst(recentFrameCrestFactors.count - windowCapacity)
             }
         }
 
@@ -250,10 +275,18 @@ public struct HysteresisVAD: Sendable {
                 consecutiveOnsetFrames = 0
                 onsetAccumulatedSeconds = 0
                 if adaptiveNoiseFloor {
-                    let clampedSample = min(rms, 0.01)
+                    let clampedSample = min(rms, maxAdaptiveNoiseFloor)
                     // Converge quickly during the first ~300 ms of quiet audio so real room/fan noise
                     // is learned immediately instead of triggering false onset on ambient background.
-                    let alpha: Float = noiseFloorWarmupFrames < 15 ? 0.25 : 0.05
+                    // Allow gentle downward recovery when moving to a quieter environment.
+                    let alpha: Float
+                    if noiseFloorWarmupFrames < 15 {
+                        alpha = 0.25
+                    } else if clampedSample < estimatedNoiseFloor {
+                        alpha = 0.08
+                    } else {
+                        alpha = 0.05
+                    }
                     estimatedNoiseFloor = estimatedNoiseFloor * (1.0 - alpha) + clampedSample * alpha
                     noiseFloorWarmupFrames += 1
                 }
@@ -281,6 +314,7 @@ public struct HysteresisVAD: Sendable {
         utterancePeakRMS = max(utterancePeakRMS, rms)
 
         if adaptiveNoiseFloor {
+            let maxFloor = maxAdaptiveNoiseFloor
             let trailCount = max(8, Int((0.30 / max(frameDuration, 0.01)).rounded()))
             if accumulatedDuration >= 0.50 && recentFrameRMS.count >= trailCount {
                 let trail = recentFrameRMS.suffix(trailCount)
@@ -293,16 +327,16 @@ public struct HysteresisVAD: Sendable {
                     trailSum += v
                 }
                 let trailMean = trailSum / Float(trail.count)
-                // Path A: Post-speech trailing noise plateau above frozen floor.
+                // Path A: Scale-invariant post-speech trailing noise plateau above frozen floor.
                 if utterancePeakRMS >= max(onsetThreshold * 2.5, trailMean * 1.8),
                    trailMean <= utterancePeakRMS * 0.45,
                    trailMax <= max(trailMin * 1.45, trailMean * 1.25),
-                   trailMean <= 0.016,
+                   trailMean <= maxFloor,
                    trailMean > estimatedNoiseFloor
                 {
                     estimatedNoiseFloor = max(
                         estimatedNoiseFloor,
-                        min(0.016, estimatedNoiseFloor * 0.4 + trailMean * 0.6)
+                        min(maxFloor, estimatedNoiseFloor * 0.3 + trailMean * 0.7)
                     )
                     if silenceDuration == 0 && rms < currentEffectiveReleaseThreshold {
                         silenceDuration = min(
@@ -313,17 +347,22 @@ public struct HysteresisVAD: Sendable {
                 }
             }
 
-            // Path B: Stationary ambient hum false-trigger on mic open (no speech modulation).
+            // Path B: Scale-invariant stationary broadband ambient hum false-trigger on mic open.
             let humCount = max(20, Int((1.5 / max(frameDuration, 0.01)).rounded()))
-            if accumulatedDuration >= 1.5 && recentFrameRMS.count >= humCount {
+            if accumulatedDuration >= 1.5 && recentFrameRMS.count >= humCount && recentFrameCrestFactors.count >= humCount {
                 let sorted = recentFrameRMS.suffix(humCount).sorted()
                 let p10 = sorted[max(0, Int(Double(sorted.count - 1) * 0.10))]
                 let p90 = sorted[min(sorted.count - 1, Int(Double(sorted.count - 1) * 0.90))]
-                if p90 <= 0.014,
-                   p90 <= max(p10 * 1.28, 0.0008),
-                   p10 > estimatedNoiseFloor * 1.25
+                let crestSlice = recentFrameCrestFactors.suffix(humCount)
+                let meanCrest = crestSlice.reduce(Float(0), +) / Float(crestSlice.count)
+                // Flat envelope + broadband crest factor (>= 1.75 distinguishes real room/fan/HVAC
+                // noise at any mic gain from pure single-frequency tones with crest ~sqrt(2)=1.414).
+                if p90 <= maxFloor,
+                   p90 <= max(p10 * 1.35, 0.0008),
+                   p10 > estimatedNoiseFloor * 1.25,
+                   meanCrest >= 1.75
                 {
-                    estimatedNoiseFloor = max(estimatedNoiseFloor, min(0.014, p10))
+                    estimatedNoiseFloor = max(estimatedNoiseFloor, min(maxFloor, p10))
                 }
             }
         }
@@ -397,7 +436,9 @@ public struct HysteresisVAD: Sendable {
         speechBuffer.removeAll(keepingCapacity: false)
     }
 
-    public mutating func reset() {
+    /// Resets active utterance and pending buffers while preserving the learned ambient room
+    /// noise floor across focus switches or mic re-opens in the same environment.
+    public mutating func resetUtterancePreservingNoiseFloor() {
         consecutiveOnsetFrames = 0
         onsetAccumulatedSeconds = 0
         isSpeaking = false
@@ -405,15 +446,20 @@ public struct HysteresisVAD: Sendable {
         accumulatedDuration = 0
         activeSpeechPeakRMS = 0
         utterancePeakRMS = 0
-        recentFrameRMS.removeAll(keepingCapacity: false)
         preEncodeEmittedForCurrentSilence = false
         preRollFrames.removeAll(keepingCapacity: false)
         preRollSamples.removeAll(keepingCapacity: false)
         pendingSubFrameSamples.removeAll(keepingCapacity: false)
         speechBuffer.removeAll(keepingCapacity: false)
+        lastCompletionReason = .none
+    }
+
+    public mutating func reset() {
+        resetUtterancePreservingNoiseFloor()
+        recentFrameRMS.removeAll(keepingCapacity: false)
+        recentFrameCrestFactors.removeAll(keepingCapacity: false)
         estimatedNoiseFloor = 0.0005
         noiseFloorWarmupFrames = 0
-        lastCompletionReason = .none
     }
 
     public static func computeRMS(_ samples: [Float]) -> Float {

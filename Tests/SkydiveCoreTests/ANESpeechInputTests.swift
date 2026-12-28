@@ -453,11 +453,11 @@ final class ANESpeechInputTests: XCTestCase {
         // Lower RMS must not lower the floor
         offAxisVAD.observeAmbientNoise(rms: 0.0001)
         XCTAssertEqual(offAxisVAD.currentNoiseFloorEstimate, raisedFloor)
-        // Extreme RMS is clamped to 0.012
+        // Extreme RMS is clamped to maxAdaptiveNoiseFloor (derived from maxAdaptiveReleaseThreshold)
         for _ in 0..<40 {
             offAxisVAD.observeAmbientNoise(rms: 0.5)
         }
-        XCTAssertLessThanOrEqual(offAxisVAD.currentNoiseFloorEstimate, 0.012 + 1e-6)
+        XCTAssertLessThanOrEqual(offAxisVAD.currentNoiseFloorEstimate, offAxisVAD.maxAdaptiveNoiseFloor + 1e-6)
     }
 
     func testNormalizeSpeechForASROffAxisQuietSpeechAndEdgeCases() {
@@ -573,44 +573,92 @@ final class ANESpeechInputTests: XCTestCase {
 
     func testHysteresisVADRecoversFromImmediateElevatedAmbientFanNoiseWithoutLockingToMaxCap() {
         let rate = 16_000.0
-        func sine(durationSec: Double, rms: Double, freqPhase: Double = 0.17) -> [Float] {
+        func sine(durationSec: Double, rms: Double, freqPhase: Double = 0.09) -> [Float] {
             let count = Int((rate * durationSec).rounded())
             let amp = rms * sqrt(2.0)
             return (0..<count).map { i in Float(amp * sin(Double(i) * freqPhase)) }
         }
-
-        // Case 1 (exact user bug): 0.008 RMS steady fan noise from t=0 (above 0.0035 onset!)
-        // + 1.5s speech (0.04 RMS) + 1.5s trailing 0.008 RMS fan noise.
-        var vad1 = HysteresisVAD.makeContinuousDictationVAD(maxUtteranceSeconds: 28.0)
-        var wave1: [Float] = []
-        wave1.append(contentsOf: sine(durationSec: 0.4, rms: 0.008, freqPhase: 0.19))
-        wave1.append(contentsOf: sine(durationSec: 1.5, rms: 0.040, freqPhase: 0.09))
-        wave1.append(contentsOf: sine(durationSec: 1.5, rms: 0.008, freqPhase: 0.19))
-
-        let actions1 = vad1.processFrames(monoSamples: wave1, sampleRate: rate)
-        let completed1 = actions1.compactMap { action -> [Float]? in
-            if case .utteranceComplete(let seg) = action { return seg }
-            return nil
+        // Deterministic LCG broadband noise (realistic room/fan crest factor ~2.5-3.5).
+        func broadbandNoise(durationSec: Double, targetRMS: Double, seed: UInt64 = 0x5EED_CAFE) -> [Float] {
+            let count = Int((rate * durationSec).rounded())
+            var state = seed
+            var raw: [Float] = []
+            raw.reserveCapacity(count)
+            var sumSq: Double = 0
+            for _ in 0..<count {
+                // Sum 3 uniform values -> bell-shaped crest factor ~2.5-3.2 matching real mic/fan noise.
+                var acc: Double = 0
+                for _ in 0..<3 {
+                    state = state &* 6364136223846793005 &+ 1442695040888963407
+                    let u = Double((state >> 33) & 0x7FFF_FFFF) / Double(0x7FFF_FFFF)
+                    acc += (u * 2.0 - 1.0)
+                }
+                let s = acc / 3.0
+                raw.append(Float(s))
+                sumSq += s * s
+            }
+            let rms = sqrt(sumSq / Double(max(1, count)))
+            let scale = Float(targetRMS / max(rms, 1e-9))
+            return raw.map { $0 * scale }
         }
-        XCTAssertFalse(completed1.isEmpty, "VAD must release after speech stops even when ambient fan noise is 0.008 RMS from t=0")
-        XCTAssertEqual(vad1.lastCompletionReason, .hangover)
-        XCTAssertLessThan(Double(completed1[0].count) / rate, 4.5)
-        XCTAssertFalse(vad1.isCurrentlySpeaking)
 
-        // Case 2: stationary ambient hum only (no speech) self-releases via Path B and does not re-trigger.
+        // Case 1: Multi-gain scale invariance (0.008, 0.025 reproducing user's 0.0189 RMS, and 0.060 RMS).
+        // Zero hardcoded ceiling must trap the VAD at any microphone gain level.
+        for ambientRMS in [0.008, 0.025, 0.060] {
+            var vad = HysteresisVAD.makeContinuousDictationVAD(maxUtteranceSeconds: 28.0)
+            var wave: [Float] = []
+            wave.append(contentsOf: broadbandNoise(durationSec: 0.4, targetRMS: ambientRMS, seed: 101))
+            wave.append(contentsOf: sine(durationSec: 1.5, rms: ambientRMS * 3.5, freqPhase: 0.09))
+            wave.append(contentsOf: broadbandNoise(durationSec: 1.5, targetRMS: ambientRMS, seed: 202))
+
+            let actions = vad.processFrames(monoSamples: wave, sampleRate: rate)
+            let completed = actions.compactMap { action -> [Float]? in
+                if case .utteranceComplete(let seg) = action { return seg }
+                return nil
+            }
+            XCTAssertFalse(
+                completed.isEmpty,
+                "VAD must release after speech stops at ambientRMS=\(ambientRMS)"
+            )
+            XCTAssertEqual(
+                vad.lastCompletionReason,
+                .hangover,
+                "VAD must release via hangover (not maxDuration) at ambientRMS=\(ambientRMS)"
+            )
+            XCTAssertLessThan(Double(completed[0].count) / rate, 4.5)
+            XCTAssertFalse(vad.isCurrentlySpeaking)
+        }
+
+        // Case 2: Stationary broadband noise only (0.025 RMS — above old 0.014/0.016 caps) self-releases
+        // via Path B and learned floor prevents re-triggering across subsequent steady room noise.
         var vad2 = HysteresisVAD.makeContinuousDictationVAD(maxUtteranceSeconds: 28.0)
-        let humActions = vad2.processFrames(monoSamples: sine(durationSec: 4.0, rms: 0.008, freqPhase: 0.19), sampleRate: rate)
+        let humActions = vad2.processFrames(
+            monoSamples: broadbandNoise(durationSec: 4.0, targetRMS: 0.025, seed: 303),
+            sampleRate: rate
+        )
         let humCompleted = humActions.compactMap { action -> [Float]? in
             if case .utteranceComplete(let seg) = action { return seg }
             return nil
         }
-        XCTAssertEqual(humCompleted.count, 1, "Stationary 0.008 RMS fan hum must self-release well before 28s cap")
+        XCTAssertEqual(humCompleted.count, 1, "Stationary 0.025 RMS broadband noise must self-release well before 28s cap")
         XCTAssertEqual(vad2.lastCompletionReason, .hangover)
-        XCTAssertGreaterThan(vad2.currentNoiseFloorEstimate, 0.006)
+        XCTAssertGreaterThan(vad2.currentNoiseFloorEstimate, 0.018)
         XCTAssertFalse(vad2.isCurrentlySpeaking)
 
-        let postHumActions = vad2.processFrames(monoSamples: sine(durationSec: 2.0, rms: 0.008, freqPhase: 0.19), sampleRate: rate)
-        XCTAssertFalse(postHumActions.contains(.speechStarted), "Learned ambient floor must prevent re-triggering on steady 0.008 RMS fan hum")
+        let postHumActions = vad2.processFrames(
+            monoSamples: broadbandNoise(durationSec: 2.0, targetRMS: 0.025, seed: 404),
+            sampleRate: rate
+        )
+        XCTAssertFalse(postHumActions.contains(.speechStarted), "Learned ambient floor must prevent re-triggering on steady 0.025 RMS noise")
+
+        // Case 2b: resetUtterancePreservingNoiseFloor preserves learned ambient floor while clearing speaking state.
+        let learnedFloor = vad2.currentNoiseFloorEstimate
+        let gateBefore = vad2.sustainedSpeechGateThresholds
+        vad2.resetUtterancePreservingNoiseFloor()
+        XCTAssertFalse(vad2.isCurrentlySpeaking)
+        XCTAssertEqual(vad2.currentNoiseFloorEstimate, learnedFloor, accuracy: 1e-6)
+        XCTAssertGreaterThan(gateBefore.frameRMSFloor, 0.025, "Canonical speech gate must scale above 0.008 old cap")
+        XCTAssertGreaterThan(gateBefore.minPeak, 0.040, "Canonical minPeak must scale above 0.015 old cap")
 
         // Case 3: loud continuous speech with zero silence still completes via .maxDuration without premature cutoff.
         var vad3 = HysteresisVAD.makeContinuousDictationVAD(maxUtteranceSeconds: 4.0)

@@ -1480,15 +1480,13 @@ public actor Qwen3ASRHybridBackend: OfflineCapableSpeechInputBackend {
                     lastSpeechActive = false
                     handler(.vadSpeechDetected(false))
                 }
-                let noiseFloor = vad.currentNoiseFloorEstimate
-                let dynFrameFloor = max(0.0022, min(0.008, noiseFloor * 1.8))
-                let dynMinPeak = max(0.0030, min(0.015, noiseFloor * 2.8))
+                let speechGate = vad.sustainedSpeechGateThresholds
                 guard AudioSignalProcessor.hasSustainedSpeech(
                     completed,
                     sampleRate: sampleRate,
                     minActiveSeconds: 0.10,
-                    frameRMSFloor: dynFrameFloor,
-                    minPeak: dynMinPeak
+                    frameRMSFloor: speechGate.frameRMSFloor,
+                    minPeak: speechGate.minPeak
                 ) else {
                     vad.observeAmbientNoise(rms: HysteresisVAD.computeRMS(completed))
                     continue

@@ -244,7 +244,7 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
     public func discardBufferedVoice() async {
         sessionEpoch &+= 1
         let newEpoch = sessionEpoch
-        vad.reset()
+        vad.resetUtterancePreservingNoiseFloor()
         manualRecorder.reset()
         sessionIngestedSamples = 0
         sessionPeakRMS = 0
@@ -610,15 +610,13 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
                         lastSpeechActive = false
                         onEvent(.vadSpeechDetected(false))
                     }
-                    let noiseFloor = vad.currentNoiseFloorEstimate
-                    let dynFrameFloor = max(0.0022, min(0.008, noiseFloor * 1.8))
-                    let dynMinPeak = max(0.0030, min(0.015, noiseFloor * 2.8))
+                    let speechGate = vad.sustainedSpeechGateThresholds
                     guard AudioSignalProcessor.hasSustainedSpeech(
                         completed,
                         sampleRate: sampleRate,
                         minActiveSeconds: 0.10,
-                        frameRMSFloor: dynFrameFloor,
-                        minPeak: dynMinPeak
+                        frameRMSFloor: speechGate.frameRMSFloor,
+                        minPeak: speechGate.minPeak
                     ) else {
                         pendingSpec?.cancel()
                         sessionRejectedSegments += 1
@@ -666,11 +664,39 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
                     let d = drafter
                     let v = verifier
                     let sampleCount = candidate.count
+                    let isGPU = configuration.computePreference.isGPUAccelerated
+                    let shouldDraftInHangover = (sampleCount >= 24_000)
                     speculativeHangoverEpoch = epoch
                     speculativeHangoverTask = Task.detached(priority: .userInitiated) {
-                        async let largePre = try? v.preEncode(samples: candidate)
-                        async let turboDraft = try? d.transcribe(samples: candidate, decodingOptions: opts)
-                        let (preRes, draftRes) = await (largePre, turboDraft)
+                        if !shouldDraftInHangover {
+                            let preRes = try? await v.preEncode(samples: candidate)
+                            return SpeculativeHangoverResult(
+                                sampleCount: sampleCount,
+                                largePreEncoded: preRes,
+                                draftTokens: []
+                            )
+                        }
+                        if isGPU {
+                            async let largePre = try? await v.preEncode(samples: candidate)
+                            async let turboDraft = try? await d.transcribe(samples: candidate, decodingOptions: opts)
+                            let (preRes, draftRes) = await (largePre, turboDraft)
+                            return SpeculativeHangoverResult(
+                                sampleCount: sampleCount,
+                                largePreEncoded: preRes,
+                                draftTokens: draftRes?.generatedTokenIDs ?? []
+                            )
+                        }
+                        // Pure ANE shares a single hardware engine; serialize pre-encode then draft
+                        // to avoid context-switch contention spilling past the VAD hangover window.
+                        let preRes = try? await v.preEncode(samples: candidate)
+                        if Task.isCancelled {
+                            return SpeculativeHangoverResult(
+                                sampleCount: sampleCount,
+                                largePreEncoded: preRes,
+                                draftTokens: []
+                            )
+                        }
+                        let draftRes = try? await d.transcribe(samples: candidate, decodingOptions: opts)
                         return SpeculativeHangoverResult(
                             sampleCount: sampleCount,
                             largePreEncoded: preRes,
@@ -707,13 +733,21 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
                 let v = verifier
                 let samples = job.samples
                 let needPre = (usablePreEncoded == nil)
-                async let fallbackPre: PreEncodedWhisperChunk? = needPre ? (try? await v.preEncode(samples: samples)) : nil
-                async let fallbackDraft = try? await d.transcribe(samples: samples, decodingOptions: liveOptions)
-                let (preRes, draftRes) = await (fallbackPre, fallbackDraft)
-                if usablePreEncoded == nil {
-                    usablePreEncoded = preRes
+                if configuration.computePreference.isGPUAccelerated {
+                    async let fallbackPre: PreEncodedWhisperChunk? = needPre ? (try? await v.preEncode(samples: samples)) : nil
+                    async let fallbackDraft = try? await d.transcribe(samples: samples, decodingOptions: liveOptions)
+                    let (preRes, draftRes) = await (fallbackPre, fallbackDraft)
+                    if usablePreEncoded == nil {
+                        usablePreEncoded = preRes
+                    }
+                    usableDraftTokens = draftRes?.generatedTokenIDs ?? []
+                } else {
+                    if needPre {
+                        usablePreEncoded = try? await v.preEncode(samples: samples)
+                    }
+                    let draftRes = try? await d.transcribe(samples: samples, decodingOptions: liveOptions)
+                    usableDraftTokens = draftRes?.generatedTokenIDs ?? []
                 }
-                usableDraftTokens = draftRes?.generatedTokenIDs ?? []
             }
 
             let result = try await verifier.transcribeWithHints(
