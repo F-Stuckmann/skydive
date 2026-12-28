@@ -1053,10 +1053,7 @@ struct SkydiveCLI {
         let defaultLLM = CompositeStochasticBackend.makeDefaultMacOSStack()
         let llmBackend: any StochasticModelBackend
         if let ctxCfg = MetalDecodeBackendConfiguration.forContextSummarizer() {
-            llmBackend = CompositeStochasticBackend(backends: [
-                MetalDirectDecodeBackend(configuration: ctxCfg),
-                defaultLLM,
-            ])
+            llmBackend = MetalDirectDecodeBackend(configuration: ctxCfg)
         } else {
             llmBackend = defaultLLM
         }

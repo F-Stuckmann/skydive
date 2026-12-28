@@ -53,14 +53,22 @@ final class WindowContextSummarizerTests: XCTestCase {
         final class Counter: @unchecked Sendable {
             private let lock = NSLock()
             var value = 0
-            @discardableResult func next() -> Int { lock.withLock { value += 1; return value } }
+            var capturedMaxTokens: [Int] = []
+            @discardableResult func next(maxTokens: Int) -> Int {
+                lock.withLock {
+                    value += 1
+                    capturedMaxTokens.append(maxTokens)
+                    return value
+                }
+            }
             var current: Int { lock.withLock { value } }
+            var maxTokensHistory: [Int] { lock.withLock { capturedMaxTokens } }
         }
 
         let clock = ClockBox(Date(timeIntervalSince1970: 1_000))
         let callCounter = Counter()
         let backend = MockStochasticBackend(behavior: .handler { _, req in
-            let n = callCounter.next()
+            let n = callCounter.next(maxTokens: req.maxTokens)
             let topic = req.userPrompt.contains("Colab") ? "Colab" : "DAG"
             return #"{"asrInitialContext":"Working on \#(topic) pass \#(n) with exact terms.","keyTerms":["\#(topic)","V1","V4"],"topicSummary":"\#(topic) summary"}"#
         })
@@ -128,6 +136,7 @@ final class WindowContextSummarizerTests: XCTestCase {
         let resAExpired = await summarizer.summarizeRawInput(winAGlossary, focusSessionKey: "win-A")
         XCTAssertEqual(resAExpired.source, .llmGenerated)
         XCTAssertEqual(callCounter.current, 5)
+        XCTAssertTrue(callCounter.maxTokensHistory.allSatisfy { $0 >= 256 }, "Summarizer must allocate >= 256 tokens to avoid truncating dense keyTerms JSON")
     }
 
     func testWindowContextSummarizerFallbackOnFailureAndSanitization() async {

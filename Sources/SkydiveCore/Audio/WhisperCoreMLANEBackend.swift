@@ -3464,10 +3464,13 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
 
     private func processUtterance(_ job: PendingWhisperUtterance) async {
         do {
+            let hasPrompt = !(activeInitialContextPrompt?.isEmpty ?? true)
+            let hasTrieTerms = !activeKeyTerms.isEmpty
             let liveOptions: WhisperDecodingOptions
-            if let prompt = activeInitialContextPrompt, !prompt.isEmpty {
+            if hasPrompt || hasTrieTerms {
                 liveOptions = WhisperDecodingOptions(
-                    initialPromptText: prompt,
+                    trieBiasTerms: activeKeyTerms,
+                    initialPromptText: hasPrompt ? activeInitialContextPrompt : nil,
                     enablePromptEchoGuard: true
                 )
             } else {

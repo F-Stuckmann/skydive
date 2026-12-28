@@ -692,4 +692,90 @@ final class WhisperCoreMLANEBackendTests: XCTestCase {
         XCTAssertEqual(runner.capturedOptions[0], .default)
         XCTAssertEqual(runner.capturedOptions[1], custom)
     }
+
+    func testLiveProcessUtteranceForwardsInitialContextPromptAndTrieBiasTermsAndClearsOnFocusReset() async {
+        final class OptionCapturingRunner: WhisperANERunnerProtocol, @unchecked Sendable {
+            private let lock = NSLock()
+            var capturedOptions: [WhisperDecodingOptions] = []
+
+            func transcribe(
+                samples: [Float],
+                configuration: WhisperCoreMLANEConfiguration
+            ) throws -> WhisperANETranscriptionResult {
+                try transcribe(samples: samples, configuration: configuration, decodingOptions: .default)
+            }
+
+            func transcribe(
+                samples: [Float],
+                configuration: WhisperCoreMLANEConfiguration,
+                decodingOptions: WhisperDecodingOptions
+            ) throws -> WhisperANETranscriptionResult {
+                lock.lock()
+                capturedOptions.append(decodingOptions)
+                lock.unlock()
+                return WhisperANETranscriptionResult(
+                    text: "sum aggregation",
+                    variant: configuration.variant,
+                    detectedLanguage: "en",
+                    audioDurationSeconds: 1.0,
+                    melMs: 1,
+                    encoderMs: 1,
+                    decodeMs: 1,
+                    totalMs: 3,
+                    generatedTokenCount: 2,
+                    noSpeechProb: 0.01,
+                    avgLogProb: -0.1,
+                    compressionRatio: 1.0
+                )
+            }
+
+            func snapshot() -> [WhisperDecodingOptions] {
+                lock.lock()
+                defer { lock.unlock() }
+                return capturedOptions
+            }
+        }
+
+        let runner = OptionCapturingRunner()
+        let cfg = WhisperCoreMLANEConfiguration(variant: .largeV3Turbo, modelDirectory: "/tmp/mock-whisper")
+        let backend = WhisperCoreMLANEBackend(configuration: cfg, preloadedEngine: runner)
+        let samples = [Float](repeating: 0.05, count: 1600)
+
+        // 1. Default state: context-free greedy with no trie terms
+        await backend.debugProcessPendingUtterance(samples: samples) { _ in }
+
+        // 2. Both prose context and keyTerms populated: forwards both + echo guard
+        await backend.updateInitialContextPrompt(
+            "Working on socratic-DAG.",
+            keyTerms: ["sum aggregation", "V1", "V4"]
+        )
+        await backend.debugProcessPendingUtterance(samples: samples) { _ in }
+
+        // 3. Edge case: whitespace-only prose with non-empty keyTerms still activates trie bias + nil prompt
+        await backend.updateInitialContextPrompt("   ", keyTerms: ["V1"])
+        await backend.debugProcessPendingUtterance(samples: samples) { _ in }
+
+        // 4. Focus reset clears both prose prompt and trie bias terms back to .default
+        await backend.resetTranscriptionForFocusChange()
+        await backend.debugProcessPendingUtterance(samples: samples) { _ in }
+
+        let captured = runner.snapshot()
+        XCTAssertEqual(captured.count, 4)
+
+        XCTAssertEqual(captured[0], .default)
+        XCTAssertNil(captured[0].initialPromptText)
+        XCTAssertTrue(captured[0].trieBiasTerms.isEmpty)
+
+        XCTAssertEqual(captured[1].initialPromptText, "Working on socratic-DAG.")
+        XCTAssertEqual(captured[1].trieBiasTerms, ["sum aggregation", "V1", "V4"])
+        XCTAssertTrue(captured[1].enablePromptEchoGuard)
+
+        XCTAssertNil(captured[2].initialPromptText)
+        XCTAssertEqual(captured[2].trieBiasTerms, ["V1"])
+        XCTAssertTrue(captured[2].enablePromptEchoGuard)
+
+        XCTAssertEqual(captured[3], .default)
+        XCTAssertNil(captured[3].initialPromptText)
+        XCTAssertTrue(captured[3].trieBiasTerms.isEmpty)
+    }
 }

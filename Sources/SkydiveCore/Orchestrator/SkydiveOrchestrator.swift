@@ -479,10 +479,7 @@ public final class SkydiveOrchestrator {
         )
         let contextBackend: any StochasticModelBackend
         if let ctxCfg = MetalDecodeBackendConfiguration.forContextSummarizer(environment: env) {
-            contextBackend = CompositeStochasticBackend(backends: [
-                MetalDirectDecodeBackend(configuration: ctxCfg),
-                compositeBackend,
-            ])
+            contextBackend = MetalDirectDecodeBackend(configuration: ctxCfg)
         } else {
             contextBackend = compositeBackend
         }

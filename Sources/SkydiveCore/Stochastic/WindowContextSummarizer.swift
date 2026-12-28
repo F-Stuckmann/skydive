@@ -217,7 +217,7 @@ public actor WindowContextSummarizer {
         similarityThreshold: Double = 0.85,
         cacheTTLSeconds: TimeInterval = 120.0,
         maxCachedWindows: Int = 16,
-        llmTimeoutSeconds: TimeInterval = 3.0,
+        llmTimeoutSeconds: TimeInterval = 6.0,
         nowProvider: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.backend = backend
@@ -330,7 +330,7 @@ public actor WindowContextSummarizer {
                 systemInstructions: contract.systemInstructions,
                 userPrompt: userPrompt,
                 temperature: 0.1,
-                maxTokens: 160
+                maxTokens: 256
             )
             do {
                 let rawOutput = try await ExecutionDeadline.run(
