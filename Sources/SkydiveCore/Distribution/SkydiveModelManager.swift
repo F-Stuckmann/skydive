@@ -106,6 +106,33 @@ public struct DefaultModelDescriptor: Codable, Sendable, Equatable, Identifiable
     ]
 }
 
+/// Canonical policy determining when Skydive presents the startup default-model download prompt
+/// and which models are pre-selected for one-click download.
+public enum StartupModelPromptPolicy {
+    public static let suppressPromptDefaultsKey = "com.skydive.macos.suppressStartupModelPrompt"
+
+    public static func shouldPresentPrompt(
+        statuses: [ModelArtifactStatus],
+        userSuppressed: Bool
+    ) -> Bool {
+        guard !userSuppressed else { return false }
+        return statuses.contains { !$0.isInstalled }
+    }
+
+    public static func defaultSelectedModelIDs(
+        from statuses: [ModelArtifactStatus]
+    ) -> [DefaultModelID] {
+        statuses.filter { !$0.isInstalled }.map(\.id)
+    }
+
+    public static func estimatedDownloadMB(for ids: [DefaultModelID]) -> Int {
+        let unique = Set(ids)
+        return DefaultModelDescriptor.allDefaults
+            .filter { unique.contains($0.id) }
+            .reduce(0) { $0 + $1.approximateDownloadMB }
+    }
+}
+
 /// Live installation status for a default Skydive model.
 public struct ModelArtifactStatus: Codable, Sendable, Equatable, Identifiable {
     public var id: DefaultModelID { descriptor.id }
@@ -398,13 +425,27 @@ public struct SkydiveModelManager: Sendable {
         force: Bool = false,
         onProgress: @escaping @Sendable (ModelDownloadProgress) -> Void = { _ in }
     ) async throws -> [ModelArtifactStatus] {
-        var results: [ModelArtifactStatus] = []
-        for id in DefaultModelID.allCases {
-            if Task.isCancelled { throw ModelDownloadError.cancelled }
-            let st = try await downloadModel(id, force: force, onProgress: onProgress)
-            results.append(st)
+        try await downloadModels(DefaultModelID.allCases, force: force, onProgress: onProgress)
+    }
+
+    public func downloadModels(
+        _ ids: [DefaultModelID],
+        force: Bool = false,
+        onProgress: @escaping @Sendable (ModelDownloadProgress) -> Void = { _ in }
+    ) async throws -> [ModelArtifactStatus] {
+        var uniqueIDs: [DefaultModelID] = []
+        var seen = Set<DefaultModelID>()
+        for id in ids where seen.insert(id).inserted {
+            uniqueIDs.append(id)
         }
-        return results
+        guard !uniqueIDs.isEmpty else {
+            return statusSnapshot()
+        }
+        for id in uniqueIDs {
+            if Task.isCancelled { throw ModelDownloadError.cancelled }
+            _ = try await downloadModel(id, force: force, onProgress: onProgress)
+        }
+        return statusSnapshot()
     }
 
     public func downloadModel(

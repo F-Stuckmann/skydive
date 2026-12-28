@@ -112,6 +112,7 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
 
     private var hudPanel: NonActivatingHUDPanel?
     private var curatorWindowController: FlaggedDatasetCuratorWindowController?
+    private var modelsSetupWindowController: DefaultModelsSetupWindowController?
     private var permissionPollTimer: Timer?
     private var wakeObserver: NSObjectProtocol?
     private let updateManager = SkydiveUpdateManager()
@@ -217,7 +218,31 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
         }
         viewModel.refresh()
         viewModel.modelStatuses = modelManager.statusSnapshot()
+        let suppressModelPrompt = UserDefaults.standard.bool(
+            forKey: StartupModelPromptPolicy.suppressPromptDefaultsKey
+        )
+        if StartupModelPromptPolicy.shouldPresentPrompt(
+            statuses: viewModel.modelStatuses,
+            userSuppressed: suppressModelPrompt
+        ) {
+            showDefaultModelsSetupWindow()
+        }
         checkForUpdates(silent: true)
+    }
+
+    func showDefaultModelsSetupWindow() {
+        if modelsSetupWindowController == nil {
+            modelsSetupWindowController = DefaultModelsSetupWindowController(
+                viewModel: viewModel,
+                onDownloadSelected: { [weak self] ids in
+                    self?.downloadModels(ids, force: false)
+                },
+                onCancelDownload: { [weak self] in
+                    self?.cancelModelDownload()
+                }
+            )
+        }
+        modelsSetupWindowController?.show()
     }
 
     // MARK: - GitHub Self-Update & Default Model Downloads
@@ -361,14 +386,18 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func downloadDefaultModels(force: Bool = false) {
-        guard !viewModel.isDownloadingModels else { return }
+        downloadModels(DefaultModelID.allCases, force: force)
+    }
+
+    func downloadModels(_ ids: [DefaultModelID], force: Bool = false) {
+        guard !viewModel.isDownloadingModels, !ids.isEmpty else { return }
         viewModel.isDownloadingModels = true
         viewModel.modelDownloadError = nil
         activeModelDownloadTask?.cancel()
         activeModelDownloadTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let updated = try await self.modelManager.downloadDefaultModels(force: force) { [weak self] progress in
+                let updated = try await self.modelManager.downloadModels(ids, force: force) { [weak self] progress in
                     Task { @MainActor [weak self] in
                         self?.viewModel.activeModelDownload = progress
                     }
