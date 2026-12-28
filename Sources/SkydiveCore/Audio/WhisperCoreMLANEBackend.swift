@@ -384,6 +384,125 @@ public struct WhisperHotwordBiasTrie: Sendable {
     }
 }
 
+/// Telemetry for lossless speculative verification (e.g. Turbo 4L draft -> Large-v3 32L verify).
+public struct WhisperSpeculativeDecodeStats: Codable, Sendable, Equatable {
+    public let verifyCalls: Int
+    public let totalDraftTokens: Int
+    public let acceptedDraftTokens: Int
+    public let acceptedPerVerify: Double
+    public let acceptanceRate: Double
+    public let usedSpeculativeVerify: Bool
+
+    public init(
+        verifyCalls: Int,
+        totalDraftTokens: Int,
+        acceptedDraftTokens: Int,
+        acceptedPerVerify: Double,
+        acceptanceRate: Double,
+        usedSpeculativeVerify: Bool
+    ) {
+        self.verifyCalls = verifyCalls
+        self.totalDraftTokens = totalDraftTokens
+        self.acceptedDraftTokens = acceptedDraftTokens
+        self.acceptedPerVerify = acceptedPerVerify
+        self.acceptanceRate = acceptanceRate
+        self.usedSpeculativeVerify = usedSpeculativeVerify
+    }
+}
+
+/// Pure, deterministic helpers for lossless speculative drafting/verification and VAD hangover pre-encode reuse.
+public enum WhisperSpeculativeVerifier {
+    /// Selects up to `maxDraftCount` draft tokens aligned after `lastConfirmedToken`.
+    /// When the draft and target diverged slightly on the previous batch, performs a short
+    /// lookahead search so drafting re-synchronizes instead of collapsing for the rest of the clip.
+    public static func nextDraftWindow(
+        draftTokens: [Int],
+        cursor: Int,
+        lastConfirmedToken: Int?,
+        maxDraftCount: Int,
+        searchLookahead: Int = 6
+    ) -> (alignedCursor: Int, draftWindow: [Int]) {
+        guard maxDraftCount > 0, cursor >= 0, cursor < draftTokens.count else {
+            return (max(0, min(cursor, draftTokens.count)), [])
+        }
+        var aligned = cursor
+        if let lastTok = lastConfirmedToken, searchLookahead > 0 {
+            if cursor > 0 && draftTokens[cursor - 1] == lastTok {
+                aligned = cursor
+            } else {
+                let searchEnd = min(draftTokens.count, cursor + searchLookahead)
+                if let matchIdx = (cursor..<searchEnd).first(where: { draftTokens[$0] == lastTok }) {
+                    aligned = matchIdx + 1
+                }
+            }
+        }
+        guard aligned < draftTokens.count else {
+            return (aligned, [])
+        }
+        let end = min(draftTokens.count, aligned + maxDraftCount)
+        return (aligned, Array(draftTokens[aligned..<end]))
+    }
+
+    /// Evaluates one parallel target-model verification batch against a draft window.
+    /// Guarantees 100% lossless exact-greedy token identity with sequential `T=1` decoding.
+    public static func evaluateBatch(
+        draftWindow: [Int],
+        targetPredictions: [Int],
+        eosTokenID: Int
+    ) -> (acceptedTokens: [Int], matchedDraftCount: Int, hitEOS: Bool) {
+        guard !targetPredictions.isEmpty else {
+            return ([], 0, false)
+        }
+        var accepted: [Int] = []
+        var matched = 0
+        let checkCount = min(draftWindow.count, targetPredictions.count)
+        for i in 0..<checkCount {
+            let targetTok = targetPredictions[i]
+            if targetTok == eosTokenID {
+                return (accepted, matched, true)
+            }
+            accepted.append(targetTok)
+            if targetTok == draftWindow[i] {
+                matched += 1
+            } else {
+                return (accepted, matched, false)
+            }
+        }
+        // All draft tokens matched: consume the bonus prediction when available.
+        if targetPredictions.count > draftWindow.count {
+            let bonus = targetPredictions[draftWindow.count]
+            if bonus == eosTokenID {
+                return (accepted, matched, true)
+            }
+            accepted.append(bonus)
+        }
+        return (accepted, matched, false)
+    }
+
+    /// Returns true iff all samples added after a speculative VAD hangover pre-encode stay below
+    /// `maxTrailingRMS`, making it safe to reuse the pre-computed Mel+Encoder KV tensors directly.
+    public static func isTrailingAudioPureSilence(
+        fullSamples: [Float],
+        preEncodedSampleCount: Int,
+        maxTrailingRMS: Float
+    ) -> Bool {
+        guard preEncodedSampleCount > 0, fullSamples.count >= preEncodedSampleCount else {
+            return false
+        }
+        if fullSamples.count == preEncodedSampleCount {
+            return true
+        }
+        let tailSlice = fullSamples[preEncodedSampleCount...]
+        var sumSq: Double = 0
+        for s in tailSlice {
+            let d = Double(s)
+            sumSq += d * d
+        }
+        let rms = Float(sqrt(sumSq / Double(tailSlice.count)))
+        return rms <= max(0.0, maxTrailingRMS)
+    }
+}
+
 /// Detailed result & telemetry returned by `WhisperCoreMLANEBackend.transcribe(...)`.
 public struct WhisperANETranscriptionResult: Codable, Sendable, Equatable {
     public let text: String
@@ -404,6 +523,8 @@ public struct WhisperANETranscriptionResult: Codable, Sendable, Equatable {
     public let suppressedAsSilenceOrHallucination: Bool
     public let suppressionReason: String?
     public let usedBeamRescore: Bool
+    public let generatedTokenIDs: [Int]
+    public let speculativeStats: WhisperSpeculativeDecodeStats?
 
     public init(
         text: String,
@@ -423,7 +544,9 @@ public struct WhisperANETranscriptionResult: Codable, Sendable, Equatable {
         compressionRatio: Double,
         suppressedAsSilenceOrHallucination: Bool = false,
         suppressionReason: String? = nil,
-        usedBeamRescore: Bool = false
+        usedBeamRescore: Bool = false,
+        generatedTokenIDs: [Int] = [],
+        speculativeStats: WhisperSpeculativeDecodeStats? = nil
     ) {
         self.text = text
         self.variant = variant
@@ -443,6 +566,8 @@ public struct WhisperANETranscriptionResult: Codable, Sendable, Equatable {
         self.suppressedAsSilenceOrHallucination = suppressedAsSilenceOrHallucination
         self.suppressionReason = suppressionReason
         self.usedBeamRescore = usedBeamRescore
+        self.generatedTokenIDs = generatedTokenIDs
+        self.speculativeStats = speculativeStats
     }
 }
 
@@ -963,6 +1088,15 @@ public final class WhisperBPETokenizer: @unchecked Sendable {
 
 // MARK: - CoreML ANE Whisper Execution Engine (0% GPU)
 
+public struct PreEncodedWhisperChunk: @unchecked Sendable {
+    public let sampleCount: Int
+    public let durationSec: Double
+    public let melMs: Double
+    public let encoderMs: Double
+    internal let crossK: MLMultiArray
+    internal let crossV: MLMultiArray
+}
+
 internal protocol WhisperANERunnerProtocol: Sendable {
     func transcribe(
         samples: [Float],
@@ -974,6 +1108,16 @@ internal protocol WhisperANERunnerProtocol: Sendable {
         configuration: WhisperCoreMLANEConfiguration,
         decodingOptions: WhisperDecodingOptions
     ) throws -> WhisperANETranscriptionResult
+
+    func preEncode(samples: [Float]) throws -> PreEncodedWhisperChunk?
+
+    func transcribeWithHints(
+        samples: [Float],
+        configuration: WhisperCoreMLANEConfiguration,
+        decodingOptions: WhisperDecodingOptions,
+        preEncoded: PreEncodedWhisperChunk?,
+        draftSpeechTokens: [Int]
+    ) throws -> WhisperANETranscriptionResult
 }
 
 extension WhisperANERunnerProtocol {
@@ -983,6 +1127,20 @@ extension WhisperANERunnerProtocol {
         decodingOptions: WhisperDecodingOptions
     ) throws -> WhisperANETranscriptionResult {
         try transcribe(samples: samples, configuration: configuration)
+    }
+
+    func preEncode(samples: [Float]) throws -> PreEncodedWhisperChunk? {
+        nil
+    }
+
+    func transcribeWithHints(
+        samples: [Float],
+        configuration: WhisperCoreMLANEConfiguration,
+        decodingOptions: WhisperDecodingOptions,
+        preEncoded: PreEncodedWhisperChunk?,
+        draftSpeechTokens: [Int]
+    ) throws -> WhisperANETranscriptionResult {
+        try transcribe(samples: samples, configuration: configuration, decodingOptions: decodingOptions)
     }
 }
 
@@ -1195,6 +1353,10 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
     private let crossKVModel: MLModel?
     private let prefillModel: MLModel
     private let decodeModel: MLModel
+    private let verifyModel: MLModel?
+    private let decLayers: Int
+    private let stackedState: Bool
+    private let verifyT: Int
     private let state: MLState
     private var beamStates: [MLState]
     private let tokenizer: WhisperBPETokenizer
@@ -1208,6 +1370,9 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
     private let decEmbed: MLMultiArray
     private let decMask: MLMultiArray
     private let decWrite: MLMultiArray
+    private let verifyEmbeds: MLMultiArray?
+    private let verifyMask: MLMultiArray?
+    private let verifyWrite: MLMultiArray?
     private var logitsScratch: [Float]
     private var biasedLogitsScratch: [Float]
     private let lock = NSLock()
@@ -1216,6 +1381,21 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
         guard configuration.hasV2ComputeBoundArtifacts else {
             throw WhisperCoreMLANEError.missingArtifacts(configuration.modelDirectory)
         }
+        var parsedDecLayers = 4
+        var parsedStackedState = false
+        var parsedVerifyT = 0
+        let v2CfgURL = URL(fileURLWithPath: configuration.modelDirectory).appendingPathComponent("v2_config.json")
+        if let cfgData = try? Data(contentsOf: v2CfgURL),
+           let obj = try? JSONSerialization.jsonObject(with: cfgData) as? [String: Any]
+        {
+            if let dl = obj["dec_layers"] as? Int, dl > 0 { parsedDecLayers = dl }
+            if let st = obj["stacked_state"] as? Bool { parsedStackedState = st }
+            if let vt = obj["verify_t"] as? Int, vt > 1 { parsedVerifyT = vt }
+        }
+        self.decLayers = parsedDecLayers
+        self.stackedState = parsedStackedState
+        self.verifyT = parsedVerifyT
+
         let melCfg = MLModelConfiguration()
         melCfg.computeUnits = .cpuAndNeuralEngine
         self.melModel = try MLModel(contentsOf: configuration.melModelURL, configuration: melCfg)
@@ -1242,6 +1422,15 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
         self.state = self.decodeModel.makeState()
         self.beamStates = [self.state]
 
+        if parsedVerifyT > 1 {
+            let verCfg = MLModelConfiguration()
+            verCfg.computeUnits = .cpuAndNeuralEngine
+            verCfg.functionName = "verify"
+            self.verifyModel = try? MLModel(contentsOf: configuration.decoderV2ModelURL, configuration: verCfg)
+        } else {
+            self.verifyModel = nil
+        }
+
         self.tokenizer = try WhisperBPETokenizer(
             tokenizerURL: configuration.tokenizerURL,
             generationConfigURL: FileManager.default.fileExists(atPath: configuration.generationConfigURL.path)
@@ -1258,6 +1447,15 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
         self.decEmbed = try MLMultiArray(shape: [1, 1, NSNumber(value: Self.dModel)], dataType: .float16)
         self.decMask = try MLMultiArray(shape: [1, 1, 1, NSNumber(value: Self.maxDecSeq)], dataType: .float16)
         self.decWrite = try MLMultiArray(shape: [1, 1, NSNumber(value: Self.maxDecSeq), 1], dataType: .float16)
+        if self.verifyModel != nil, parsedVerifyT > 1 {
+            self.verifyEmbeds = try MLMultiArray(shape: [1, NSNumber(value: parsedVerifyT), NSNumber(value: Self.dModel)], dataType: .float16)
+            self.verifyMask = try MLMultiArray(shape: [1, 1, NSNumber(value: parsedVerifyT), NSNumber(value: Self.maxDecSeq)], dataType: .float16)
+            self.verifyWrite = try MLMultiArray(shape: [1, 1, NSNumber(value: Self.maxDecSeq), NSNumber(value: parsedVerifyT)], dataType: .float16)
+        } else {
+            self.verifyEmbeds = nil
+            self.verifyMask = nil
+            self.verifyWrite = nil
+        }
         self.logitsScratch = [Float](repeating: 0, count: Self.vocabSize)
         self.biasedLogitsScratch = [Float](repeating: 0, count: Self.vocabSize)
     }
@@ -1268,8 +1466,18 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
         }
     }
 
-    private static func copyMLState(from src: MLState, to dst: MLState) {
-        for layer in 0..<4 {
+    private static func copyMLState(from src: MLState, to dst: MLState, decLayers: Int, stackedState: Bool) {
+        if stackedState {
+            for name in ["self_k", "self_v"] {
+                src.withMultiArray(for: name) { srcArr in
+                    dst.withMultiArray(for: name) { dstArr in
+                        WhisperBeamScoring.copyFloat16Array(from: srcArr, to: dstArr)
+                    }
+                }
+            }
+            return
+        }
+        for layer in 0..<decLayers {
             for kind in ["k", "v"] {
                 let name = "self_\(kind)_\(layer)"
                 src.withMultiArray(for: name) { srcArr in
@@ -1304,10 +1512,34 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
         try transcribe(samples: samples, configuration: configuration, decodingOptions: .default)
     }
 
+    func preEncode(samples: [Float]) throws -> PreEncodedWhisperChunk? {
+        guard !samples.isEmpty, samples.count <= Self.chunkSamples else { return nil }
+        let normalized = AudioSignalProcessor.normalizeSpeechForASR(samples)
+        lock.lock()
+        defer { lock.unlock() }
+        return try encodeSingleChunkLocked(samples: normalized, originalSampleCount: samples.count)
+    }
+
     func transcribe(
         samples: [Float],
         configuration: WhisperCoreMLANEConfiguration,
         decodingOptions: WhisperDecodingOptions
+    ) throws -> WhisperANETranscriptionResult {
+        try transcribeWithHints(
+            samples: samples,
+            configuration: configuration,
+            decodingOptions: decodingOptions,
+            preEncoded: nil,
+            draftSpeechTokens: []
+        )
+    }
+
+    func transcribeWithHints(
+        samples: [Float],
+        configuration: WhisperCoreMLANEConfiguration,
+        decodingOptions: WhisperDecodingOptions,
+        preEncoded: PreEncodedWhisperChunk?,
+        draftSpeechTokens: [Int]
     ) throws -> WhisperANETranscriptionResult {
         lock.lock()
         defer { lock.unlock() }
@@ -1352,6 +1584,8 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
         var totalEncMs = 0.0
         var totalDecMs = 0.0
         var totalGenTokens = 0
+        var allGenTokenIDs: [Int] = []
+        var lastSpecStats: WhisperSpeculativeDecodeStats?
         var lastDetectedLang = configuration.language
         var maxNoSpeech: Float = 0
         var minLangConf: Float = 1.0
@@ -1366,17 +1600,22 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
         var offset = 0
         while offset < effectiveSamples.count {
             let end = min(effectiveSamples.count, offset + Self.chunkSamples)
+            let isSingleChunk = (offset == 0 && end == effectiveSamples.count)
             let slice = Array(effectiveSamples[offset..<end])
             let chunkRes = try transcribeSingleChunkLocked(
                 samples: slice,
                 configuration: configuration,
                 decodingOptions: decodingOptions,
-                trie: trie
+                trie: trie,
+                preEncoded: isSingleChunk ? preEncoded : nil,
+                draftSpeechTokens: isSingleChunk ? draftSpeechTokens : []
             )
             totalMelMs += chunkRes.melMs
             totalEncMs += chunkRes.encoderMs
             totalDecMs += chunkRes.decodeMs
             totalGenTokens += chunkRes.generatedTokenCount
+            allGenTokenIDs.append(contentsOf: chunkRes.generatedTokenIDs)
+            if let sp = chunkRes.speculativeStats { lastSpecStats = sp }
             lastDetectedLang = chunkRes.detectedLanguage
             maxNoSpeech = max(maxNoSpeech, chunkRes.noSpeechProb)
             minLangConf = min(minLangConf, chunkRes.languageConfidence)
@@ -1415,7 +1654,9 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
             compressionRatio: maxCompRatio,
             suppressedAsSilenceOrHallucination: suppressedAll,
             suppressionReason: suppressedAll ? lastSuppression : nil,
-            usedBeamRescore: anyBeamRescore
+            usedBeamRescore: anyBeamRescore,
+            generatedTokenIDs: allGenTokenIDs,
+            speculativeStats: lastSpecStats
         )
     }
 
@@ -1423,6 +1664,7 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
         let rawText: String
         let detectedLanguage: String
         let generatedTokenCount: Int
+        let generatedTokenIDs: [Int]
         let noSpeechProb: Float
         let languageConfidence: Float
         let firstTokenLogProb: Float
@@ -1433,6 +1675,7 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
         let suppressionReason: String?
         let decodeMs: Double
         let usedBeamRescore: Bool
+        let speculativeStats: WhisperSpeculativeDecodeStats?
     }
 
     private struct V2BeamHypothesis {
@@ -1448,14 +1691,11 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
         var lastRawLogits: [Float]
     }
 
-    private func transcribeSingleChunkLocked(
+    private func encodeSingleChunkLocked(
         samples: [Float],
-        configuration: WhisperCoreMLANEConfiguration,
-        decodingOptions: WhisperDecodingOptions,
-        trie: WhisperHotwordBiasTrie?
-    ) throws -> WhisperANETranscriptionResult {
-        let tChunk0 = CFAbsoluteTimeGetCurrent()
-        let durationSec = Double(samples.count) / 16_000.0
+        originalSampleCount: Int
+    ) throws -> PreEncodedWhisperChunk {
+        let durationSec = Double(originalSampleCount) / 16_000.0
 
         // 1. MelSpectrogram on ANE
         let tMel0 = CFAbsoluteTimeGetCurrent()
@@ -1473,7 +1713,7 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
         }
         let melMs = (CFAbsoluteTimeGetCurrent() - tMel0) * 1000.0
 
-        // 2. Compute-Bound AudioEncoder + Fused 4-Layer CrossKV on ANE (ONE pass per utterance!)
+        // 2. Compute-Bound AudioEncoder + Fused CrossKV on ANE (ONE pass per utterance!)
         let tEnc0 = CFAbsoluteTimeGetCurrent()
         let encOut = try encoderModel.prediction(from: MLDictionaryFeatureProvider(dictionary: [
             "melspectrogram_features": MLFeatureValue(multiArray: melFeatures),
@@ -1504,9 +1744,44 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
             crossV = cv
         }
         let encMs = (CFAbsoluteTimeGetCurrent() - tEnc0) * 1000.0
+        return PreEncodedWhisperChunk(
+            sampleCount: originalSampleCount,
+            durationSec: durationSec,
+            melMs: melMs,
+            encoderMs: encMs,
+            crossK: crossK,
+            crossV: crossV
+        )
+    }
 
-        func convertLogits(_ arr: MLMultiArray, into dstArray: inout [Float]) {
-            let ptr = arr.dataPointer.assumingMemoryBound(to: Float16.self)
+    private func transcribeSingleChunkLocked(
+        samples: [Float],
+        configuration: WhisperCoreMLANEConfiguration,
+        decodingOptions: WhisperDecodingOptions,
+        trie: WhisperHotwordBiasTrie?,
+        preEncoded: PreEncodedWhisperChunk?,
+        draftSpeechTokens: [Int]
+    ) throws -> WhisperANETranscriptionResult {
+        let tChunk0 = CFAbsoluteTimeGetCurrent()
+        let durationSec = Double(samples.count) / 16_000.0
+        let encoded: PreEncodedWhisperChunk
+        let melMs: Double
+        let encMs: Double
+        if let pre = preEncoded {
+            encoded = pre
+            melMs = 0.0
+            encMs = 0.0
+        } else {
+            encoded = try encodeSingleChunkLocked(samples: samples, originalSampleCount: samples.count)
+            melMs = encoded.melMs
+            encMs = encoded.encoderMs
+        }
+        let crossK = encoded.crossK
+        let crossV = encoded.crossV
+
+        func convertLogits(_ arr: MLMultiArray, rowIndex: Int = 0, into dstArray: inout [Float]) {
+            let rowStride = (arr.strides.count >= 2 && rowIndex > 0) ? arr.strides[1].intValue : 0
+            let ptr = arr.dataPointer.assumingMemoryBound(to: Float16.self).advanced(by: rowIndex * rowStride)
             let stride = arr.strides.last?.intValue ?? 1
             if stride == 1 {
                 var srcBuf = vImage_Buffer(
@@ -1621,6 +1896,7 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                     rawText: "",
                     detectedLanguage: detectedLangCode,
                     generatedTokenCount: 0,
+                    generatedTokenIDs: [],
                     noSpeechProb: sotNoSpeechProb,
                     languageConfidence: langConfidence,
                     firstTokenLogProb: 0,
@@ -1630,7 +1906,8 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                     hitLoopCutoff: false,
                     suppressionReason: String(format: "sot_no_speech_fast_exit(%.2f)", sotNoSpeechProb),
                     decodeMs: (CFAbsoluteTimeGetCurrent() - tDec0) * 1000.0,
-                    usedBeamRescore: false
+                    usedBeamRescore: false,
+                    speculativeStats: nil
                 )
             }
 
@@ -1688,6 +1965,7 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                     rawText: "",
                     detectedLanguage: detectedLangCode,
                     generatedTokenCount: 0,
+                    generatedTokenIDs: [],
                     noSpeechProb: noSpeechProb,
                     languageConfidence: langConfidence,
                     firstTokenLogProb: 0,
@@ -1697,7 +1975,185 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                     hitLoopCutoff: false,
                     suppressionReason: String(format: "no_speech_fast_exit(%.2f)", noSpeechProb),
                     decodeMs: (CFAbsoluteTimeGetCurrent() - tDec0) * 1000.0,
-                    usedBeamRescore: false
+                    usedBeamRescore: false,
+                    speculativeStats: nil
+                )
+            }
+
+            // Lossless parallel speculative verification fast-path (e.g. Turbo 4L draft -> Large-v3 32L verify T=8)
+            if activeBeamSize <= 1,
+               activeTrie == nil,
+               !draftSpeechTokens.isEmpty,
+               let verModel = verifyModel,
+               let vEmbeds = verifyEmbeds,
+               let vMask = verifyMask,
+               let vWrite = verifyWrite,
+               verifyT > 1
+            {
+                let vEmbPtr = vEmbeds.dataPointer.assumingMemoryBound(to: Float16.self)
+                let vMaskPtr = vMask.dataPointer.assumingMemoryBound(to: Float16.self)
+                let vWritePtr = vWrite.dataPointer.assumingMemoryBound(to: Float16.self)
+                let sVEmbT = vEmbeds.strides[1].intValue
+                let sVMaskT = vMask.strides[2].intValue
+                let sVWriteK = vWrite.strides[2].intValue
+                let sVWriteT = vWrite.strides[3].intValue
+
+                var generatedIDs: [Int] = []
+                var sumLogProb: Double = 0
+                var firstTokLP: Float = 0
+                var minTokLP: Float = 0
+                var hitLoopCutoff = false
+
+                var verifyCalls = 0
+                var totalDraftSent = 0
+                var totalDraftAccepted = 0
+                var draftCursor = 0
+                var curInputTok = WhisperBPETokenizer.noTimestampsTokenID
+                var lastConfirmedSpeechTok: Int? = nil
+                let maxTokensAllowed = min(configuration.maxTokens, max(1, Self.maxDecSeq - curPos - 2))
+
+                while generatedIDs.count < maxTokensAllowed && curPos < Self.maxDecSeq - 1 {
+                    let remainingKV = max(0, Self.maxDecSeq - curPos - 1)
+                    let maxDraftNow = min(verifyT - 1, remainingKV, maxTokensAllowed - generatedIDs.count)
+                    let (alignedCursor, draftWindow) = WhisperSpeculativeVerifier.nextDraftWindow(
+                        draftTokens: draftSpeechTokens,
+                        cursor: draftCursor,
+                        lastConfirmedToken: lastConfirmedSpeechTok,
+                        maxDraftCount: maxDraftNow
+                    )
+                    draftCursor = alignedCursor
+
+                    let batchLen = 1 + draftWindow.count
+                    memset(vEmbeds.dataPointer, 0, vEmbeds.count * MemoryLayout<Float16>.stride)
+                    memset(vWrite.dataPointer, 0, vWrite.count * MemoryLayout<Float16>.stride)
+
+                    for i in 0..<verifyT {
+                        let rowMask = vMaskPtr.advanced(by: i * sVMaskT)
+                        if i < batchLen {
+                            let tok = (i == 0) ? curInputTok : draftWindow[i - 1]
+                            let kPos = curPos + i
+                            writeTokenPosEmbed(tokenID: tok, position: kPos, into: vEmbPtr.advanced(by: i * sVEmbT))
+                            for k in 0...kPos { rowMask[k] = zeroVal }
+                            for k in (kPos + 1)..<Self.maxDecSeq { rowMask[k] = negInf }
+                            vWritePtr[kPos * sVWriteK + i * sVWriteT] = oneVal
+                        } else {
+                            rowMask[0] = zeroVal
+                            for k in 1..<Self.maxDecSeq { rowMask[k] = negInf }
+                        }
+                    }
+
+                    let vOut = try verModel.prediction(
+                        from: MLDictionaryFeatureProvider(dictionary: [
+                            "input_embeds": MLFeatureValue(multiArray: vEmbeds),
+                            "cross_k": MLFeatureValue(multiArray: crossK),
+                            "cross_v": MLFeatureValue(multiArray: crossV),
+                            "attention_mask": MLFeatureValue(multiArray: vMask),
+                            "write_mask": MLFeatureValue(multiArray: vWrite),
+                        ]),
+                        using: state
+                    )
+                    guard let vLogits = vOut.featureValue(for: "logits")?.multiArrayValue else {
+                        throw WhisperCoreMLANEError.inferenceFailed("TextDecoder_v2 verify missing logits")
+                    }
+
+                    var targetPreds: [Int] = []
+                    var targetLogProbs: [Float] = []
+                    targetPreds.reserveCapacity(batchLen)
+                    targetLogProbs.reserveCapacity(batchLen)
+                    let isVeryFirstUtteranceStep = generatedIDs.isEmpty
+                    for i in 0..<batchLen {
+                        convertLogits(vLogits, rowIndex: i, into: &logitsScratch)
+                        WhisperBeamScoring.maskLogits(
+                            &logitsScratch,
+                            tokenizer: tokenizer,
+                            isFirstStep: isVeryFirstUtteranceStep && i == 0,
+                            vocabSize: Self.vocabSize
+                        )
+                        let (_, rawLSE) = WhisperBeamScoring.computeMaxAndLogSumExp(logitsScratch)
+                        let (predTok, _) = WhisperCoreMLANEEngine.argmaxWithLogProb(logitsScratch)
+                        let lp = predTok < Self.vocabSize && logitsScratch[predTok].isFinite
+                            ? (logitsScratch[predTok] - rawLSE)
+                            : -10.0
+                        targetPreds.append(predTok)
+                        targetLogProbs.append(lp)
+                    }
+
+                    verifyCalls += 1
+                    totalDraftSent += draftWindow.count
+                    let eval = WhisperSpeculativeVerifier.evaluateBatch(
+                        draftWindow: draftWindow,
+                        targetPredictions: targetPreds,
+                        eosTokenID: WhisperBPETokenizer.eosTokenID
+                    )
+                    totalDraftAccepted += eval.matchedDraftCount
+
+                    for (idx, tok) in eval.acceptedTokens.enumerated() {
+                        let lp = targetLogProbs[idx]
+                        if generatedIDs.isEmpty {
+                            firstTokLP = lp
+                            minTokLP = lp
+                        } else if lp < minTokLP {
+                            minTokLP = lp
+                        }
+                        generatedIDs.append(tok)
+                        sumLogProb += Double(lp)
+                    }
+
+                    curPos += 1 + eval.matchedDraftCount
+                    draftCursor += eval.matchedDraftCount
+                    if let lastAccepted = eval.acceptedTokens.last {
+                        curInputTok = lastAccepted
+                        lastConfirmedSpeechTok = lastAccepted
+                    }
+                    if WhisperHallucinationGuard.isRunawayTokenLoop(generatedIDs) {
+                        hitLoopCutoff = true
+                        break
+                    }
+                    if eval.hitEOS { break }
+                    if eval.acceptedTokens.isEmpty { break }
+                }
+
+                let decMs = (CFAbsoluteTimeGetCurrent() - tDec0) * 1000.0
+                let decodedText = tokenizer.decode(generatedIDs).trimmingCharacters(in: .whitespacesAndNewlines)
+                let avgLogProb = generatedIDs.isEmpty ? 0.0 : Float(sumLogProb / Double(generatedIDs.count))
+                let compRatio = WhisperHallucinationGuard.compressionRatio(of: decodedText)
+                let suppression = WhisperHallucinationGuard.suppressionReason(
+                    text: decodedText,
+                    noSpeechProb: noSpeechProb,
+                    avgLogProb: avgLogProb,
+                    compressionRatio: compRatio,
+                    hitLoopCutoff: hitLoopCutoff,
+                    noSpeechThreshold: configuration.noSpeechThreshold,
+                    logProbThreshold: configuration.logProbThreshold,
+                    compressionRatioThreshold: configuration.compressionRatioThreshold,
+                    languageConfidence: langConfidence,
+                    firstTokenLogProb: firstTokLP,
+                    audioDurationSeconds: durationSec
+                )
+                let specStats = WhisperSpeculativeDecodeStats(
+                    verifyCalls: verifyCalls,
+                    totalDraftTokens: totalDraftSent,
+                    acceptedDraftTokens: totalDraftAccepted,
+                    acceptedPerVerify: verifyCalls > 0 ? Double(generatedIDs.count) / Double(verifyCalls) : 0.0,
+                    acceptanceRate: totalDraftSent > 0 ? Double(totalDraftAccepted) / Double(totalDraftSent) : 0.0,
+                    usedSpeculativeVerify: true
+                )
+                return DecodedPassOutput(
+                    rawText: decodedText,
+                    detectedLanguage: detectedLangCode,
+                    generatedTokenCount: generatedIDs.count,
+                    generatedTokenIDs: generatedIDs,
+                    noSpeechProb: noSpeechProb,
+                    languageConfidence: langConfidence,
+                    firstTokenLogProb: firstTokLP,
+                    minTokenLogProb: minTokLP,
+                    avgLogProb: avgLogProb,
+                    compressionRatio: compRatio,
+                    hitLoopCutoff: hitLoopCutoff,
+                    suppressionReason: suppression,
+                    decodeMs: decMs,
+                    usedBeamRescore: false,
+                    speculativeStats: specStats
                 )
             }
 
@@ -1782,6 +2238,7 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                     rawText: decodedText,
                     detectedLanguage: detectedLangCode,
                     generatedTokenCount: generatedIDs.count,
+                    generatedTokenIDs: generatedIDs,
                     noSpeechProb: noSpeechProb,
                     languageConfidence: langConfidence,
                     firstTokenLogProb: firstTokLP,
@@ -1791,7 +2248,8 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                     hitLoopCutoff: hitLoopCutoff,
                     suppressionReason: suppression,
                     decodeMs: decMs,
-                    usedBeamRescore: false
+                    usedBeamRescore: false,
+                    speculativeStats: nil
                 )
             }
 
@@ -1929,7 +2387,7 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                 for copyIdx in 0..<pendingCopies.count {
                     guard let dstSlot = freeSlots.popLast() else { break }
                     let item = pendingCopies[copyIdx]
-                    Self.copyMLState(from: beamStates[item.src], to: beamStates[dstSlot])
+                    Self.copyMLState(from: beamStates[item.src], to: beamStates[dstSlot], decLayers: decLayers, stackedState: stackedState)
                     survivors[item.survivorIndex].slot = dstSlot
                     slotUsed[dstSlot] = true
                 }
@@ -1982,6 +2440,7 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                 rawText: decodedText,
                 detectedLanguage: detectedLangCode,
                 generatedTokenCount: winner.tokens.count,
+                generatedTokenIDs: winner.tokens,
                 noSpeechProb: noSpeechProb,
                 languageConfidence: langConfidence,
                 firstTokenLogProb: winner.firstTokenLogProb,
@@ -1991,7 +2450,8 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                 hitLoopCutoff: winner.hitLoopCutoff,
                 suppressionReason: suppression,
                 decodeMs: decMs,
-                usedBeamRescore: true
+                usedBeamRescore: true,
+                speculativeStats: nil
             )
         }
 
@@ -2007,6 +2467,7 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                     rawText: retryPass.rawText,
                     detectedLanguage: retryPass.detectedLanguage,
                     generatedTokenCount: retryPass.generatedTokenCount,
+                    generatedTokenIDs: retryPass.generatedTokenIDs,
                     noSpeechProb: retryPass.noSpeechProb,
                     languageConfidence: retryPass.languageConfidence,
                     firstTokenLogProb: retryPass.firstTokenLogProb,
@@ -2016,7 +2477,8 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                     hitLoopCutoff: retryPass.hitLoopCutoff,
                     suppressionReason: retryPass.suppressionReason,
                     decodeMs: firstPass.decodeMs + retryPass.decodeMs,
-                    usedBeamRescore: retryPass.usedBeamRescore
+                    usedBeamRescore: retryPass.usedBeamRescore,
+                    speculativeStats: retryPass.speculativeStats
                 )
             }
             return firstPass
@@ -2031,6 +2493,7 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                     rawText: beamPass.rawText,
                     detectedLanguage: beamPass.detectedLanguage,
                     generatedTokenCount: beamPass.generatedTokenCount,
+                    generatedTokenIDs: beamPass.generatedTokenIDs,
                     noSpeechProb: beamPass.noSpeechProb,
                     languageConfidence: beamPass.languageConfidence,
                     firstTokenLogProb: beamPass.firstTokenLogProb,
@@ -2040,7 +2503,8 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                     hitLoopCutoff: beamPass.hitLoopCutoff,
                     suppressionReason: beamPass.suppressionReason,
                     decodeMs: greedyPass.decodeMs + beamPass.decodeMs,
-                    usedBeamRescore: true
+                    usedBeamRescore: true,
+                    speculativeStats: beamPass.speculativeStats
                 )
             } else {
                 finalPass = greedyPass
@@ -2067,7 +2531,9 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
             compressionRatio: finalPass.compressionRatio,
             suppressedAsSilenceOrHallucination: finalPass.suppressionReason != nil,
             suppressionReason: finalPass.suppressionReason,
-            usedBeamRescore: finalPass.usedBeamRescore
+            usedBeamRescore: finalPass.usedBeamRescore,
+            generatedTokenIDs: finalPass.generatedTokenIDs,
+            speculativeStats: finalPass.speculativeStats
         )
     }
 }
@@ -2270,6 +2736,7 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
         let rawText: String
         let detectedLanguage: String
         let generatedTokenCount: Int
+        let generatedTokenIDs: [Int]
         let noSpeechProb: Float
         let languageConfidence: Float
         let firstTokenLogProb: Float
@@ -2280,6 +2747,7 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
         let suppressionReason: String?
         let decodeMs: Double
         let usedBeamRescore: Bool
+        let speculativeStats: WhisperSpeculativeDecodeStats?
     }
 
     private struct V1BeamHypothesis {
@@ -2475,6 +2943,7 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
                     rawText: "",
                     detectedLanguage: detectedLangCode,
                     generatedTokenCount: 0,
+                    generatedTokenIDs: [],
                     noSpeechProb: sotNoSpeechProb,
                     languageConfidence: langConfidence,
                     firstTokenLogProb: 0,
@@ -2484,7 +2953,8 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
                     hitLoopCutoff: false,
                     suppressionReason: String(format: "sot_no_speech_fast_exit(%.2f)", sotNoSpeechProb),
                     decodeMs: (CFAbsoluteTimeGetCurrent() - tDec0) * 1000.0,
-                    usedBeamRescore: false
+                    usedBeamRescore: false,
+                    speculativeStats: nil
                 )
             }
 
@@ -2501,6 +2971,7 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
                     rawText: "",
                     detectedLanguage: detectedLangCode,
                     generatedTokenCount: 0,
+                    generatedTokenIDs: [],
                     noSpeechProb: noSpeechProb,
                     languageConfidence: langConfidence,
                     firstTokenLogProb: 0,
@@ -2510,7 +2981,8 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
                     hitLoopCutoff: false,
                     suppressionReason: String(format: "no_speech_fast_exit(%.2f)", noSpeechProb),
                     decodeMs: (CFAbsoluteTimeGetCurrent() - tDec0) * 1000.0,
-                    usedBeamRescore: false
+                    usedBeamRescore: false,
+                    speculativeStats: nil
                 )
             }
 
@@ -2594,6 +3066,7 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
                     rawText: decodedText,
                     detectedLanguage: detectedLangCode,
                     generatedTokenCount: generatedIDs.count,
+                    generatedTokenIDs: generatedIDs,
                     noSpeechProb: noSpeechProb,
                     languageConfidence: langConfidence,
                     firstTokenLogProb: firstTokLP,
@@ -2603,7 +3076,8 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
                     hitLoopCutoff: hitLoopCutoff,
                     suppressionReason: suppression,
                     decodeMs: decMs,
-                    usedBeamRescore: false
+                    usedBeamRescore: false,
+                    speculativeStats: nil
                 )
             }
 
@@ -2804,6 +3278,7 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
                 rawText: decodedText,
                 detectedLanguage: detectedLangCode,
                 generatedTokenCount: winner.tokens.count,
+                generatedTokenIDs: winner.tokens,
                 noSpeechProb: noSpeechProb,
                 languageConfidence: langConfidence,
                 firstTokenLogProb: winner.firstTokenLogProb,
@@ -2813,7 +3288,8 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
                 hitLoopCutoff: winner.hitLoopCutoff,
                 suppressionReason: suppression,
                 decodeMs: decMs,
-                usedBeamRescore: true
+                usedBeamRescore: true,
+                speculativeStats: nil
             )
         }
 
@@ -2829,6 +3305,7 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
                     rawText: retryPass.rawText,
                     detectedLanguage: retryPass.detectedLanguage,
                     generatedTokenCount: retryPass.generatedTokenCount,
+                    generatedTokenIDs: retryPass.generatedTokenIDs,
                     noSpeechProb: retryPass.noSpeechProb,
                     languageConfidence: retryPass.languageConfidence,
                     firstTokenLogProb: retryPass.firstTokenLogProb,
@@ -2838,7 +3315,8 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
                     hitLoopCutoff: retryPass.hitLoopCutoff,
                     suppressionReason: retryPass.suppressionReason,
                     decodeMs: firstPass.decodeMs + retryPass.decodeMs,
-                    usedBeamRescore: retryPass.usedBeamRescore
+                    usedBeamRescore: retryPass.usedBeamRescore,
+                    speculativeStats: retryPass.speculativeStats
                 )
             }
             return firstPass
@@ -2853,6 +3331,7 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
                     rawText: beamPass.rawText,
                     detectedLanguage: beamPass.detectedLanguage,
                     generatedTokenCount: beamPass.generatedTokenCount,
+                    generatedTokenIDs: beamPass.generatedTokenIDs,
                     noSpeechProb: beamPass.noSpeechProb,
                     languageConfidence: beamPass.languageConfidence,
                     firstTokenLogProb: beamPass.firstTokenLogProb,
@@ -2862,7 +3341,8 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
                     hitLoopCutoff: beamPass.hitLoopCutoff,
                     suppressionReason: beamPass.suppressionReason,
                     decodeMs: greedyPass.decodeMs + beamPass.decodeMs,
-                    usedBeamRescore: true
+                    usedBeamRescore: true,
+                    speculativeStats: beamPass.speculativeStats
                 )
             } else {
                 finalPass = greedyPass
@@ -2889,7 +3369,9 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
             compressionRatio: finalPass.compressionRatio,
             suppressedAsSilenceOrHallucination: finalPass.suppressionReason != nil,
             suppressionReason: finalPass.suppressionReason,
-            usedBeamRescore: finalPass.usedBeamRescore
+            usedBeamRescore: finalPass.usedBeamRescore,
+            generatedTokenIDs: finalPass.generatedTokenIDs,
+            speculativeStats: finalPass.speculativeStats
         )
     }
 
@@ -2930,6 +3412,8 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
 private struct PendingWhisperUtterance: Sendable {
     let epoch: UInt64
     let samples: [Float]
+    let preEncodeTask: Task<PreEncodedWhisperChunk?, Never>?
+    let maxTrailingRMS: Float
     let handler: @Sendable (SpeechInputEvent) -> Void
 }
 
@@ -3005,6 +3489,8 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
     private var loadedEngine: (any WhisperANERunnerProtocol)?
     private var activeInitialContextPrompt: String?
     private var activeKeyTerms: [String] = []
+    private var speculativePreEncodeTask: Task<PreEncodedWhisperChunk?, Never>?
+    private var speculativePreEncodeEpoch: UInt64 = 0
     private var warmUpTask: Task<any WhisperANERunnerProtocol, Error>?
     private var audioConsumerTask: Task<Void, Never>?
     private var transcriptionContinuation: AsyncStream<PendingWhisperUtterance>.Continuation?
@@ -3126,6 +3612,8 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
 
         audioConsumerTask?.cancel()
         audioConsumerTask = nil
+        speculativePreEncodeTask?.cancel()
+        speculativePreEncodeTask = nil
         transcriptionContinuation?.finish()
         transcriptionContinuation = nil
         transcriptionWorkerTask?.cancel()
@@ -3195,6 +3683,8 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
         let job = PendingWhisperUtterance(
             epoch: sessionEpoch,
             samples: samples,
+            preEncodeTask: nil,
+            maxTrailingRMS: 0,
             handler: handler
         )
         await processUtterance(job)
@@ -3209,14 +3699,67 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
         samples: [Float],
         decodingOptions: WhisperDecodingOptions = .default
     ) async throws -> WhisperANETranscriptionResult {
+        try await transcribeWithHints(
+            samples: samples,
+            decodingOptions: decodingOptions,
+            preEncoded: nil,
+            draftSpeechTokens: []
+        )
+    }
+
+    public func preEncode(samples: [Float]) async throws -> PreEncodedWhisperChunk? {
+        guard !samples.isEmpty else { return nil }
+        let engine = try await waitForLoadedEngine()
+        return try await Task.detached(priority: .userInitiated) {
+            try engine.preEncode(samples: samples)
+        }.value
+    }
+
+    public func transcribeWithHints(
+        samples: [Float],
+        decodingOptions: WhisperDecodingOptions = .default,
+        preEncoded: PreEncodedWhisperChunk? = nil,
+        draftSpeechTokens: [Int] = []
+    ) async throws -> WhisperANETranscriptionResult {
         guard !samples.isEmpty else {
             throw WhisperCoreMLANEError.emptyAudio
         }
         let engine = try await waitForLoadedEngine()
         let cfg = self.configuration
         return try await Task.detached(priority: .userInitiated) {
-            try engine.transcribe(samples: samples, configuration: cfg, decodingOptions: decodingOptions)
+            try engine.transcribeWithHints(
+                samples: samples,
+                configuration: cfg,
+                decodingOptions: decodingOptions,
+                preEncoded: preEncoded,
+                draftSpeechTokens: draftSpeechTokens
+            )
         }.value
+    }
+
+    /// Transcribes raw 16 kHz mono Float32 samples using speculative draft token IDs (e.g. from Turbo V2)
+    /// verified losslessly in parallel by Large-v3 V2 (`verify T=8`).
+    public func transcribeWithDraftTokens(
+        wavData: Data,
+        decodingOptions: WhisperDecodingOptions = .default,
+        draftSpeechTokens: [Int],
+        preEncodedSamples: [Float]? = nil
+    ) async throws -> WhisperANETranscriptionResult {
+        guard let samples = WhisperMelSpectrogramExtractor.decodePCM16WAVToMono16k(wavData) else {
+            throw WhisperCoreMLANEError.invalidWAVData
+        }
+        let pre: PreEncodedWhisperChunk?
+        if let preSamples = preEncodedSamples {
+            pre = try await preEncode(samples: preSamples)
+        } else {
+            pre = nil
+        }
+        return try await transcribeWithHints(
+            samples: samples,
+            decodingOptions: decodingOptions,
+            preEncoded: pre,
+            draftSpeechTokens: draftSpeechTokens
+        )
     }
 
     /// Transcribes a 16 kHz mono Int16 RIFF/WAVE file or buffer directly on ANE (`0% GPU`).
@@ -3317,6 +3860,8 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
             frameSink.replace(epoch: startEpoch, continuation: nil, resetCaptureBuffer: true)
             audioConsumerTask?.cancel()
             audioConsumerTask = nil
+            speculativePreEncodeTask?.cancel()
+            speculativePreEncodeTask = nil
             transcriptionContinuation?.finish()
             transcriptionContinuation = nil
             transcriptionWorkerTask?.cancel()
@@ -3358,6 +3903,8 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
             }
             audioConsumerTask?.cancel()
             audioConsumerTask = nil
+            speculativePreEncodeTask?.cancel()
+            speculativePreEncodeTask = nil
             transcriptionContinuation?.finish()
             transcriptionContinuation = nil
             transcriptionWorkerTask?.cancel()
@@ -3391,6 +3938,8 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
                     PendingWhisperUtterance(
                         epoch: stopEpoch,
                         samples: utterance,
+                        preEncodeTask: nil,
+                        maxTrailingRMS: 0,
                         handler: handler
                     )
                 )
@@ -3462,6 +4011,7 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
 
         case .continuousVAD:
             let actions = vad.processFrames(monoSamples: samples, sampleRate: sampleRate)
+            var didComplete = false
             for action in actions {
                 switch action {
                 case .none, .speechContinuing:
@@ -3472,6 +4022,10 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
                         onEvent(.vadSpeechDetected(true))
                     }
                 case .utteranceComplete(let completed):
+                    didComplete = true
+                    let pendingPreEncode = (speculativePreEncodeEpoch == epoch) ? speculativePreEncodeTask : nil
+                    speculativePreEncodeTask = nil
+                    let maxTailRMS = max(0.004, vad.currentEffectiveReleaseThreshold * 1.15)
                     if lastSpeechActive {
                         lastSpeechActive = false
                         onEvent(.vadSpeechDetected(false))
@@ -3486,6 +4040,7 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
                         frameRMSFloor: dynFrameFloor,
                         minPeak: dynMinPeak
                     ) else {
+                        pendingPreEncode?.cancel()
                         sessionRejectedSegments += 1
                         let durSec = Double(completed.count) / sampleRate
                         let segRMS = HysteresisVAD.computeRMS(completed)
@@ -3504,9 +4059,26 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
                         PendingWhisperUtterance(
                             epoch: epoch,
                             samples: completed,
+                            preEncodeTask: pendingPreEncode,
+                            maxTrailingRMS: maxTailRMS,
                             handler: onEvent
                         )
                     )
+                }
+            }
+            if !didComplete {
+                if vad.currentSilenceDuration == 0 {
+                    speculativePreEncodeTask?.cancel()
+                    speculativePreEncodeTask = nil
+                } else if speculativePreEncodeTask == nil,
+                          let engine = loadedEngine,
+                          let candidate = vad.takePreEncodeCandidateIfReady(minSilenceSeconds: 0.25, minSpeechSeconds: 0.35),
+                          candidate.count <= 480_000
+                {
+                    speculativePreEncodeEpoch = epoch
+                    speculativePreEncodeTask = Task.detached(priority: .userInitiated) {
+                        try? engine.preEncode(samples: candidate)
+                    }
                 }
             }
         }
@@ -3526,7 +4098,22 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
             } else {
                 liveOptions = .default
             }
-            let result = try await transcribe(samples: job.samples, decodingOptions: liveOptions)
+            var usablePreEncoded: PreEncodedWhisperChunk? = nil
+            if let preTask = job.preEncodeTask, let candidatePre = await preTask.value {
+                if WhisperSpeculativeVerifier.isTrailingAudioPureSilence(
+                    fullSamples: job.samples,
+                    preEncodedSampleCount: candidatePre.sampleCount,
+                    maxTrailingRMS: job.maxTrailingRMS
+                ) {
+                    usablePreEncoded = candidatePre
+                }
+            }
+            let result = try await transcribeWithHints(
+                samples: job.samples,
+                decodingOptions: liveOptions,
+                preEncoded: usablePreEncoded,
+                draftSpeechTokens: []
+            )
             guard !Task.isCancelled, job.epoch == sessionEpoch else {
                 SkydiveRuntimeLogger.shared.info(
                     "stt.whisper",

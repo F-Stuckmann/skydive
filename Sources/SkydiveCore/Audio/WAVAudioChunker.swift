@@ -41,6 +41,7 @@ public struct HysteresisVAD: Sendable {
     private var estimatedNoiseFloor: Float = 0.0005
     private var noiseFloorWarmupFrames: Int = 0
     private var activeSpeechPeakRMS: Float = 0
+    private var preEncodeEmittedForCurrentSilence: Bool = false
 
     public init(
         onsetThreshold: Float = 0.008,
@@ -96,6 +97,10 @@ public struct HysteresisVAD: Sendable {
             preRollSeconds: 0.40,
             adaptiveNoiseFloor: true
         )
+    }
+
+    public var currentSilenceDuration: Double {
+        silenceDuration
     }
 
     /// Effective onset RMS threshold (incorporating adaptive ambient noise floor when enabled).
@@ -256,6 +261,7 @@ public struct HysteresisVAD: Sendable {
         let dynamicEffRelease = currentEffectiveReleaseThreshold
         if rms >= dynamicEffRelease {
             silenceDuration = 0
+            preEncodeEmittedForCurrentSilence = false
         } else {
             silenceDuration += frameDuration
         }
@@ -267,6 +273,25 @@ public struct HysteresisVAD: Sendable {
         }
 
         return .speechContinuing
+    }
+
+    /// Returns a snapshot of the active utterance buffer once per silence pause so Mel+Encoder
+    /// can run speculatively during the trailing VAD hangover window. Resets automatically if
+    /// the speaker resumes talking before hangover completes.
+    public mutating func takePreEncodeCandidateIfReady(
+        minSilenceSeconds: Double = 0.25,
+        minSpeechSeconds: Double = 0.35
+    ) -> [Float]? {
+        guard isSpeaking,
+              !preEncodeEmittedForCurrentSilence,
+              silenceDuration >= minSilenceSeconds,
+              accumulatedDuration >= minSpeechSeconds,
+              !speechBuffer.isEmpty
+        else {
+            return nil
+        }
+        preEncodeEmittedForCurrentSilence = true
+        return speechBuffer
     }
 
     /// Flushes any buffered speech immediately (e.g., when hotkey is toggled off).
@@ -293,6 +318,7 @@ public struct HysteresisVAD: Sendable {
         silenceDuration = 0
         accumulatedDuration = 0
         activeSpeechPeakRMS = 0
+        preEncodeEmittedForCurrentSilence = false
         preRollFrames.removeAll(keepingCapacity: false)
         preRollSamples.removeAll(keepingCapacity: false)
         speechBuffer.removeAll(keepingCapacity: false)
@@ -305,6 +331,7 @@ public struct HysteresisVAD: Sendable {
         silenceDuration = 0
         accumulatedDuration = 0
         activeSpeechPeakRMS = 0
+        preEncodeEmittedForCurrentSilence = false
         preRollFrames.removeAll(keepingCapacity: false)
         preRollSamples.removeAll(keepingCapacity: false)
         pendingSubFrameSamples.removeAll(keepingCapacity: false)

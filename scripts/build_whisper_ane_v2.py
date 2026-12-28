@@ -33,9 +33,14 @@ import torch.nn.functional as F
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_OUT_DIR = REPO_ROOT / "experiments" / "models" / "whisper-large-v3-turbo-ane"
+DEFAULT_LARGE_OUT_DIR = REPO_ROOT / "experiments" / "models" / "whisper-large-v3-ane"
 WHISPER_TURBO_SNAP_ROOT = (
     pathlib.Path.home()
     / ".cache/huggingface/hub/models--mlx-community--whisper-large-v3-turbo/snapshots"
+)
+WHISPER_LARGE_SNAP_ROOT = (
+    pathlib.Path.home()
+    / ".cache/huggingface/hub/models--mlx-community--whisper-large-v3-mlx/snapshots"
 )
 
 D_MODEL = 1280
@@ -132,10 +137,11 @@ def whisper_sinusoids(length: int, channels: int, max_timescale: float = 10000.0
 
 
 class WhisperAudioEncoderV2(nn.Module):
-    """Full 32-layer Whisper Large v3 Turbo AudioEncoder + Fused 4-Layer CrossKV Projector."""
+    """Full 32-layer Whisper AudioEncoder + Fused N-Layer CrossKV Projector."""
 
-    def __init__(self, raw: dict[str, mx.array]):
+    def __init__(self, raw: dict[str, mx.array], dec_layers: int = DEC_LAYERS):
         super().__init__()
+        self.dec_layers = int(dec_layers)
         # MLX Conv1d weight layout is (out_c, k, in_c) -> PyTorch Conv2d (out_c, in_c, 1, k)
         c1_w = make_w(raw, "encoder.conv1.weight").permute(0, 2, 1).unsqueeze(2).contiguous()
         c1_b = make_w(raw, "encoder.conv1.bias").contiguous()
@@ -156,9 +162,9 @@ class WhisperAudioEncoderV2(nn.Module):
         self.blocks = nn.ModuleList([WhisperEncoderBlockV2(raw, i) for i in range(ENC_LAYERS)])
         self.ln_post = LayerNormNCHW(make_w(raw, "encoder.ln_post.weight"), make_w(raw, "encoder.ln_post.bias"))
 
-        # Fused Cross-Attention K/V projections for ALL 4 decoder layers computed ONCE at T=1500!
+        # Fused Cross-Attention K/V projections for ALL decoder layers computed ONCE at T=1500!
         self.cross_kv_projs = nn.ModuleList()
-        for j in range(DEC_LAYERS):
+        for j in range(self.dec_layers):
             p = f"decoder.blocks.{j}.cross_attn"
             wk = make_w(raw, f"{p}.key.weight")
             wv = make_w(raw, f"{p}.value.weight")
@@ -210,16 +216,36 @@ class WhisperDecoderBlockV2(nn.Module):
 
 
 class WhisperTextDecoderV2(nn.Module):
-    """4-layer Whisper Large v3 Turbo Decoder with zero-copy MLState self-KV cache,
-    zero cross-KV recomputation, batched prefill (T=64), and tail-only lm_head."""
+    """N-layer Whisper Decoder with zero-copy MLState self-KV cache,
+    zero cross-KV recomputation, batched prefill (T=64), optional verify (all_logits=True)."""
 
-    def __init__(self, raw: dict[str, mx.array], seq_len: int):
+    def __init__(
+        self,
+        raw: dict[str, mx.array],
+        seq_len: int,
+        dec_layers: int = DEC_LAYERS,
+        all_logits: bool = False,
+        stacked_state: bool = False,
+    ):
         super().__init__()
         self.seq_len = int(seq_len)
-        self.blocks = nn.ModuleList([WhisperDecoderBlockV2(raw, i) for i in range(DEC_LAYERS)])
-        for j in range(DEC_LAYERS):
-            self.register_buffer(f"self_k_{j}", torch.zeros(1, N_HEADS, MAX_DEC_SEQ, HEAD_DIM, dtype=torch.float32))
-            self.register_buffer(f"self_v_{j}", torch.zeros(1, N_HEADS, MAX_DEC_SEQ, HEAD_DIM, dtype=torch.float32))
+        self.dec_layers = int(dec_layers)
+        self.all_logits = bool(all_logits)
+        self.stacked_state = bool(stacked_state)
+        self.blocks = nn.ModuleList([WhisperDecoderBlockV2(raw, i) for i in range(self.dec_layers)])
+        if self.stacked_state:
+            # Stack all layers into 2 MLState buffers (self_k, self_v) so 32-layer decoders stay well
+            # under Apple Neural Engine's per-program IOSurface limit (8 surfaces vs 70!).
+            self.register_buffer(
+                "self_k", torch.zeros(self.dec_layers, N_HEADS, MAX_DEC_SEQ, HEAD_DIM, dtype=torch.float32)
+            )
+            self.register_buffer(
+                "self_v", torch.zeros(self.dec_layers, N_HEADS, MAX_DEC_SEQ, HEAD_DIM, dtype=torch.float32)
+            )
+        else:
+            for j in range(self.dec_layers):
+                self.register_buffer(f"self_k_{j}", torch.zeros(1, N_HEADS, MAX_DEC_SEQ, HEAD_DIM, dtype=torch.float32))
+                self.register_buffer(f"self_v_{j}", torch.zeros(1, N_HEADS, MAX_DEC_SEQ, HEAD_DIM, dtype=torch.float32))
         self.ln = LayerNormNCHW(make_w(raw, "decoder.ln.weight"), make_w(raw, "decoder.ln.bias"))
         tok_w = make_w(raw, "decoder.token_embedding.weight")  # [51866, 1280]
         self.lm_head = conv1x1(tok_w)
@@ -227,14 +253,19 @@ class WhisperTextDecoderV2(nn.Module):
     def forward(
         self,
         input_embeds: torch.Tensor,   # [1, T, 1280]
-        cross_k: torch.Tensor,        # [4, 20, 64, 1500]
-        cross_v: torch.Tensor,        # [4, 20, 1500, 64]
+        cross_k: torch.Tensor,        # [dec_layers, 20, 64, 1500]
+        cross_v: torch.Tensor,        # [dec_layers, 20, 1500, 64]
         attention_mask: torch.Tensor, # [1, 1, T, 256]
         write_mask: torch.Tensor,     # [1, 1, 256, T]
     ) -> torch.Tensor:
         T = self.seq_len
         x = input_embeds.transpose(1, 2).unsqueeze(2)  # [1, 1280, 1, T]
         keep = 1.0 - write_mask.sum(dim=-1, keepdim=True)  # [1, 1, 256, 1]
+
+        new_k_list: list[torch.Tensor] = []
+        new_v_list: list[torch.Tensor] = []
+        kc_all = self.self_k if self.stacked_state else None
+        vc_all = self.self_v if self.stacked_state else None
 
         for j, blk in enumerate(self.blocks):
             # 1. Self-Attention with single-pass MLState KV update
@@ -244,12 +275,20 @@ class WhisperTextDecoderV2(nn.Module):
             k = k.reshape(1, N_HEADS, HEAD_DIM, T).transpose(2, 3)  # [1, 20, T, 64]
             v = v.reshape(1, N_HEADS, HEAD_DIM, T).transpose(2, 3)  # [1, 20, T, 64]
 
-            kc = getattr(self, f"self_k_{j}")
-            vc = getattr(self, f"self_v_{j}")
-            kc_new = kc * keep + torch.matmul(write_mask, k)
-            vc_new = vc * keep + torch.matmul(write_mask, v)
-            kc[:, :, :, :] = kc_new
-            vc[:, :, :, :] = vc_new
+            if self.stacked_state:
+                kc = kc_all[j : j + 1]
+                vc = vc_all[j : j + 1]
+                kc_new = kc * keep + torch.matmul(write_mask, k)
+                vc_new = vc * keep + torch.matmul(write_mask, v)
+                new_k_list.append(kc_new)
+                new_v_list.append(vc_new)
+            else:
+                kc = getattr(self, f"self_k_{j}")
+                vc = getattr(self, f"self_v_{j}")
+                kc_new = kc * keep + torch.matmul(write_mask, k)
+                vc_new = vc * keep + torch.matmul(write_mask, v)
+                kc[:, :, :, :] = kc_new
+                vc[:, :, :, :] = vc_new
 
             scores = torch.matmul(q * 0.125, kc_new.transpose(2, 3)) + attention_mask
             sa = torch.matmul(scores.softmax(dim=-1), vc_new)       # [1, 20, T, 64]
@@ -270,6 +309,15 @@ class WhisperTextDecoderV2(nn.Module):
             h3 = blk.ln3(x)
             x = x + blk.mlp2(F.gelu(blk.mlp1(h3)))
 
+        if self.stacked_state:
+            self.self_k[:, :, :, :] = torch.cat(new_k_list, dim=0)
+            self.self_v[:, :, :, :] = torch.cat(new_v_list, dim=0)
+
+        if self.all_logits:
+            # Verify mode: project ALL T positions in parallel for lossless speculative decode!
+            all_h = self.ln(x)  # [1, 1280, 1, T]
+            return self.lm_head(all_h).squeeze(2).transpose(1, 2)  # [1, T, 51866]
+
         # Tail-only lm_head: projects ONLY the final token hidden state (64x fewer lm_head FLOPs during prefill!)
         last_h = self.ln(x[:, :, :, -1:])  # [1, 1280, 1, 1]
         logits = self.lm_head(last_h).squeeze(2).transpose(1, 2)  # [1, 1, 51866]
@@ -286,10 +334,10 @@ def export_embeddings(raw: dict[str, mx.array], out_dir: pathlib.Path) -> None:
     print(f"Exported FP16 decoder embeddings ({tok_emb.nbytes/1e6:.1f} MB + {pos_emb.nbytes/1e6:.2f} MB)", flush=True)
 
 
-def build_encoder_v2(raw: dict[str, mx.array], out_dir: pathlib.Path) -> None:
+def build_encoder_v2(raw: dict[str, mx.array], out_dir: pathlib.Path, dec_layers: int = DEC_LAYERS) -> None:
     t0 = time.perf_counter()
-    print("Tracing & converting AudioEncoder_v2 (32L fused QKV + 4L fused CrossKV, INT8)...", flush=True)
-    enc = WhisperAudioEncoderV2(raw).eval()
+    print(f"Tracing & converting AudioEncoder_v2 (32L fused QKV + {dec_layers}L fused CrossKV, INT8)...", flush=True)
+    enc = WhisperAudioEncoderV2(raw, dec_layers=dec_layers).eval()
     ex_mel = torch.zeros(1, 128, 1, 3000)
     with torch.no_grad():
         traced = torch.jit.trace(enc, (ex_mel,))
@@ -327,32 +375,62 @@ def build_encoder_v2(raw: dict[str, mx.array], out_dir: pathlib.Path) -> None:
     print(f"Built AudioEncoder_v2.mlmodelc in {time.perf_counter() - t0:.1f}s", flush=True)
 
 
-def build_decoder_v2(raw: dict[str, mx.array], out_dir: pathlib.Path) -> None:
+def build_decoder_v2(
+    raw: dict[str, mx.array],
+    out_dir: pathlib.Path,
+    dec_layers: int = DEC_LAYERS,
+    verify_t: int = 0,
+    stacked_state: bool = False,
+) -> None:
     t0 = time.perf_counter()
-    print(f"Tracing & converting TextDecoder_v2 (4L MLState multi-fn decode T=1 + prefill T={PREFILL_T}, INT8)...", flush=True)
+    fn_desc = f"decode T=1 + prefill T={PREFILL_T}" + (f" + verify T={verify_t}" if verify_t > 1 else "")
+    state_desc = "2x stacked" if stacked_state else f"{2 * dec_layers}x per-layer"
+    print(f"Tracing & converting TextDecoder_v2 ({dec_layers}L MLState [{state_desc}] multi-fn {fn_desc}, INT8)...", flush=True)
     qcfg = ct.optimize.coreml.OptimizationConfig(
         global_config=ct.optimize.coreml.OpLinearQuantizerConfig(
             mode="linear_symmetric",
             dtype="int8",
             granularity="per_channel",
-            weight_threshold=600_000,  # Keep frontend conv1 in pure FP16 for maximum acoustic fidelity
+            weight_threshold=600_000,  # Keep small ops/norms in FP16
         )
     )
-    states = [
-        ct.StateType(
-            wrapped_type=ct.TensorType(shape=(1, N_HEADS, MAX_DEC_SEQ, HEAD_DIM), dtype=np.float16),
-            name=f"self_{c}_{j}",
-        )
-        for j in range(DEC_LAYERS)
-        for c in ("k", "v")
+    if stacked_state:
+        states = [
+            ct.StateType(
+                wrapped_type=ct.TensorType(shape=(dec_layers, N_HEADS, MAX_DEC_SEQ, HEAD_DIM), dtype=np.float16),
+                name=f"self_{c}",
+            )
+            for c in ("k", "v")
+        ]
+    else:
+        states = [
+            ct.StateType(
+                wrapped_type=ct.TensorType(shape=(1, N_HEADS, MAX_DEC_SEQ, HEAD_DIM), dtype=np.float16),
+                name=f"self_{c}_{j}",
+            )
+            for j in range(dec_layers)
+            for c in ("k", "v")
+        ]
+    specs: list[tuple[str, int, bool]] = [
+        ("decode", 1, False),
+        ("prefill", PREFILL_T, False),
     ]
-    paths: dict[int, str] = {}
-    for T in (1, PREFILL_T):
-        dec = WhisperTextDecoderV2(raw, seq_len=T).eval()
+    if verify_t > 1:
+        specs.append(("verify", verify_t, True))
+
+    paths: dict[str, str] = {}
+    for fn_name, T, all_logits in specs:
+        dec = WhisperTextDecoderV2(
+            raw,
+            seq_len=T,
+            dec_layers=dec_layers,
+            all_logits=all_logits,
+            stacked_state=stacked_state,
+        ).eval()
         ex = (
             torch.zeros(1, T, D_MODEL),
-            torch.zeros(DEC_LAYERS, N_HEADS, HEAD_DIM, AUDIO_FRAMES),
-            torch.zeros(DEC_LAYERS, N_HEADS, AUDIO_FRAMES, HEAD_DIM),
+            torch.zeros(dec_layers, N_HEADS, HEAD_DIM, AUDIO_FRAMES),
+            torch.zeros(dec_layers, N_HEADS, AUDIO_FRAMES, HEAD_DIM),
             torch.zeros(1, 1, T, MAX_DEC_SEQ),
             torch.zeros(1, 1, MAX_DEC_SEQ, T),
         )
@@ -362,8 +440,8 @@ def build_decoder_v2(raw: dict[str, mx.array], out_dir: pathlib.Path) -> None:
             traced,
             inputs=[
                 ct.TensorType("input_embeds", (1, T, D_MODEL), dtype=np.float16),
-                ct.TensorType("cross_k", (DEC_LAYERS, N_HEADS, HEAD_DIM, AUDIO_FRAMES), dtype=np.float16),
-                ct.TensorType("cross_v", (DEC_LAYERS, N_HEADS, AUDIO_FRAMES, HEAD_DIM), dtype=np.float16),
+                ct.TensorType("cross_k", (dec_layers, N_HEADS, HEAD_DIM, AUDIO_FRAMES), dtype=np.float16),
+                ct.TensorType("cross_v", (dec_layers, N_HEADS, AUDIO_FRAMES, HEAD_DIM), dtype=np.float16),
                 ct.TensorType("attention_mask", (1, 1, T, MAX_DEC_SEQ), dtype=np.float16),
                 ct.TensorType("write_mask", (1, 1, MAX_DEC_SEQ, T), dtype=np.float16),
             ],
@@ -373,15 +451,15 @@ def build_decoder_v2(raw: dict[str, mx.array], out_dir: pathlib.Path) -> None:
             compute_precision=ct.precision.FLOAT16,
             skip_model_load=True,
         )
-        p = str(out_dir / f"tmp_TextDecoder_v2_{T}.mlpackage")
+        p = str(out_dir / f"tmp_TextDecoder_v2_{fn_name}_{T}.mlpackage")
         if pathlib.Path(p).exists():
             shutil.rmtree(p)
         ct.optimize.coreml.linear_quantize_weights(m, qcfg).save(p)
-        paths[T] = p
+        paths[fn_name] = p
 
     desc = ct.utils.MultiFunctionDescriptor()
-    desc.add_function(paths[1], src_function_name="main", target_function_name="decode")
-    desc.add_function(paths[PREFILL_T], src_function_name="main", target_function_name="prefill")
+    for fn_name in paths:
+        desc.add_function(paths[fn_name], src_function_name="main", target_function_name=fn_name)
     desc.default_function_name = "decode"
     merged = out_dir / "TextDecoder_v2.mlpackage"
     if merged.exists():
@@ -460,43 +538,58 @@ def build_cross_kv_v2(raw: dict[str, mx.array], out_dir: pathlib.Path) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--out-dir", type=pathlib.Path, default=DEFAULT_OUT_DIR)
+    ap.add_argument("--variant", choices=["large-v3-turbo", "large-v3"], default="large-v3-turbo")
+    ap.add_argument("--out-dir", type=pathlib.Path, default=None)
+    ap.add_argument("--verify-t", type=int, default=None, help="Parallel verify batch size (default: 8 for large-v3, 0 for turbo)")
     ap.add_argument("--encoder-only", action="store_true")
     ap.add_argument("--decoder-only", action="store_true")
     ap.add_argument("--cross-kv-only", action="store_true")
     args = ap.parse_args()
 
-    snaps = sorted(WHISPER_TURBO_SNAP_ROOT.iterdir())
-    assert snaps, f"Missing Whisper Large v3 Turbo snapshot under {WHISPER_TURBO_SNAP_ROOT}"
-    st_path = snaps[0] / "weights.safetensors"
-    print(f"Loading Whisper Large v3 Turbo weights from {st_path}...", flush=True)
+    is_large = args.variant == "large-v3"
+    dec_layers = 32 if is_large else DEC_LAYERS
+    stacked_state = dec_layers > 4
+    verify_t = args.verify_t if args.verify_t is not None else (8 if is_large else 0)
+    out_dir = args.out_dir or (DEFAULT_LARGE_OUT_DIR if is_large else DEFAULT_OUT_DIR)
+    snap_root = WHISPER_LARGE_SNAP_ROOT if is_large else WHISPER_TURBO_SNAP_ROOT
+    weight_file = "weights.npz" if is_large else "weights.safetensors"
+
+    snaps = sorted(snap_root.iterdir())
+    assert snaps, f"Missing Whisper {args.variant} snapshot under {snap_root}"
+    st_path = snaps[0] / weight_file
+    print(f"Loading Whisper {args.variant} ({dec_layers}L dec, stacked={stacked_state}, verify_t={verify_t}) weights from {st_path}...", flush=True)
     raw = mx.load(str(st_path))
 
-    args.out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
     if args.cross_kv_only:
-        build_cross_kv_v2(raw, args.out_dir)
+        assert not is_large, "--cross-kv-only is only for turbo"
+        build_cross_kv_v2(raw, out_dir)
         return
-    export_embeddings(raw, args.out_dir)
+    export_embeddings(raw, out_dir)
     if not args.decoder_only:
-        build_encoder_v2(raw, args.out_dir)
-        build_cross_kv_v2(raw, args.out_dir)
+        build_encoder_v2(raw, out_dir, dec_layers=dec_layers)
+        if not is_large:
+            build_cross_kv_v2(raw, out_dir)
     if not args.encoder_only:
-        build_decoder_v2(raw, args.out_dir)
+        build_decoder_v2(raw, out_dir, dec_layers=dec_layers, verify_t=verify_t, stacked_state=stacked_state)
 
     meta = {
         "v2_schema": 1,
+        "variant": args.variant,
         "d_model": D_MODEL,
         "n_heads": N_HEADS,
         "head_dim": HEAD_DIM,
         "enc_layers": ENC_LAYERS,
-        "dec_layers": DEC_LAYERS,
+        "dec_layers": dec_layers,
+        "stacked_state": stacked_state,
         "audio_frames": AUDIO_FRAMES,
         "vocab_size": VOCAB_SIZE,
         "max_dec_seq": MAX_DEC_SEQ,
         "prefill_t": PREFILL_T,
+        "verify_t": verify_t,
     }
-    (args.out_dir / "v2_config.json").write_text(json.dumps(meta, indent=2) + "\n")
-    print(f"Done! V2 compute-bound ANE Whisper bundle ready at {args.out_dir}", flush=True)
+    (out_dir / "v2_config.json").write_text(json.dumps(meta, indent=2) + "\n")
+    print(f"Done! V2 compute-bound ANE Whisper ({args.variant}) bundle ready at {out_dir}", flush=True)
 
 
 if __name__ == "__main__":

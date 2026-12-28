@@ -514,4 +514,60 @@ final class ANESpeechInputTests: XCTestCase {
         let noisyGain = outNoisyPeak / origNoisyPeak
         XCTAssertLessThanOrEqual(noisyGain * 0.0030, 0.021, "Amplified background noise floor must stay <= 0.020")
     }
+
+    func testHysteresisVADPreEncodeCandidateFiresOncePerSilenceAndResetsOnResumedSpeech() {
+        var vad = HysteresisVAD(
+            onsetThreshold: 0.05,
+            releaseThreshold: 0.02,
+            onsetFramesRequired: 2,
+            hangoverSeconds: 0.75,
+            maxUtteranceSeconds: 10.0
+        )
+        let rate: Double = 16_000
+        let frame100ms = 1_600
+        let loud = [Float](repeating: 0.25, count: frame100ms)
+        let quiet = [Float](repeating: 0.001, count: frame100ms)
+
+        // Not speaking -> never emits candidate
+        XCTAssertNil(vad.takePreEncodeCandidateIfReady())
+
+        // Trigger speech (400ms total >= 350ms minSpeechSeconds)
+        _ = vad.processFrame(monoSamples: loud, sampleRate: rate)
+        _ = vad.processFrame(monoSamples: loud, sampleRate: rate)
+        _ = vad.processFrame(monoSamples: loud, sampleRate: rate)
+        _ = vad.processFrame(monoSamples: loud, sampleRate: rate)
+        XCTAssertTrue(vad.isCurrentlySpeaking)
+        XCTAssertNil(vad.takePreEncodeCandidateIfReady())
+
+        // 200ms silence (< 250ms default) -> nil
+        _ = vad.processFrame(monoSamples: quiet, sampleRate: rate)
+        _ = vad.processFrame(monoSamples: quiet, sampleRate: rate)
+        XCTAssertNil(vad.takePreEncodeCandidateIfReady())
+
+        // 300ms silence (>= 250ms) -> emits buffered samples ONCE
+        _ = vad.processFrame(monoSamples: quiet, sampleRate: rate)
+        let first = vad.takePreEncodeCandidateIfReady()
+        XCTAssertNotNil(first)
+        XCTAssertGreaterThanOrEqual(first?.count ?? 0, frame100ms * 7)
+
+        // Subsequent silent frame in same pause -> nil (no duplicate encoder runs)
+        _ = vad.processFrame(monoSamples: quiet, sampleRate: rate)
+        XCTAssertNil(vad.takePreEncodeCandidateIfReady())
+
+        // User resumes speaking -> resets flag cleanly
+        _ = vad.processFrame(monoSamples: loud, sampleRate: rate)
+        XCTAssertEqual(vad.currentSilenceDuration, 0.0, accuracy: 1e-9)
+
+        // Next 300ms pause emits a fresh candidate again
+        _ = vad.processFrame(monoSamples: quiet, sampleRate: rate)
+        _ = vad.processFrame(monoSamples: quiet, sampleRate: rate)
+        _ = vad.processFrame(monoSamples: quiet, sampleRate: rate)
+        let second = vad.takePreEncodeCandidateIfReady()
+        XCTAssertNotNil(second)
+        XCTAssertGreaterThan(second?.count ?? 0, first?.count ?? 0)
+
+        // reset() clears speaking and pre-encode state
+        vad.reset()
+        XCTAssertNil(vad.takePreEncodeCandidateIfReady())
+    }
 }

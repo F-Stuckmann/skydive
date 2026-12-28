@@ -843,4 +843,101 @@ final class WhisperCoreMLANEBackendTests: XCTestCase {
         XCTAssertEqual(WhisperDecodingOptions(maxPromptTokensOverride: 160).maxPromptTokensOverride, 160)
         XCTAssertEqual(WhisperDecodingOptions(maxPromptTokensOverride: 999).maxPromptTokensOverride, 224)
     }
+
+    func testWhisperSpeculativeVerifierAndTrailingSilenceGateEdgeCases() {
+        let eos = WhisperBPETokenizer.eosTokenID
+
+        // 1. evaluateBatch: empty predictions
+        let emptyEval = WhisperSpeculativeVerifier.evaluateBatch(draftWindow: [1, 2], targetPredictions: [], eosTokenID: eos)
+        XCTAssertTrue(emptyEval.acceptedTokens.isEmpty)
+        XCTAssertEqual(emptyEval.matchedDraftCount, 0)
+        XCTAssertFalse(emptyEval.hitEOS)
+
+        // 2. evaluateBatch: full match + bonus token
+        let allMatch = WhisperSpeculativeVerifier.evaluateBatch(
+            draftWindow: [10, 20, 30],
+            targetPredictions: [10, 20, 30, 40],
+            eosTokenID: eos
+        )
+        XCTAssertEqual(allMatch.acceptedTokens, [10, 20, 30, 40])
+        XCTAssertEqual(allMatch.matchedDraftCount, 3)
+        XCTAssertFalse(allMatch.hitEOS)
+
+        // 3. evaluateBatch: mismatch at index 0 returns correction only
+        let mismatch0 = WhisperSpeculativeVerifier.evaluateBatch(
+            draftWindow: [10, 20, 30],
+            targetPredictions: [99, 20, 30, 40],
+            eosTokenID: eos
+        )
+        XCTAssertEqual(mismatch0.acceptedTokens, [99])
+        XCTAssertEqual(mismatch0.matchedDraftCount, 0)
+        XCTAssertFalse(mismatch0.hitEOS)
+
+        // 4. evaluateBatch: mid-batch mismatch accepts matching prefix + 1 correction
+        let mismatchMid = WhisperSpeculativeVerifier.evaluateBatch(
+            draftWindow: [10, 20, 30, 40],
+            targetPredictions: [10, 20, 77, 40, 50],
+            eosTokenID: eos
+        )
+        XCTAssertEqual(mismatchMid.acceptedTokens, [10, 20, 77])
+        XCTAssertEqual(mismatchMid.matchedDraftCount, 2)
+        XCTAssertFalse(mismatchMid.hitEOS)
+
+        // 5. evaluateBatch: EOS inside accepted prefix terminates cleanly
+        let eosHit = WhisperSpeculativeVerifier.evaluateBatch(
+            draftWindow: [10, 20, 30],
+            targetPredictions: [10, eos, 30, 40],
+            eosTokenID: eos
+        )
+        XCTAssertEqual(eosHit.acceptedTokens, [10])
+        XCTAssertEqual(eosHit.matchedDraftCount, 1)
+        XCTAssertTrue(eosHit.hitEOS)
+
+        // 6. evaluateBatch: empty draft window accepts single target token
+        let noDraft = WhisperSpeculativeVerifier.evaluateBatch(
+            draftWindow: [],
+            targetPredictions: [55],
+            eosTokenID: eos
+        )
+        XCTAssertEqual(noDraft.acceptedTokens, [55])
+        XCTAssertEqual(noDraft.matchedDraftCount, 0)
+        XCTAssertFalse(noDraft.hitEOS)
+
+        // 7. nextDraftWindow: exact continuation + lookahead re-alignment + out-of-range
+        let draft = [1, 2, 99, 4, 5, 6, 7]
+        let exact = WhisperSpeculativeVerifier.nextDraftWindow(
+            draftTokens: draft,
+            cursor: 0,
+            lastConfirmedToken: nil,
+            maxDraftCount: 3
+        )
+        XCTAssertEqual(exact.alignedCursor, 0)
+        XCTAssertEqual(exact.draftWindow, [1, 2, 99])
+
+        let realigned = WhisperSpeculativeVerifier.nextDraftWindow(
+            draftTokens: draft,
+            cursor: 2,
+            lastConfirmedToken: 4, // diverged by 1 token (99 -> target), re-sync after 4
+            maxDraftCount: 3
+        )
+        XCTAssertEqual(realigned.alignedCursor, 4)
+        XCTAssertEqual(realigned.draftWindow, [5, 6, 7])
+
+        let pastEnd = WhisperSpeculativeVerifier.nextDraftWindow(
+            draftTokens: draft,
+            cursor: 99,
+            lastConfirmedToken: 7,
+            maxDraftCount: 3
+        )
+        XCTAssertTrue(pastEnd.draftWindow.isEmpty)
+
+        // 8. isTrailingAudioPureSilence boundary cases
+        XCTAssertFalse(WhisperSpeculativeVerifier.isTrailingAudioPureSilence(fullSamples: [0, 0], preEncodedSampleCount: 0, maxTrailingRMS: 0.01))
+        XCTAssertFalse(WhisperSpeculativeVerifier.isTrailingAudioPureSilence(fullSamples: [0, 0], preEncodedSampleCount: 5, maxTrailingRMS: 0.01))
+        XCTAssertTrue(WhisperSpeculativeVerifier.isTrailingAudioPureSilence(fullSamples: [0.5, 0.5], preEncodedSampleCount: 2, maxTrailingRMS: 0.001))
+        let quietTail = [Float](repeating: 0.5, count: 100) + [Float](repeating: 0.0008, count: 400)
+        XCTAssertTrue(WhisperSpeculativeVerifier.isTrailingAudioPureSilence(fullSamples: quietTail, preEncodedSampleCount: 100, maxTrailingRMS: 0.004))
+        let loudTail = [Float](repeating: 0.5, count: 100) + [Float](repeating: 0.05, count: 400)
+        XCTAssertFalse(WhisperSpeculativeVerifier.isTrailingAudioPureSilence(fullSamples: loudTail, preEncodedSampleCount: 100, maxTrailingRMS: 0.004))
+    }
 }

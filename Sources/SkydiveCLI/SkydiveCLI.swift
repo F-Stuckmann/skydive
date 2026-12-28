@@ -329,6 +329,13 @@ struct SkydiveCLI {
             return
         }
 
+        if suite == "whisper-v2-spec" || suite == "whisper_v2_spec" {
+            let dir = benchmarksDir ?? FlaggedLogPromoter.defaultBenchmarksDirectory()
+            let jsonOut = outputJSONPath ?? dir.appendingPathComponent("results/whisper_v2_spec_benchmark.json")
+            await runWhisperV2SpecBenchmark(benchmarksDir: dir, outputJSONPath: jsonOut, emitJSONToStdout: outputJSON)
+            return
+        }
+
         let backend = CompositeStochasticBackend.makeDefaultMacOSStack()
         let speechCases: [SpeechRefinementEvalCase]
         let controlCases: [ControlDecisionEvalCase]
@@ -2282,6 +2289,393 @@ struct SkydiveCLI {
                 a.decodeTokPerSec,
                 a.p50TotalMs, a.p95TotalMs,
                 a.e2eContinuous750Ms, a.e2eManualStopMs
+            ))
+        }
+    }
+
+    private static func runWhisperV2SpecBenchmark(
+        benchmarksDir: URL,
+        outputJSONPath: URL,
+        emitJSONToStdout: Bool
+    ) async {
+        struct SpecClipResult: Codable, Sendable {
+            let id: String
+            let cohort: String
+            let audioDurationSeconds: Double
+            let generatedTokens: Int
+            let wer: Double?
+            let matchedTerms: Int
+            let totalTerms: Int
+            let leakedTerms: [String]
+            let exactMatchWithLargeV2: Bool?
+            let melMs: Double
+            let encoderMs: Double
+            let decodeMs: Double
+            let turboDraftMs: Double
+            let totalMs: Double
+            let verifyCalls: Int
+            let draftSent: Int
+            let draftAccepted: Int
+            let acceptanceRate: Double
+            let acceptedPerVerify: Double
+        }
+
+        struct SpecArmSummary: Codable, Sendable {
+            let armName: String
+            let overallSpeechWER: Double
+            let today6WER: Double
+            let termMatched: Int
+            let termTotal: Int
+            let termRecallRate: Double
+            let leakCount: Int
+            let leakClipsAffected: Int
+            let exactMatchRateVsLargeV2: Double?
+            let meanMelMs: Double
+            let meanEncoderMs: Double
+            let meanDecodeMs: Double
+            let meanTurboDraftMs: Double
+            let meanTotalMs: Double
+            let p50TotalMs: Double
+            let p95TotalMs: Double
+            let realtimeFactorX: Double
+            let decodeTokPerSec: Double
+            let meanAcceptanceRate: Double?
+            let meanAcceptedPerVerify: Double?
+            let e2eVAD750Ms: Double
+            let clips: [SpecClipResult]
+        }
+
+        struct SpecReport: Codable, Sendable {
+            let generatedAt: String
+            let maxPromptTokens: Int
+            let meanAudioDurationSeconds: Double
+            let arms: [SpecArmSummary]
+        }
+
+        func macqStderr(_ line: String) {
+            fputs(line + "\n", stderr)
+            fflush(stderr)
+        }
+
+        let (clips, wavDataByID) = loadSharedWhisperContextClips(benchmarksDir: benchmarksDir)
+        let maxPromptTokens = 62
+
+        var turboEnv = ProcessInfo.processInfo.environment
+        turboEnv["SKYDIVE_STT_ENGINE"] = WhisperCoreMLANEVariant.largeV3Turbo.rawValue
+        turboEnv["SKYDIVE_STT_LANGUAGE"] = "en"
+        guard let turboBase = WhisperCoreMLANEConfiguration.fromEnvironment(turboEnv), turboBase.hasV2ComputeBoundArtifacts else {
+            macqStderr("ERROR: Whisper Large v3 Turbo V2 artifacts missing.")
+            exit(1)
+        }
+        let turboCfg = WhisperCoreMLANEConfiguration(
+            variant: .largeV3Turbo,
+            modelDirectory: turboBase.modelDirectory,
+            language: "en",
+            maxTokens: turboBase.maxTokens,
+            maxPromptTokens: maxPromptTokens
+        )
+
+        var largeEnv = ProcessInfo.processInfo.environment
+        largeEnv["SKYDIVE_STT_ENGINE"] = WhisperCoreMLANEVariant.largeV3.rawValue
+        largeEnv["SKYDIVE_STT_LANGUAGE"] = "en"
+        guard let largeBase = WhisperCoreMLANEConfiguration.fromEnvironment(largeEnv), largeBase.hasV2ComputeBoundArtifacts else {
+            macqStderr("ERROR: Whisper Large v3 V2 artifacts missing (run build_whisper_ane_v2.py --variant large-v3).")
+            exit(1)
+        }
+        let largeCfg = WhisperCoreMLANEConfiguration(
+            variant: .largeV3,
+            modelDirectory: largeBase.modelDirectory,
+            language: "en",
+            maxTokens: largeBase.maxTokens,
+            maxPromptTokens: maxPromptTokens
+        )
+
+        macqStderr("[macq:phase] ane")
+        let turboBackend = WhisperCoreMLANEBackend(configuration: turboCfg)
+        let largeBackend = WhisperCoreMLANEBackend(configuration: largeCfg)
+        do {
+            try await turboBackend.warmUp()
+        } catch {
+            macqStderr("ERR [turbo warmUp]: \(error.localizedDescription)")
+            exit(1)
+        }
+        do {
+            try await largeBackend.warmUp()
+        } catch {
+            macqStderr("ERR [large warmUp]: \(error.localizedDescription)")
+            exit(1)
+        }
+        if let firstWAV = clips.first.flatMap({ wavDataByID[$0.id] }) {
+            do {
+                _ = try await turboBackend.transcribe(wavData: firstWAV, decodingOptions: .default)
+            } catch {
+                macqStderr("ERR [turbo warmup transcribe]: \(error.localizedDescription)")
+            }
+            do {
+                _ = try await largeBackend.transcribe(wavData: firstWAV, decodingOptions: .default)
+            } catch {
+                macqStderr("ERR [large warmup transcribe]: \(error.localizedDescription)")
+            }
+        }
+
+        func scoreClip(_ clip: SharedWhisperContextClip, text: String) -> (wer: Double?, matched: Int, total: Int, leaked: [String]) {
+            let pred = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if clip.cohort != "leak6" {
+                let wer = EvalMetricsMath.wordErrorRate(predicted: pred, expected: clip.expectedTranscript)
+                let tr = EvalMetricsMath.termRecall(predicted: pred, targetTerms: clip.targetTerms)
+                return (wer, tr.matched, tr.total, [])
+            }
+            var leaked: [String] = []
+            if !pred.isEmpty {
+                let normPred = " " + TranscriptConsensusAnalyzer.normalizeForComparison(pred, mode: .normalizedWords) + " "
+                for term in clip.leakCheckTerms {
+                    let normTerm = TranscriptConsensusAnalyzer.normalizeForComparison(term, mode: .normalizedWords)
+                    if !normTerm.isEmpty && normPred.contains(" \(normTerm) ") {
+                        leaked.append(term)
+                    }
+                }
+            }
+            return (nil, 0, 0, leaked)
+        }
+
+        func summarize(name: String, results: [SpecClipResult], vadHangoverMs: Double, isPreEncoded: Bool) -> SpecArmSummary {
+            let speech = results.filter { $0.cohort != "leak6" }
+            let today = results.filter { $0.cohort == "today6" }
+            let leaks = results.filter { $0.cohort == "leak6" }
+            func mean(_ xs: [Double]) -> Double { xs.isEmpty ? 0.0 : xs.reduce(0, +) / Double(xs.count) }
+            let tm = speech.reduce(0) { $0 + $1.matchedTerms }
+            let tt = speech.reduce(0) { $0 + $1.totalTerms }
+            let lc = leaks.reduce(0) { $0 + $1.leakedTerms.count }
+            let la = leaks.filter { !$0.leakedTerms.isEmpty }.count
+            let totalDur = speech.reduce(0.0) { $0 + $1.audioDurationSeconds }
+            let totalTimeSec = speech.reduce(0.0) { $0 + $1.totalMs } / 1000.0
+            let totalGenToks = speech.reduce(0) { $0 + $1.generatedTokens }
+            let totalDecSec = speech.reduce(0.0) { $0 + $1.decodeMs } / 1000.0
+            let p50 = EvalMetricsMath.percentile(speech.map(\.totalMs), p: 0.50)
+            let p95 = EvalMetricsMath.percentile(speech.map(\.totalMs), p: 0.95)
+            let exactMatches = speech.compactMap(\.exactMatchWithLargeV2)
+            let exactRate: Double? = exactMatches.isEmpty ? nil : Double(exactMatches.filter { $0 }.count) / Double(exactMatches.count)
+            let specRows = speech.filter { $0.verifyCalls > 0 }
+            let totalDraft = specRows.reduce(0) { $0 + $1.draftSent }
+            let totalAcc = specRows.reduce(0) { $0 + $1.draftAccepted }
+            let totalVerCalls = specRows.reduce(0) { $0 + $1.verifyCalls }
+            let accRate: Double? = totalDraft > 0 ? Double(totalAcc) / Double(totalDraft) : nil
+            let accPerVer: Double? = totalVerCalls > 0 ? Double(specRows.reduce(0) { $0 + $1.generatedTokens }) / Double(totalVerCalls) : nil
+            let e2e = p50 + vadHangoverMs + 20.0
+            return SpecArmSummary(
+                armName: name,
+                overallSpeechWER: mean(speech.compactMap(\.wer)),
+                today6WER: mean(today.compactMap(\.wer)),
+                termMatched: tm,
+                termTotal: tt,
+                termRecallRate: tt == 0 ? 1.0 : Double(tm) / Double(tt),
+                leakCount: lc,
+                leakClipsAffected: la,
+                exactMatchRateVsLargeV2: exactRate,
+                meanMelMs: mean(speech.map(\.melMs)),
+                meanEncoderMs: mean(speech.map(\.encoderMs)),
+                meanDecodeMs: mean(speech.map(\.decodeMs)),
+                meanTurboDraftMs: mean(speech.map(\.turboDraftMs)),
+                meanTotalMs: mean(speech.map(\.totalMs)),
+                p50TotalMs: p50,
+                p95TotalMs: p95,
+                realtimeFactorX: totalTimeSec > 0 ? totalDur / totalTimeSec : 0.0,
+                decodeTokPerSec: totalDecSec > 0 ? Double(totalGenToks) / totalDecSec : 0.0,
+                meanAcceptanceRate: accRate,
+                meanAcceptedPerVerify: accPerVer,
+                e2eVAD750Ms: isPreEncoded ? e2e : (p50 + 750.0 + 20.0),
+                clips: results
+            )
+        }
+
+        var turboResults: [SpecClipResult] = []
+        var turboDraftByID: [String: (tokens: [Int], totalMs: Double)] = [:]
+        var largeV2Results: [SpecClipResult] = []
+        var largeV2TextByID: [String: String] = [:]
+        var specResults: [SpecClipResult] = []
+        var turboPreEncResults: [SpecClipResult] = []
+        var largePreEncResults: [SpecClipResult] = []
+
+        let totalSteps = clips.count * 5
+        var done = 0
+
+        for clip in clips {
+            guard let wavData = wavDataByID[clip.id],
+                  let samples = WhisperMelSpectrogramExtractor.decodePCM16WAVToMono16k(wavData)
+            else { continue }
+            let opts = WhisperDecodingOptions(
+                beamSize: 1,
+                initialPromptText: clip.rawWindowText,
+                enablePromptEchoGuard: true,
+                maxPromptTokensOverride: maxPromptTokens
+            )
+
+            // 1. Turbo V2 (62t)
+            do {
+                let tRes = try await turboBackend.transcribe(samples: samples, decodingOptions: opts)
+                let sc = scoreClip(clip, text: tRes.text)
+                turboDraftByID[clip.id] = (tRes.generatedTokenIDs, tRes.totalMs)
+                turboResults.append(SpecClipResult(
+                    id: clip.id, cohort: clip.cohort, audioDurationSeconds: tRes.audioDurationSeconds,
+                    generatedTokens: tRes.generatedTokenCount, wer: sc.wer, matchedTerms: sc.matched, totalTerms: sc.total,
+                    leakedTerms: sc.leaked, exactMatchWithLargeV2: nil, melMs: tRes.melMs, encoderMs: tRes.encoderMs,
+                    decodeMs: tRes.decodeMs, turboDraftMs: 0, totalMs: tRes.totalMs,
+                    verifyCalls: 0, draftSent: 0, draftAccepted: 0, acceptanceRate: 0, acceptedPerVerify: 0
+                ))
+            } catch {
+                macqStderr("ERR [turbo_v2_62t \(clip.id)]: \(error.localizedDescription)")
+            }
+            done += 1
+            macqStderr("[macq:progress] \(done)/\(totalSteps) msg=turbo_v2_62t \(clip.id.suffix(6))")
+
+            // 2. Large-v3 V2 sequential (62t)
+            do {
+                let lRes = try await largeBackend.transcribe(samples: samples, decodingOptions: opts)
+                let sc = scoreClip(clip, text: lRes.text)
+                largeV2TextByID[clip.id] = lRes.text
+                largeV2Results.append(SpecClipResult(
+                    id: clip.id, cohort: clip.cohort, audioDurationSeconds: lRes.audioDurationSeconds,
+                    generatedTokens: lRes.generatedTokenCount, wer: sc.wer, matchedTerms: sc.matched, totalTerms: sc.total,
+                    leakedTerms: sc.leaked, exactMatchWithLargeV2: true, melMs: lRes.melMs, encoderMs: lRes.encoderMs,
+                    decodeMs: lRes.decodeMs, turboDraftMs: 0, totalMs: lRes.totalMs,
+                    verifyCalls: 0, draftSent: 0, draftAccepted: 0, acceptanceRate: 0, acceptedPerVerify: 0
+                ))
+            } catch {
+                macqStderr("ERR [large_v3_v2_62t \(clip.id)]: \(error.localizedDescription)")
+            }
+            done += 1
+            macqStderr("[macq:progress] \(done)/\(totalSteps) msg=large_v3_v2_62t \(clip.id.suffix(6))")
+
+            // 3. Turbo V2 draft -> Large-v3 V2 lossless verify (T=8, 62t)
+            if let draft = turboDraftByID[clip.id] {
+                do {
+                    let sRes = try await largeBackend.transcribeWithHints(
+                        samples: samples,
+                        decodingOptions: opts,
+                        preEncoded: nil,
+                        draftSpeechTokens: draft.tokens
+                    )
+                    let sc = scoreClip(clip, text: sRes.text)
+                    let refText = largeV2TextByID[clip.id] ?? ""
+                    let sp = sRes.speculativeStats
+                    specResults.append(SpecClipResult(
+                        id: clip.id, cohort: clip.cohort, audioDurationSeconds: sRes.audioDurationSeconds,
+                        generatedTokens: sRes.generatedTokenCount, wer: sc.wer, matchedTerms: sc.matched, totalTerms: sc.total,
+                        leakedTerms: sc.leaked, exactMatchWithLargeV2: (sRes.text == refText),
+                        melMs: sRes.melMs, encoderMs: sRes.encoderMs, decodeMs: sRes.decodeMs,
+                        turboDraftMs: draft.totalMs, totalMs: sRes.totalMs + draft.totalMs,
+                        verifyCalls: sp?.verifyCalls ?? 0, draftSent: sp?.totalDraftTokens ?? 0,
+                        draftAccepted: sp?.acceptedDraftTokens ?? 0,
+                        acceptanceRate: sp?.acceptanceRate ?? 0, acceptedPerVerify: sp?.acceptedPerVerify ?? 0
+                    ))
+                } catch {
+                    macqStderr("ERR [spec_turbo_large \(clip.id)]: \(error.localizedDescription)")
+                }
+            }
+            done += 1
+            macqStderr("[macq:progress] \(done)/\(totalSteps) msg=spec_turbo_large \(clip.id.suffix(6))")
+
+            // 4. Turbo V2 with VAD-hangover pre-encoded Mel+Encoder (post-hangover latency!)
+            do {
+                if let tPre = try await turboBackend.preEncode(samples: samples) {
+                    let tPreRes = try await turboBackend.transcribeWithHints(samples: samples, decodingOptions: opts, preEncoded: tPre)
+                    let sc = scoreClip(clip, text: tPreRes.text)
+                    turboPreEncResults.append(SpecClipResult(
+                        id: clip.id, cohort: clip.cohort, audioDurationSeconds: tPreRes.audioDurationSeconds,
+                        generatedTokens: tPreRes.generatedTokenCount, wer: sc.wer, matchedTerms: sc.matched, totalTerms: sc.total,
+                        leakedTerms: sc.leaked, exactMatchWithLargeV2: nil, melMs: tPreRes.melMs, encoderMs: tPreRes.encoderMs,
+                        decodeMs: tPreRes.decodeMs, turboDraftMs: 0, totalMs: tPreRes.totalMs,
+                        verifyCalls: 0, draftSent: 0, draftAccepted: 0, acceptanceRate: 0, acceptedPerVerify: 0
+                    ))
+                }
+            } catch {
+                macqStderr("ERR [turbo_preenc \(clip.id)]: \(error.localizedDescription)")
+            }
+            done += 1
+            macqStderr("[macq:progress] \(done)/\(totalSteps) msg=turbo_preenc \(clip.id.suffix(6))")
+
+            // 5. Large-v3 V2 with VAD-hangover pre-encoded Mel+Encoder + Turbo draft (post-hangover latency!)
+            if let tPreRes = turboDraftByID[clip.id] {
+                do {
+                    if let lPre = try await largeBackend.preEncode(samples: samples) {
+                        let lPreRes = try await largeBackend.transcribeWithHints(
+                            samples: samples,
+                            decodingOptions: opts,
+                            preEncoded: lPre,
+                            draftSpeechTokens: tPreRes.tokens
+                        )
+                        let sc = scoreClip(clip, text: lPreRes.text)
+                        let refText = largeV2TextByID[clip.id] ?? ""
+                        let sp = lPreRes.speculativeStats
+                        largePreEncResults.append(SpecClipResult(
+                            id: clip.id, cohort: clip.cohort, audioDurationSeconds: lPreRes.audioDurationSeconds,
+                            generatedTokens: lPreRes.generatedTokenCount, wer: sc.wer, matchedTerms: sc.matched, totalTerms: sc.total,
+                            leakedTerms: sc.leaked, exactMatchWithLargeV2: (lPreRes.text == refText),
+                            melMs: lPreRes.melMs, encoderMs: lPreRes.encoderMs, decodeMs: lPreRes.decodeMs,
+                            turboDraftMs: 0, totalMs: lPreRes.totalMs,
+                            verifyCalls: sp?.verifyCalls ?? 0, draftSent: sp?.totalDraftTokens ?? 0,
+                            draftAccepted: sp?.acceptedDraftTokens ?? 0,
+                            acceptanceRate: sp?.acceptanceRate ?? 0, acceptedPerVerify: sp?.acceptedPerVerify ?? 0
+                        ))
+                    }
+                } catch {
+                    macqStderr("ERR [large_preenc_spec \(clip.id)]: \(error.localizedDescription)")
+                }
+            }
+            done += 1
+            macqStderr("[macq:progress] \(done)/\(totalSteps) msg=large_preenc_spec \(clip.id.suffix(6))")
+        }
+
+        let arms: [SpecArmSummary] = [
+            summarize(name: "turbo_v2_62t", results: turboResults, vadHangoverMs: 750.0, isPreEncoded: false),
+            summarize(name: "large_v3_v2_62t", results: largeV2Results, vadHangoverMs: 750.0, isPreEncoded: false),
+            summarize(name: "turbo_draft_large_v2", results: specResults, vadHangoverMs: 750.0, isPreEncoded: false),
+            summarize(name: "turbo_v2_hangover_pre", results: turboPreEncResults, vadHangoverMs: 750.0, isPreEncoded: true),
+            summarize(name: "large_v2_spec_hangover", results: largePreEncResults, vadHangoverMs: 750.0, isPreEncoded: true),
+        ]
+        let speechClips = clips.filter { $0.cohort != "leak6" }
+        let meanDur = speechClips.isEmpty ? 0.0 : turboResults.filter { $0.cohort != "leak6" }.reduce(0.0) { $0 + $1.audioDurationSeconds } / Double(max(1, speechClips.count))
+
+        let report = SpecReport(
+            generatedAt: ISO8601DateFormatter().string(from: Date()),
+            maxPromptTokens: maxPromptTokens,
+            meanAudioDurationSeconds: meanDur,
+            arms: arms
+        )
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? encoder.encode(report) {
+            try? FileManager.default.createDirectory(at: outputJSONPath.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? data.write(to: outputJSONPath, options: .atomic)
+            if emitJSONToStdout {
+                print(String(decoding: data, as: UTF8.self))
+                return
+            }
+        }
+
+        print("=== Whisper V2 Large-v3, Turbo+Large Speculative & Hangover Pre-Encode (62t Context) ===")
+        print(String(format: "Mean speech duration: %.2fs | Prompt cap: %d tokens | Saved: %@", meanDur, maxPromptTokens, outputJSONPath.path))
+        print("Ref (V1 large_v3_62t): 1.59x RT | p50=4870 ms | Today-6 WER=2.8% | TermRec=19/21 (90%)\n")
+        print("Arm                     | WER All | Today-6 | TermRec     | Leaks | Exact | Mel | Enc | Dec  | Drft | p50 ms |  xRT  | tok/s | Acc%  | E2E-750")
+        print("------------------------+---------+---------+-------------+-------+-------+-----+-----+------+------+--------+-------+-------+-------+--------")
+        for a in arms {
+            let exStr = a.exactMatchRateVsLargeV2.map { String(format: "%4.0f%%", $0 * 100) } ?? "  -  "
+            let accStr = a.meanAcceptanceRate.map { String(format: "%4.0f%%", $0 * 100) } ?? "  -  "
+            print(String(
+                format: "%-23@ | %6.1f%% | %6.1f%% | %2d/%2d (%3.0f%%) | %d/%d   | %5@ | %3.0f | %3.0f | %4.0f | %4.0f | %6.0f | %4.2fx | %5.1f | %5@ | %7.0f",
+                a.armName as NSString,
+                a.overallSpeechWER * 100,
+                a.today6WER * 100,
+                a.termMatched, a.termTotal, a.termRecallRate * 100,
+                a.leakCount, a.leakClipsAffected,
+                exStr as NSString,
+                a.meanMelMs, a.meanEncoderMs, a.meanDecodeMs, a.meanTurboDraftMs,
+                a.p50TotalMs,
+                a.realtimeFactorX,
+                a.decodeTokPerSec,
+                accStr as NSString,
+                a.e2eVAD750Ms
             ))
         }
     }
