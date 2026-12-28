@@ -33,6 +33,7 @@ public struct MetalDecodeBackendConfiguration: Sendable, Equatable {
     public static let defaultRelativeBinaryPath = ".build/qwen3_metal_single_encoder"
     public static let defaultRelativeWeightsPath = ".build/qwen3_skydive_w8_row.bin"
     public static let defaultRelativeQ4WeightsPath = ".build/qwen3_skydive_q4_g64.bin"
+    public static let defaultRelativeBaseInstructQ4WeightsPath = ".build/qwen3_base_instruct_q4_g64.bin"
     public static let defaultRelativeTokenizerPath = "experiments/models/qwen3-1.7b-skydive-fused-bf16/tokenizer.json"
 
     public let binaryPath: String
@@ -72,6 +73,42 @@ public struct MetalDecodeBackendConfiguration: Sendable, Equatable {
             return candidate
         }
         return relativePath
+    }
+
+    public static func forContextSummarizer(
+        environment env: [String: String] = ProcessInfo.processInfo.environment
+    ) -> MetalDecodeBackendConfiguration? {
+        let rawBin = env["SKYDIVE_METAL_DECODE_BIN"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let binPath = (rawBin?.isEmpty == false) ? rawBin! : resolveDefaultPath(defaultRelativeBinaryPath)
+        guard FileManager.default.isExecutableFile(atPath: binPath) else { return nil }
+
+        let rawWeights = env["SKYDIVE_CONTEXT_LLM_WEIGHTS"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let weightsPath: String
+        if let rawWeights, !rawWeights.isEmpty {
+            weightsPath = rawWeights
+        } else {
+            weightsPath = resolveDefaultPath(defaultRelativeBaseInstructQ4WeightsPath)
+        }
+        guard FileManager.default.fileExists(atPath: weightsPath) else { return nil }
+
+        let rawTok = env["SKYDIVE_CONTEXT_LLM_TOKENIZER"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let baseTok = resolveDefaultPath("experiments/models/qwen3-1.7b-4bit/tokenizer.json")
+        let tokPath: String
+        if let rawTok, !rawTok.isEmpty {
+            tokPath = rawTok
+        } else if FileManager.default.fileExists(atPath: baseTok) {
+            tokPath = baseTok
+        } else {
+            tokPath = resolveDefaultPath(defaultRelativeTokenizerPath)
+        }
+        guard FileManager.default.fileExists(atPath: tokPath) else { return nil }
+
+        return MetalDecodeBackendConfiguration(
+            binaryPath: binPath,
+            weightsPath: weightsPath,
+            tokenizerPath: tokPath,
+            draftMode: MetalDecodeDraftMode.parse(env["SKYDIVE_METAL_DRAFT_MODE"])
+        )
     }
 
     public static func fromEnvironment(

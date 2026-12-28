@@ -1245,6 +1245,8 @@ public protocol SpeechInputBackend: Sendable {
     func resetTranscriptionForFocusChange() async
     func lastCapturedWAVData() async -> Data?
     func consumeCapturedWAVData() async -> Data?
+    /// Updates the active natural-prose initial context & key terms pushed by `WindowContextSummarizer`.
+    func updateInitialContextPrompt(_ contextPrompt: String?, keyTerms: [String]) async
 }
 
 public extension SpeechInputBackend {
@@ -1280,6 +1282,7 @@ public extension SpeechInputBackend {
     }
     func lastCapturedWAVData() async -> Data? { nil }
     func consumeCapturedWAVData() async -> Data? { await lastCapturedWAVData() }
+    func updateInitialContextPrompt(_ contextPrompt: String?, keyTerms: [String]) async {}
 }
 
 /// Canonical offline WAV transcription capability for any `SpeechInputBackend` that can

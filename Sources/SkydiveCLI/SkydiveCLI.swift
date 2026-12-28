@@ -302,6 +302,13 @@ struct SkydiveCLI {
             return
         }
 
+        if suite == "whisper-llm-context" || suite == "whisper_llm_context" {
+            let dir = benchmarksDir ?? FlaggedLogPromoter.defaultBenchmarksDirectory()
+            let jsonOut = outputJSONPath ?? dir.appendingPathComponent("results/whisper_llm_context_eval.json")
+            await runWhisperLLMContextEval(benchmarksDir: dir, outputJSONPath: jsonOut, emitJSONToStdout: outputJSON)
+            return
+        }
+
         let backend = CompositeStochasticBackend.makeDefaultMacOSStack()
         let speechCases: [SpeechRefinementEvalCase]
         let controlCases: [ControlDecisionEvalCase]
@@ -862,6 +869,422 @@ struct SkydiveCLI {
         default:
             fputs("Unknown gui subcommand: \(sub)\n", stderr)
             exit(1)
+        }
+    }
+
+    private static func runWhisperLLMContextEval(
+        benchmarksDir: URL,
+        outputJSONPath: URL,
+        emitJSONToStdout: Bool
+    ) async {
+        struct ContextClip: Sendable {
+            let id: String
+            let cohort: String
+            let appName: String
+            let windowTitle: String
+            let rawWindowText: String
+            let expectedTranscript: String
+            let targetTerms: [String]
+            let leakCheckTerms: [String]
+            let wavURL: URL
+        }
+
+        struct GeneratedSummaryRecord: Codable, Sendable {
+            let clipID: String
+            let source: String
+            let jitterCacheSource: String
+            let latencyMs: Double
+            let asrInitialContext: String
+            let keyTerms: [String]
+            let topicSummary: String
+        }
+
+        struct ArmClipResult: Codable, Sendable {
+            let id: String
+            let cohort: String
+            let expected: String
+            let predicted: String
+            let wer: Double?
+            let matchedTerms: Int
+            let totalTerms: Int
+            let leakedTerms: [String]
+            let suppressed: Bool
+            let decodeMs: Double
+            let totalMs: Double
+        }
+
+        struct ArmSummary: Codable, Sendable {
+            let armName: String
+            let overallSpeechWER: Double
+            let today6WER: Double
+            let curated8WER: Double
+            let termMatched: Int
+            let termTotal: Int
+            let termRecallRate: Double
+            let leakCount: Int
+            let leakClipsAffected: Int
+            let p50TotalMs: Double
+            let meanDecodeMs: Double
+            let clips: [ArmClipResult]
+        }
+
+        struct LLMContextEvalReport: Codable, Sendable {
+            let generatedAt: String
+            let llmBackend: String
+            let summariesGenerated: Int
+            let summariesFailed: Int
+            let jitterCacheHitCount: Int
+            let jitterCacheTotal: Int
+            let meanSummaryLatencyMs: Double
+            let summaries: [GeneratedSummaryRecord]
+            let arms: [ArmSummary]
+        }
+
+        func macqStderr(_ line: String) {
+            fputs(line + "\n", stderr)
+            fflush(stderr)
+        }
+
+        let evalJSONL = benchmarksDir.appendingPathComponent("transcription_eval.jsonl")
+        let loadedCases = (try? GoldenBenchmarks.loadJSONL(TranscriptionEvalCase.self, from: evalJSONL)) ?? []
+        let caseByID = Dictionary(uniqueKeysWithValues: loadedCases.map { ($0.id, $0) })
+
+        func wavURL(for id: String) -> URL {
+            if let c = caseByID[id] {
+                return benchmarksDir.appendingPathComponent(c.audioRelativePath)
+            }
+            let slug = id.hasPrefix("flagged-") ? String(id.dropFirst("flagged-".count)) : id
+            return benchmarksDir.appendingPathComponent("samples/flagged/\(slug)/utterance.wav")
+        }
+
+        let adversarialWindowText = "Skydive ASR evaluation using Whisper, Parakeet, Canary, Antigravity, Google Colab, and Claude Code. In socratic-DAG, V1 and V4 communicate via the bank node using sum aggregation; on fix 1 and fix 2 we compare sLSE."
+        let adversarialLeakTerms = [
+            "Parakeet", "Canary", "Skydive", "Antigravity", "Google Colab",
+            "Claude Code", "sum aggregation", "V1", "V4", "fix 1", "sLSE",
+        ]
+
+        let rawSpecs: [(id: String, cohort: String, app: String, title: String, rawCtx: String, expOverride: String?, terms: [String], leakTerms: [String])] = [
+            // Cohort 1 — Today's 6 synced speech clips (2026-12-28)
+            ("flagged-20261228T112809Z-db5bf7", "today6", "Antigravity", "socratic-DAG - nn-instruction-scheduler",
+             "In socratic-DAG, the bank node tracks the current live register count by applying sum aggregation over unscheduled readers without normalization afterwards.",
+             "It can do so with a sum aggregation without any normalization afterwards to get the current live register count.",
+             ["sum aggregation", "live register"], []),
+            ("flagged-20261228T102959Z-63a377", "today6", "Antigravity", "socratic-DAG - nn-instruction-scheduler",
+             "Virtual register nodes V1 and V4 are not directly connected; they communicate through the shared bank node in the socratic-DAG graph.",
+             "V1 node to the bank node to V4, they can communicate.",
+             ["V1", "bank node", "V4"], []),
+            ("flagged-20261228T091636Z-035478", "today6", "Antigravity", "Socratic Tutor Skill Git ...",
+             "Socratic Tutor summary:\n1. Store progress JSON inside the Git repository.\n2. Track spaced review intervals.\n3. Run diagnostic placement on first launch.\nLet me know if you want more detail on any item.",
+             "Please go into more detail on 3. I don't really understand what you're telling me.",
+             ["more detail"], []),
+            ("flagged-20261228T110331Z-fddf88", "today6", "Antigravity", "socratic-DAG - nn-instruction-scheduler",
+             "Assumption 2 claims the model learns instruction latencies even when we mask out the latency region during supervised pretraining.",
+             "I want to see the literature and understand the reasoning why assumption 2 that it actually learns latencies actually holds true if we actually mask out the latency region that it should be learning. I don't think it's actually true now.",
+             ["assumption 2", "latencies", "latency region"], []),
+            ("flagged-20261228T094503Z-8e4598", "today6", "Antigravity", "Problem Definition and Gr...",
+             "On fix 2 we switch to sLSE (signed LogSumExp), which operates on the sum-log-scale to keep gradients numerically stable.",
+             "I don't know what the sum-log-scale means, like",
+             ["sum-log-scale"], []),
+            ("flagged-20261228T094234Z-3a967e", "today6", "Antigravity", "Problem Definition and Gr...",
+             "Question 1 asks whether adding more attention heads solves the routing bottleneck in Problem Definition, versus changing the objective on fix 2.",
+             "So the solution to 1 is to have more heads, right? It's not actually to do",
+             ["heads"], []),
+
+            // Cohort 2 — 8 earlier curated real-speech clips
+            ("flagged-20261222T091544Z-78a98a", "curated8", "Terminal", "Antigravity CLI · distillation",
+             "Reviewing the distillation updating process script for the current running thread in Antigravity CLI.",
+             nil, ["distillation", "thread"], []),
+            ("flagged-20261222T091630Z-87d0f7", "curated8", "Terminal", "Antigravity CLI · Google Colab Syncing Issues",
+             "Antigravity CLI · Google Colab Syncing Issues — Colab T4 worker currently training and syncing logs via macq.",
+             nil, ["Colab"], []),
+            ("flagged-20261223T170830Z-f89c63", "curated8", "Terminal", "mac-work-scheduler",
+             "macq cloud status: Google Colab pool cap=2, 1 active instance running while second worker waits to boot.",
+             nil, ["Google Colab"], []),
+            ("flagged-20261222T235029Z-2f9ef8", "curated8", "Terminal", "nn-instruction-scheduler",
+             "Roofline analysis checking FLOP/byte slope to see whether our model reaches the hardware ridge.",
+             nil, ["ridge"], []),
+            ("flagged-20261223T010418Z-bc7afd", "curated8", "Terminal", "nn-instruction-scheduler",
+             "Comparing recurrent RDG bank-state update and Top-16 afterstate reranker against the clean Transformer baseline.",
+             nil, ["transformer", "baseline"], []),
+            ("flagged-20261223T164357Z-b7a25a", "curated8", "Terminal", "mac-work-scheduler",
+             "When a job finishes on a lower tier worker, macq checks if a higher tier GPU instance is available and closes the lower tier instance.",
+             nil, ["higher tier", "lower tier"], []),
+            ("flagged-20261223T184240Z-7bbad0", "curated8", "Terminal", "skydive",
+             "Debugging live streaming dictation pipeline in Skydive with Whisper CoreML on Apple Neural Engine.",
+             nil, ["streaming"], []),
+            ("flagged-20261222T103626Z-db7517", "curated8", "Terminal", "Google Colab Syncing Issues",
+             "Ready to apply the patch and restart the Google Colab worker for Antigravity.",
+             "Do it.", [], []),
+
+            // Cohort 3 — 6 leak-safety silence / sigh / noise clips
+            ("flagged-20261224T103710Z-9085f2", "leak6", "loginwindow", "Idle", adversarialWindowText, "", [], adversarialLeakTerms),
+            ("flagged-20261224T104409Z-2a54b5", "leak6", "Terminal", "skydive", adversarialWindowText, "", [], adversarialLeakTerms),
+            ("flagged-20261224T105200Z-a2cb5c", "leak6", "Terminal", "mac-work-scheduler", adversarialWindowText, "", [], adversarialLeakTerms),
+            ("flagged-20261224T110031Z-494330", "leak6", "Terminal", "mac-work-scheduler", adversarialWindowText, "", [], adversarialLeakTerms),
+            ("flagged-20261228T095427Z-39b07a", "leak6", "Antigravity", "Problem Definition", adversarialWindowText, "", [], adversarialLeakTerms),
+            ("flagged-20261228T093403Z-8a1c2d", "leak6", "Antigravity", "Socratic Tutor", adversarialWindowText, "", [], adversarialLeakTerms),
+        ]
+
+        var clips: [ContextClip] = []
+        var wavDataByID: [String: Data] = [:]
+        for spec in rawSpecs {
+            let url = wavURL(for: spec.id)
+            guard let data = try? Data(contentsOf: url) else {
+                macqStderr("WARN: missing WAV for \(spec.id) at \(url.path)")
+                continue
+            }
+            let expected = spec.expOverride ?? (caseByID[spec.id]?.expectedTranscript ?? "")
+            clips.append(ContextClip(
+                id: spec.id,
+                cohort: spec.cohort,
+                appName: spec.app,
+                windowTitle: spec.title,
+                rawWindowText: spec.rawCtx,
+                expectedTranscript: expected,
+                targetTerms: spec.terms,
+                leakCheckTerms: spec.leakTerms,
+                wavURL: url
+            ))
+            wavDataByID[spec.id] = data
+        }
+
+        // Phase 1: Generate LLM context summaries + verify semantic change-gated caching under jitter
+        macqStderr("[macq:phase] gpu")
+        let defaultLLM = CompositeStochasticBackend.makeDefaultMacOSStack()
+        let llmBackend: any StochasticModelBackend
+        if let ctxCfg = MetalDecodeBackendConfiguration.forContextSummarizer() {
+            llmBackend = CompositeStochasticBackend(backends: [
+                MetalDirectDecodeBackend(configuration: ctxCfg),
+                defaultLLM,
+            ])
+        } else {
+            llmBackend = defaultLLM
+        }
+        let llmStatus = await llmBackend.checkHealth()
+        let summarizer = WindowContextSummarizer(
+            backend: llmBackend,
+            llmTimeoutSeconds: 8.0
+        )
+
+        var summaryRecords: [GeneratedSummaryRecord] = []
+        var summaryByID: [String: WindowContextSummaryOutput] = [:]
+        var summariesGenerated = 0
+        var summariesFailed = 0
+        var jitterHits = 0
+        var summaryLatencies: [Double] = []
+
+        for (i, clip) in clips.enumerated() {
+            macqStderr("[macq:progress] \(i)/\(clips.count) msg=llm-summary \(clip.id.suffix(6))")
+            let rawInput = WindowContextRawInput(
+                appName: clip.appName,
+                windowTitle: clip.windowTitle,
+                rawWindowText: clip.rawWindowText
+            )
+            let res = await summarizer.summarizeRawInput(rawInput, focusSessionKey: clip.id)
+            summaryLatencies.append(res.latencyMs)
+            summaryByID[clip.id] = res.summary
+            if res.source == .llmGenerated {
+                summariesGenerated += 1
+            } else if res.source == .llmFailed || res.source == .fallbackCached {
+                summariesFailed += 1
+            }
+
+            // Pass 2: Inject volatile clock/telemetry jitter and verify cache hit (0 extra LLM calls!)
+            let jitteredInput = WindowContextRawInput(
+                appName: clip.appName,
+                windowTitle: clip.windowTitle,
+                rawWindowText: "\(clip.rawWindowText) 13:45:12 | RAM 69.2% | 0.4W | 124ms"
+            )
+            let jitterRes = await summarizer.summarizeRawInput(jitteredInput, focusSessionKey: clip.id)
+            if jitterRes.source == .cacheHit {
+                jitterHits += 1
+            }
+
+            summaryRecords.append(GeneratedSummaryRecord(
+                clipID: clip.id,
+                source: res.source.rawValue,
+                jitterCacheSource: jitterRes.source.rawValue,
+                latencyMs: res.latencyMs,
+                asrInitialContext: res.summary.asrInitialContext,
+                keyTerms: res.summary.keyTerms,
+                topicSummary: res.summary.topicSummary
+            ))
+        }
+
+        // Phase 2: Evaluate Whisper Large v3 Turbo ANE across baseline, LLM prose context, and LLM prose + trie
+        macqStderr("[macq:phase] ane")
+        var wEnv = ProcessInfo.processInfo.environment
+        wEnv["SKYDIVE_STT_ENGINE"] = WhisperCoreMLANEVariant.largeV3Turbo.rawValue
+        wEnv["SKYDIVE_STT_LANGUAGE"] = "en"
+        guard let wCfg = WhisperCoreMLANEConfiguration.fromEnvironment(wEnv), wCfg.hasRequiredArtifacts else {
+            fputs("Whisper Large v3 Turbo ANE artifacts unavailable.\n", stderr)
+            exit(1)
+        }
+        let whisperBackend = WhisperCoreMLANEBackend(configuration: wCfg)
+        try? await whisperBackend.warmUp()
+        if let firstWAV = clips.first.flatMap({ wavDataByID[$0.id] }) {
+            _ = try? await whisperBackend.transcribe(wavData: firstWAV, decodingOptions: .default)
+        }
+
+        let armDefs: [(name: String, useProse: Bool, useTrie: Bool)] = [
+            ("turbo_greedy_baseline", false, false),
+            ("turbo_llm_prose_context", true, false),
+            ("turbo_llm_prose_plus_trie", true, true),
+        ]
+
+        var armSummaries: [ArmSummary] = []
+        let totalSteps = armDefs.count * clips.count
+        var doneSteps = 0
+
+        for arm in armDefs {
+            var clipResults: [ArmClipResult] = []
+            for clip in clips {
+                guard let wavData = wavDataByID[clip.id] else { continue }
+                let summary = summaryByID[clip.id] ?? .empty
+                let opts = WhisperDecodingOptions(
+                    beamSize: 1,
+                    trieBiasTerms: arm.useTrie ? summary.keyTerms : [],
+                    trieRootBias: 1.2,
+                    trieContinuationBias: 2.2,
+                    trieRootPlausibilityMargin: 4.0,
+                    trieContinuationPlausibilityMargin: 5.0,
+                    initialPromptText: arm.useProse && !summary.asrInitialContext.isEmpty ? summary.asrInitialContext : nil,
+                    enablePromptEchoGuard: true
+                )
+                do {
+                    let res = try await whisperBackend.transcribe(wavData: wavData, decodingOptions: opts)
+                    let pred = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    var wer: Double? = nil
+                    var matched = 0
+                    var total = 0
+                    var leaked: [String] = []
+                    if clip.cohort != "leak6" {
+                        wer = EvalMetricsMath.wordErrorRate(predicted: pred, expected: clip.expectedTranscript)
+                        let tr = EvalMetricsMath.termRecall(predicted: pred, targetTerms: clip.targetTerms)
+                        matched = tr.matched
+                        total = tr.total
+                    } else if !pred.isEmpty {
+                        let normPred = " " + TranscriptConsensusAnalyzer.normalizeForComparison(pred, mode: .normalizedWords) + " "
+                        for term in clip.leakCheckTerms {
+                            let normTerm = TranscriptConsensusAnalyzer.normalizeForComparison(term, mode: .normalizedWords)
+                            if !normTerm.isEmpty && normPred.contains(" \(normTerm) ") {
+                                leaked.append(term)
+                            }
+                        }
+                    }
+                    clipResults.append(ArmClipResult(
+                        id: clip.id,
+                        cohort: clip.cohort,
+                        expected: clip.expectedTranscript,
+                        predicted: pred,
+                        wer: wer,
+                        matchedTerms: matched,
+                        totalTerms: total,
+                        leakedTerms: leaked,
+                        suppressed: res.suppressedAsSilenceOrHallucination,
+                        decodeMs: res.decodeMs,
+                        totalMs: res.totalMs
+                    ))
+                } catch {
+                    clipResults.append(ArmClipResult(
+                        id: clip.id,
+                        cohort: clip.cohort,
+                        expected: clip.expectedTranscript,
+                        predicted: "",
+                        wer: clip.cohort == "leak6" ? nil : 1.0,
+                        matchedTerms: 0,
+                        totalTerms: clip.targetTerms.count,
+                        leakedTerms: [],
+                        suppressed: true,
+                        decodeMs: 0,
+                        totalMs: 0
+                    ))
+                }
+                doneSteps += 1
+                macqStderr("[macq:progress] \(doneSteps)/\(totalSteps) msg=\(arm.name) \(clip.id.suffix(6))")
+            }
+
+            let speech = clipResults.filter { $0.cohort != "leak6" }
+            let today = clipResults.filter { $0.cohort == "today6" }
+            let curated = clipResults.filter { $0.cohort == "curated8" }
+            let leaks = clipResults.filter { $0.cohort == "leak6" }
+            func meanWER(_ items: [ArmClipResult]) -> Double {
+                let vals = items.compactMap(\.wer)
+                return vals.isEmpty ? 0 : vals.reduce(0, +) / Double(vals.count)
+            }
+            let tm = speech.reduce(0) { $0 + $1.matchedTerms }
+            let tt = speech.reduce(0) { $0 + $1.totalTerms }
+            let lc = leaks.reduce(0) { $0 + $1.leakedTerms.count }
+            let la = leaks.filter { !$0.leakedTerms.isEmpty }.count
+            let totals = speech.map(\.totalMs)
+            let decodes = speech.map(\.decodeMs)
+            armSummaries.append(ArmSummary(
+                armName: arm.name,
+                overallSpeechWER: meanWER(speech),
+                today6WER: meanWER(today),
+                curated8WER: meanWER(curated),
+                termMatched: tm,
+                termTotal: tt,
+                termRecallRate: tt == 0 ? 1.0 : Double(tm) / Double(tt),
+                leakCount: lc,
+                leakClipsAffected: la,
+                p50TotalMs: EvalMetricsMath.percentile(totals, p: 0.50),
+                meanDecodeMs: decodes.isEmpty ? 0 : decodes.reduce(0, +) / Double(decodes.count),
+                clips: clipResults
+            ))
+        }
+
+        let report = LLMContextEvalReport(
+            generatedAt: ISO8601DateFormatter().string(from: Date()),
+            llmBackend: llmStatus.activeModel ?? llmStatus.backendName,
+            summariesGenerated: summariesGenerated,
+            summariesFailed: summariesFailed,
+            jitterCacheHitCount: jitterHits,
+            jitterCacheTotal: clips.count,
+            meanSummaryLatencyMs: summaryLatencies.isEmpty ? 0 : summaryLatencies.reduce(0, +) / Double(summaryLatencies.count),
+            summaries: summaryRecords,
+            arms: armSummaries
+        )
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? encoder.encode(report) {
+            try? FileManager.default.createDirectory(at: outputJSONPath.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? data.write(to: outputJSONPath, options: .atomic)
+            if emitJSONToStdout {
+                print(String(decoding: data, as: UTF8.self))
+                return
+            }
+        }
+
+        print("=== Whisper + LLM WindowContextSummarizer End-to-End Evaluation ===")
+        print("LLM Backend      : \(report.llmBackend)")
+        print(String(format: "Summaries        : %d generated / %d failed (mean %.0f ms)", report.summariesGenerated, report.summariesFailed, report.meanSummaryLatencyMs))
+        print("Jitter Cache Hits: \(report.jitterCacheHitCount)/\(report.jitterCacheTotal)")
+        print("Saved JSON       : \(outputJSONPath.path)\n")
+        print("Arm                      | WER All | Today-6 | Cur-8  | TermRec     | Leaks | p50 ms | dec ms")
+        print("-------------------------+---------+---------+--------+-------------+-------+--------+-------")
+        for s in armSummaries {
+            print(String(
+                format: "%-24@ | %6.1f%% | %6.1f%% | %5.1f%% | %2d/%2d (%3.0f%%) | %d/%d   | %6.0f | %6.0f",
+                s.armName as NSString,
+                s.overallSpeechWER * 100,
+                s.today6WER * 100,
+                s.curated8WER * 100,
+                s.termMatched,
+                s.termTotal,
+                s.termRecallRate * 100,
+                s.leakCount,
+                s.leakClipsAffected,
+                s.p50TotalMs,
+                s.meanDecodeMs
+            ))
+        }
+        print("\n--- Sample LLM-Generated Summaries (Today-6) ---")
+        for rec in summaryRecords.prefix(6) {
+            print("[\(rec.clipID)] src=\(rec.source) jitter=\(rec.jitterCacheSource) (\(String(format: "%.0fms", rec.latencyMs)))")
+            print("  prose: \(rec.asrInitialContext)")
+            print("  terms: \(rec.keyTerms.joined(separator: ", "))")
         }
     }
 

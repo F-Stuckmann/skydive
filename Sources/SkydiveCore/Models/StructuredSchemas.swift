@@ -543,3 +543,47 @@ public struct GUIVisionGroundingOutput: StructuredGenerable, Equatable {
         ]
     )
 }
+
+// MARK: - 6. LLM-Generated Window Context Summary Schema (for ASR & Cleanup Context)
+
+public struct WindowContextSummaryOutput: StructuredGenerable, Equatable {
+    public var asrInitialContext: String
+    public var keyTerms: [String]
+    public var topicSummary: String
+
+    public init(
+        asrInitialContext: String = "",
+        keyTerms: [String] = [],
+        topicSummary: String = ""
+    ) {
+        self.asrInitialContext = asrInitialContext
+        self.keyTerms = keyTerms
+        self.topicSummary = topicSummary
+    }
+
+    public static let empty = WindowContextSummaryOutput()
+
+    public static let schemaName = "WindowContextSummaryOutput"
+
+    public static let schemaDescriptor: JSONSchemaDescriptor = .object(
+        name: "WindowContextSummaryOutput",
+        description: "Concise natural-prose summary of the active window and exact technical terms to prime speech recognition.",
+        properties: [
+            .init(
+                name: "asrInitialContext",
+                description: "1-2 concise natural-prose sentences (20-45 words, <=60 tokens) in the register/topic of the active window that naturally embed exact active technical terms, symbols, and identifiers. No markdown or meta-commentary.",
+                schema: .string()
+            ),
+            .init(
+                name: "keyTerms",
+                description: "Up to 16 exact-cased domain terms, acronyms, symbols, or identifiers visible in the window.",
+                schema: .array(item: .string())
+            ),
+            .init(
+                name: "topicSummary",
+                description: "Short 1-line summary of the active task or conversation.",
+                schema: .string()
+            ),
+        ]
+    )
+}

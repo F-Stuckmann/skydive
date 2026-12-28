@@ -170,6 +170,11 @@ public struct WhisperDecodingOptions: Codable, Sendable, Equatable {
     public let trieContinuationPlausibilityMargin: Float
     /// Optional `<|startofprev|>` prompt terms (used for A/B comparison against context-free & trie biasing).
     public let promptTerms: [String]
+    /// Optional natural-prose `<|startofprev|>` context (takes precedence over `promptTerms` when non-empty).
+    public let initialPromptText: String?
+    /// When `true` and a `<|startofprev|>` prompt was used, automatically re-decode context-free if the
+    /// output echoes the prompt text or term list.
+    public let enablePromptEchoGuard: Bool
 
     public init(
         beamSize: Int = 1,
@@ -180,7 +185,9 @@ public struct WhisperDecodingOptions: Codable, Sendable, Equatable {
         trieContinuationBias: Float = 2.2,
         trieRootPlausibilityMargin: Float = 4.0,
         trieContinuationPlausibilityMargin: Float = 5.0,
-        promptTerms: [String] = []
+        promptTerms: [String] = [],
+        initialPromptText: String? = nil,
+        enablePromptEchoGuard: Bool = true
     ) {
         self.beamSize = max(1, min(6, beamSize))
         self.confidenceBeamThreshold = confidenceBeamThreshold
@@ -191,6 +198,8 @@ public struct WhisperDecodingOptions: Codable, Sendable, Equatable {
         self.trieRootPlausibilityMargin = max(0.0, trieRootPlausibilityMargin)
         self.trieContinuationPlausibilityMargin = max(0.0, trieContinuationPlausibilityMargin)
         self.promptTerms = promptTerms
+        self.initialPromptText = initialPromptText
+        self.enablePromptEchoGuard = enablePromptEchoGuard
     }
 }
 
@@ -585,6 +594,44 @@ public enum WhisperHallucinationGuard {
             .joined(separator: " ")
         if normalized.isEmpty { return true }
         return nonSpeechPhantomPhrases.contains(normalized)
+    }
+
+    private static let echoStopWords: Set<String> = [
+        "the", "a", "an", "to", "of", "in", "is", "it", "and", "on", "for", "we", "i",
+        "that", "this", "with", "be", "are", "as", "at", "or", "by", "from", "can", "not",
+    ]
+
+    /// Detects when Whisper echoes its `<|startofprev|>` prompt (either as a verbatim contiguous
+    /// substring copy or high content-word overlap on a short/medium utterance).
+    public static func isLikelyPromptEcho(transcript: String, promptText: String) -> Bool {
+        let normTranscript = TranscriptConsensusAnalyzer.normalizeForComparison(transcript, mode: .normalizedWords)
+        let normPrompt = TranscriptConsensusAnalyzer.normalizeForComparison(promptText, mode: .normalizedWords)
+        guard !normTranscript.isEmpty, !normPrompt.isEmpty else { return false }
+
+        let tWords = normTranscript.split(separator: " ").map(String.init)
+        let pWords = normPrompt.split(separator: " ").map(String.init)
+        guard tWords.count >= 2, !pWords.isEmpty else { return false }
+
+        // Check 1: Verbatim contiguous substring copy of prompt prose/list
+        if normTranscript.count >= 18 && (" " + normPrompt + " ").contains(" " + normTranscript + " ") {
+            return true
+        }
+
+        // Check 2: High content-word overlap on short/medium clips
+        if tWords.count <= 14 {
+            let promptSet = Set(pWords)
+            let contentWords = tWords.filter { !echoStopWords.contains($0) }
+            if contentWords.count >= 2 {
+                let matchedContent = contentWords.filter { promptSet.contains($0) }.count
+                let matchedAll = tWords.filter { promptSet.contains($0) }.count
+                let contentRatio = Double(matchedContent) / Double(contentWords.count)
+                let allRatio = Double(matchedAll) / Double(tWords.count)
+                if contentRatio >= 0.75 && allRatio >= 0.70 {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     /// Evaluates post-decode silence & hallucination criteria using Whisper's own native signals
@@ -983,6 +1030,29 @@ private enum WhisperBeamScoring {
         return zip(topTokens, topVals).map { (tok, val) in
             (token: tok, logProb: val - logSumExp)
         }
+    }
+
+    static func resolvePromptTextAndIDs(
+        options: WhisperDecodingOptions,
+        tokenizer: WhisperBPETokenizer,
+        maxTokens: Int
+    ) -> (text: String, tokenIDs: [Int]) {
+        guard maxTokens > 0 else { return ("", []) }
+        if let rawProse = options.initialPromptText?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawProse.isEmpty
+        {
+            let encoded = tokenizer.encode(rawProse)
+            let capped = encoded.count <= maxTokens ? encoded : Array(encoded.prefix(maxTokens))
+            return (rawProse, capped)
+        }
+        let cleaned = options.promptTerms
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !cleaned.isEmpty else { return ("", []) }
+        let joined = cleaned.joined(separator: ", ")
+        let encoded = tokenizer.encode(joined)
+        let capped = encoded.count <= maxTokens ? encoded : Array(encoded.prefix(maxTokens))
+        return (joined, capped)
     }
 
     static func buildPromptTokenIDs(
@@ -1425,16 +1495,16 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
         }
 
         let activeTrie: WhisperHotwordBiasTrie? = (trie?.isEmpty == false) ? trie : nil
-        let promptIDs = WhisperBeamScoring.buildPromptTokenIDs(
-            terms: decodingOptions.promptTerms,
+        let resolvedPrompt = WhisperBeamScoring.resolvePromptTextAndIDs(
+            options: decodingOptions,
             tokenizer: tokenizer,
             maxTokens: min(configuration.maxPromptTokens, Self.prefillT - 2)
         )
-        let prefixTokens: [Int] = promptIDs.isEmpty
-            ? [WhisperBPETokenizer.sotTokenID]
-            : ([WhisperBPETokenizer.startOfPrevTokenID] + promptIDs + [WhisperBPETokenizer.sotTokenID])
 
-        func runDecoderPass(activeBeamSize: Int) throws -> DecodedPassOutput {
+        func runDecoderPass(activeBeamSize: Int, promptTokenIDs: [Int]) throws -> DecodedPassOutput {
+            let prefixTokens: [Int] = promptTokenIDs.isEmpty
+                ? [WhisperBPETokenizer.sotTokenID]
+                : ([WhisperBPETokenizer.startOfPrevTokenID] + promptTokenIDs + [WhisperBPETokenizer.sotTokenID])
             let tDec0 = CFAbsoluteTimeGetCurrent()
             let prefixLen = prefixTokens.count
             let padCount = Self.prefillT - prefixLen
@@ -1879,11 +1949,38 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
             )
         }
 
+        func runPassWithEchoGuard(activeBeamSize: Int) throws -> DecodedPassOutput {
+            let firstPass = try runDecoderPass(activeBeamSize: activeBeamSize, promptTokenIDs: resolvedPrompt.tokenIDs)
+            if decodingOptions.enablePromptEchoGuard,
+               !resolvedPrompt.tokenIDs.isEmpty,
+               firstPass.suppressionReason == nil,
+               WhisperHallucinationGuard.isLikelyPromptEcho(transcript: firstPass.rawText, promptText: resolvedPrompt.text)
+            {
+                let retryPass = try runDecoderPass(activeBeamSize: activeBeamSize, promptTokenIDs: [])
+                return DecodedPassOutput(
+                    rawText: retryPass.rawText,
+                    detectedLanguage: retryPass.detectedLanguage,
+                    generatedTokenCount: retryPass.generatedTokenCount,
+                    noSpeechProb: retryPass.noSpeechProb,
+                    languageConfidence: retryPass.languageConfidence,
+                    firstTokenLogProb: retryPass.firstTokenLogProb,
+                    minTokenLogProb: retryPass.minTokenLogProb,
+                    avgLogProb: retryPass.avgLogProb,
+                    compressionRatio: retryPass.compressionRatio,
+                    hitLoopCutoff: retryPass.hitLoopCutoff,
+                    suppressionReason: retryPass.suppressionReason,
+                    decodeMs: firstPass.decodeMs + retryPass.decodeMs,
+                    usedBeamRescore: retryPass.usedBeamRescore
+                )
+            }
+            return firstPass
+        }
+
         let finalPass: DecodedPassOutput
         if decodingOptions.beamSize > 1, let confThreshold = decodingOptions.confidenceBeamThreshold {
-            let greedyPass = try runDecoderPass(activeBeamSize: 1)
+            let greedyPass = try runPassWithEchoGuard(activeBeamSize: 1)
             if greedyPass.suppressionReason == nil && greedyPass.generatedTokenCount > 0 && greedyPass.minTokenLogProb < confThreshold {
-                let beamPass = try runDecoderPass(activeBeamSize: decodingOptions.beamSize)
+                let beamPass = try runPassWithEchoGuard(activeBeamSize: decodingOptions.beamSize)
                 finalPass = DecodedPassOutput(
                     rawText: beamPass.rawText,
                     detectedLanguage: beamPass.detectedLanguage,
@@ -1903,7 +2000,7 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                 finalPass = greedyPass
             }
         } else {
-            finalPass = try runDecoderPass(activeBeamSize: decodingOptions.beamSize)
+            finalPass = try runPassWithEchoGuard(activeBeamSize: decodingOptions.beamSize)
         }
 
         return WhisperANETranscriptionResult(
@@ -2190,13 +2287,13 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
         let encMs = (CFAbsoluteTimeGetCurrent() - tEnc0) * 1000.0
 
         let activeTrie: WhisperHotwordBiasTrie? = (trie?.isEmpty == false) ? trie : nil
-        let promptIDs = WhisperBeamScoring.buildPromptTokenIDs(
-            terms: decodingOptions.promptTerms,
+        let resolvedPrompt = WhisperBeamScoring.resolvePromptTextAndIDs(
+            options: decodingOptions,
             tokenizer: tokenizer,
             maxTokens: min(configuration.maxPromptTokens, max(0, kvMaxLen - 32))
         )
 
-        func runDecoderPass(activeBeamSize: Int) throws -> DecodedPassOutput {
+        func runDecoderPass(activeBeamSize: Int, promptTokenIDs: [Int]) throws -> DecodedPassOutput {
             // 3. Reset KV caches & masks.
             let tDec0 = CFAbsoluteTimeGetCurrent()
             memset(keyCacheArr.dataPointer, 0, keyCacheArr.count * MemoryLayout<Float16>.stride)
@@ -2295,10 +2392,10 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
             }
 
             var cachePos = 0
-            if !promptIDs.isEmpty {
+            if !promptTokenIDs.isEmpty {
                 _ = try decodeStep(tokenID: WhisperBPETokenizer.startOfPrevTokenID, position: cachePos, kCache: keyCacheArr, vCache: valueCacheArr)
                 cachePos += 1
-                for pid in promptIDs {
+                for pid in promptTokenIDs {
                     _ = try decodeStep(tokenID: pid, position: cachePos, kCache: keyCacheArr, vCache: valueCacheArr)
                     cachePos += 1
                 }
@@ -2670,11 +2767,38 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
             )
         }
 
+        func runPassWithEchoGuard(activeBeamSize: Int) throws -> DecodedPassOutput {
+            let firstPass = try runDecoderPass(activeBeamSize: activeBeamSize, promptTokenIDs: resolvedPrompt.tokenIDs)
+            if decodingOptions.enablePromptEchoGuard,
+               !resolvedPrompt.tokenIDs.isEmpty,
+               firstPass.suppressionReason == nil,
+               WhisperHallucinationGuard.isLikelyPromptEcho(transcript: firstPass.rawText, promptText: resolvedPrompt.text)
+            {
+                let retryPass = try runDecoderPass(activeBeamSize: activeBeamSize, promptTokenIDs: [])
+                return DecodedPassOutput(
+                    rawText: retryPass.rawText,
+                    detectedLanguage: retryPass.detectedLanguage,
+                    generatedTokenCount: retryPass.generatedTokenCount,
+                    noSpeechProb: retryPass.noSpeechProb,
+                    languageConfidence: retryPass.languageConfidence,
+                    firstTokenLogProb: retryPass.firstTokenLogProb,
+                    minTokenLogProb: retryPass.minTokenLogProb,
+                    avgLogProb: retryPass.avgLogProb,
+                    compressionRatio: retryPass.compressionRatio,
+                    hitLoopCutoff: retryPass.hitLoopCutoff,
+                    suppressionReason: retryPass.suppressionReason,
+                    decodeMs: firstPass.decodeMs + retryPass.decodeMs,
+                    usedBeamRescore: retryPass.usedBeamRescore
+                )
+            }
+            return firstPass
+        }
+
         let finalPass: DecodedPassOutput
         if decodingOptions.beamSize > 1, let confThreshold = decodingOptions.confidenceBeamThreshold {
-            let greedyPass = try runDecoderPass(activeBeamSize: 1)
+            let greedyPass = try runPassWithEchoGuard(activeBeamSize: 1)
             if greedyPass.suppressionReason == nil && greedyPass.generatedTokenCount > 0 && greedyPass.minTokenLogProb < confThreshold {
-                let beamPass = try runDecoderPass(activeBeamSize: decodingOptions.beamSize)
+                let beamPass = try runPassWithEchoGuard(activeBeamSize: decodingOptions.beamSize)
                 finalPass = DecodedPassOutput(
                     rawText: beamPass.rawText,
                     detectedLanguage: beamPass.detectedLanguage,
@@ -2694,7 +2818,7 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
                 finalPass = greedyPass
             }
         } else {
-            finalPass = try runDecoderPass(activeBeamSize: decodingOptions.beamSize)
+            finalPass = try runPassWithEchoGuard(activeBeamSize: decodingOptions.beamSize)
         }
 
         return WhisperANETranscriptionResult(
@@ -2829,6 +2953,8 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
     private var sessionRejectedSegments: Int = 0
 
     private var loadedEngine: (any WhisperANERunnerProtocol)?
+    private var activeInitialContextPrompt: String?
+    private var activeKeyTerms: [String] = []
     private var warmUpTask: Task<any WhisperANERunnerProtocol, Error>?
     private var audioConsumerTask: Task<Void, Never>?
     private var transcriptionContinuation: AsyncStream<PendingWhisperUtterance>.Continuation?
@@ -2972,7 +3098,15 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
     }
 
     public func resetTranscriptionForFocusChange() async {
+        activeInitialContextPrompt = nil
+        activeKeyTerms = []
         await discardBufferedVoice()
+    }
+
+    public func updateInitialContextPrompt(_ contextPrompt: String?, keyTerms: [String]) async {
+        let trimmed = contextPrompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        activeInitialContextPrompt = trimmed.isEmpty ? nil : trimmed
+        activeKeyTerms = keyTerms
     }
 
     // Internal test hooks for deterministic buffer/epoch verification without hardware mic I/O.
@@ -3330,7 +3464,16 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
 
     private func processUtterance(_ job: PendingWhisperUtterance) async {
         do {
-            let result = try await transcribe(samples: job.samples)
+            let liveOptions: WhisperDecodingOptions
+            if let prompt = activeInitialContextPrompt, !prompt.isEmpty {
+                liveOptions = WhisperDecodingOptions(
+                    initialPromptText: prompt,
+                    enablePromptEchoGuard: true
+                )
+            } else {
+                liveOptions = .default
+            }
+            let result = try await transcribe(samples: job.samples, decodingOptions: liveOptions)
             guard !Task.isCancelled, job.epoch == sessionEpoch else {
                 SkydiveRuntimeLogger.shared.info(
                     "stt.whisper",

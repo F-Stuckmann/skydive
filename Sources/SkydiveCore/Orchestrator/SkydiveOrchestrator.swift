@@ -91,6 +91,7 @@ public struct SkydiveStateSnapshot: Sendable, Equatable {
     public var unflaggedRetentionExpiresAt: Date?
     public var hasFlaggableRecentTranscription: Bool
     public var customVocabularyTerms: [String]
+    public var activeWindowContextSummary: String
 
     public init(
         mode: InteractionMode = .guidedHotkey,
@@ -119,7 +120,8 @@ public struct SkydiveStateSnapshot: Sendable, Equatable {
         flaggedDatasetSummary: FlaggedDatasetSummary = FlaggedDatasetSummary(),
         unflaggedRetentionExpiresAt: Date? = nil,
         hasFlaggableRecentTranscription: Bool = false,
-        customVocabularyTerms: [String] = []
+        customVocabularyTerms: [String] = [],
+        activeWindowContextSummary: String = ""
     ) {
         self.mode = mode
         self.deliveryMode = deliveryMode
@@ -148,6 +150,7 @@ public struct SkydiveStateSnapshot: Sendable, Equatable {
         self.unflaggedRetentionExpiresAt = unflaggedRetentionExpiresAt
         self.hasFlaggableRecentTranscription = hasFlaggableRecentTranscription
         self.customVocabularyTerms = customVocabularyTerms
+        self.activeWindowContextSummary = activeWindowContextSummary
     }
 
     /// True whenever Skydive has an active dictation/insertion operation that bare `Escape`
@@ -330,6 +333,8 @@ public final class SkydiveOrchestrator {
     private var lastTurnInjectionError: String?
     private var rollingContinuityBuffer = RollingDictationContinuityBuffer()
     private let windowOCRContextProvider: CachedWindowOCRContextProvider
+    private let windowContextSummarizer: WindowContextSummarizer?
+    private var windowContextSummaryTask: Task<Void, Never>?
     private var cachedUserGlossary: [String] = []
     private var backgroundContextRefreshTask: Task<Void, Never>?
     private var backgroundPrewarmTask: Task<Void, Never>?
@@ -375,6 +380,7 @@ public final class SkydiveOrchestrator {
         antigravityClient: any AntigravitySessionClient = LiveAntigravitySessionClient(),
         screenCapture: (any ScreenCaptureProvider)? = ScreenCaptureKitProvider(),
         windowOCRContextProvider: CachedWindowOCRContextProvider? = nil,
+        windowContextSummarizer: WindowContextSummarizer? = nil,
         guiPerception: (any GUIPerceptionProvider)? = nil,
         guiActuator: any GUIActuator = MacOSGUIActuator(),
         focusObserver: (any WorkspaceFocusObserver)? = nil,
@@ -408,6 +414,7 @@ public final class SkydiveOrchestrator {
             screenCapture: screenCapture,
             ocrEngine: VisionFrameworkOCREngine()
         )
+        self.windowContextSummarizer = windowContextSummarizer
         self.guiPerception = guiPerception ?? MacOSHybridGUIPerceptionEngine(screenCapture: screenCapture)
         self.guiActuator = guiActuator
         self.focusObserver = focusObserver
@@ -465,10 +472,31 @@ public final class SkydiveOrchestrator {
             environment: env,
             fallbackRoot: recorder.rootDirectory
         )
+        let screenCap = ScreenCaptureKitProvider()
+        let ocrProvider = CachedWindowOCRContextProvider(
+            screenCapture: screenCap,
+            ocrEngine: VisionFrameworkOCREngine()
+        )
+        let contextBackend: any StochasticModelBackend
+        if let ctxCfg = MetalDecodeBackendConfiguration.forContextSummarizer(environment: env) {
+            contextBackend = CompositeStochasticBackend(backends: [
+                MetalDirectDecodeBackend(configuration: ctxCfg),
+                compositeBackend,
+            ])
+        } else {
+            contextBackend = compositeBackend
+        }
+        let contextSummarizer = WindowContextSummarizer(
+            backend: contextBackend,
+            ocrContextProvider: ocrProvider
+        )
         return SkydiveOrchestrator(
             backend: compositeBackend,
             speechInput: aneSpeech,
             speechOutput: speechOut,
+            screenCapture: screenCap,
+            windowOCRContextProvider: ocrProvider,
+            windowContextSummarizer: contextSummarizer,
             focusObserver: MacOSWorkspaceFocusObserver(),
             flightRecorder: recorder,
             benchmarksDirectory: benchmarksDir,
@@ -580,6 +608,9 @@ public final class SkydiveOrchestrator {
             rollingContinuityBuffer.clear()
             backgroundContextRefreshTask?.cancel()
             backgroundContextRefreshTask = nil
+            windowContextSummaryTask?.cancel()
+            windowContextSummaryTask = nil
+            state.activeWindowContextSummary = ""
 
             SkydiveRuntimeLogger.shared.info(
                 "orchestrator",
@@ -606,6 +637,9 @@ public final class SkydiveOrchestrator {
                 state.lastOverlayMessage = (state.deliveryMode == .directCursorDictation || fsmContext.mode == .liveHandsFree)
                     ? "Switched -> \(newIdentity.displayLabel) (listening...)"
                     : "Listening in \(newIdentity.displayLabel)..."
+            }
+            if windowContextSummarizer != nil {
+                scheduleWindowContextSummaryRefresh(workspace: state.workspace, expectedEpoch: activeFocusEpoch)
             }
         }
 
@@ -713,6 +747,35 @@ public final class SkydiveOrchestrator {
             lastSessionsRefreshAt = finalized.timestamp
         }
         state.workspace = finalized
+        scheduleWindowContextSummaryRefresh(workspace: finalized, expectedEpoch: expectedEpoch)
+    }
+
+    private func scheduleWindowContextSummaryRefresh(
+        workspace: WorkspaceSnapshot,
+        expectedEpoch: UInt64
+    ) {
+        guard let summarizer = windowContextSummarizer else { return }
+        windowContextSummaryTask?.cancel()
+        let glossary = cachedUserGlossary
+        let input = self.speechInput
+        windowContextSummaryTask = Task { @MainActor [weak self] in
+            let resolution = await summarizer.summarizeIfNeeded(
+                workspace: workspace,
+                userGlossary: glossary
+            )
+            guard !Task.isCancelled,
+                  let self,
+                  self.activeFocusEpoch == expectedEpoch
+            else {
+                return
+            }
+            let prose = resolution.summary.asrInitialContext
+            self.state.activeWindowContextSummary = prose
+            await input.updateInitialContextPrompt(
+                prose.isEmpty ? nil : prose,
+                keyTerms: resolution.summary.keyTerms
+            )
+        }
     }
 
     private func currentContextualVocabulary(for workspace: WorkspaceSnapshot) -> [String] {
@@ -1464,11 +1527,13 @@ public final class SkydiveOrchestrator {
                 updated.mode = mode
                 updated.cursor = cursor
                 self.state.workspace = updated
+                self.scheduleWindowContextSummaryRefresh(workspace: updated, expectedEpoch: expectedEpoch)
             } else {
                 let refreshedWorkspace = await self.refreshWorkspaceSnapshot()
                 if refreshedWorkspace.cursor.focusIdentity.isKnown {
                     self.activeListeningFocusIdentity = refreshedWorkspace.cursor.focusIdentity
                 }
+                self.scheduleWindowContextSummaryRefresh(workspace: refreshedWorkspace, expectedEpoch: expectedEpoch)
             }
         }
     }
@@ -1866,6 +1931,14 @@ public final class SkydiveOrchestrator {
                 }
             }
             var focusedContext = currentFocusedWindowContext(for: refineWorkspace)
+            if let summarizer = windowContextSummarizer,
+               let cached = await summarizer.cachedSummary(for: refineWorkspace.cursor.focusIdentity.sessionKey),
+               !cached.asrInitialContext.isEmpty
+            {
+                focusedContext = focusedContext.isEmpty
+                    ? cached.asrInitialContext
+                    : "\(cached.asrInitialContext)\n\(focusedContext)"
+            }
             if focusedContext.split(whereSeparator: \.isWhitespace).count < 20 {
                 let ocrContext = await windowOCRContextProvider.resolveOCRContextIfNeeded(
                     windowID: refineWorkspace.cursor.windowID,

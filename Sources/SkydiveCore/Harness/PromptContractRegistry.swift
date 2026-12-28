@@ -13,6 +13,7 @@ public struct CanonicalPromptContractRegistry: PromptContractProviding, Sendable
     public let intentRoutingContract: PromptContract
     public let readingSynthesisContract: PromptContract
     public let visionGroundingContract: PromptContract
+    public let windowContextSummaryContract: PromptContract
 
     public init(
         version: String = CanonicalPromptContractRegistry.canonicalVersion,
@@ -78,6 +79,22 @@ public struct CanonicalPromptContractRegistry: PromptContractProviding, Sendable
             systemInstructions: """
             You are Skydive's compact visual grounding model (960x600 macOS window frames).
             Output ONLY valid JSON matching VisionGroundingOutput describing the focused app, whether an agent/dialog is waiting on the user, key visible text, and any visible error.
+            """
+        )
+
+        self.windowContextSummaryContract = PromptContract(
+            id: "window_context_summary",
+            version: version,
+            schemaName: WindowContextSummaryOutput.schemaName,
+            systemInstructions: """
+            You are Skydive's window context summarizer for automatic speech recognition priming.
+            Read the active window text and optional user glossary, and summarize what the user is actively working on or discussing:
+            1. Write `asrInitialContext` as 1 to 2 plain, natural spoken-style sentences (20 to 45 words) written in the topic and register of the active window that naturally embed the exact current terminology, identifiers, node/variable names, and acronyms.
+            2. Do NOT use meta-commentary (never say "The user is viewing..." or "This window shows..."), markdown formatting, backticks, bullet lists, or system telemetry (CPU/RAM/clock).
+            3. Put up to 16 high-signal exact-cased domain terms, acronyms, symbols, or identifiers visible in the window into `keyTerms` as a JSON array of strings.
+            4. Put a concise 1-line summary of the active task/conversation into `topicSummary`.
+            Output ONLY valid JSON in this exact format:
+            {"asrInitialContext": "...", "keyTerms": ["term1", "term2"], "topicSummary": "..."}
             """
         )
     }
@@ -210,6 +227,29 @@ public struct CanonicalPromptContractRegistry: PromptContractProviding, Sendable
         \(contextText)
         """
         return clampToBudget(body)
+    }
+
+    public func formatWindowContextSummaryUserPrompt(
+        appName: String,
+        windowTitle: String,
+        rawWindowText: String,
+        userGlossary: [String]
+    ) -> String {
+        let glossaryLine = userGlossary.prefix(24).joined(separator: ", ")
+        let clippedRaw = String(rawWindowText.suffix(2_400))
+        var lines: [String] = [
+            "App: \(appName)",
+            "Window Title: \(windowTitle)",
+        ]
+        if !glossaryLine.isEmpty {
+            lines.append("User Glossary (preserve exact casing if relevant): \(glossaryLine)")
+        }
+        lines.append("")
+        lines.append("ACTIVE WINDOW TEXT:")
+        lines.append("<<<")
+        lines.append(clippedRaw)
+        lines.append(">>>")
+        return clampToBudget(lines.joined(separator: "\n"))
     }
 
     /// Exports machine-readable contract manifest for mechanical Swift↔Python parity tests.

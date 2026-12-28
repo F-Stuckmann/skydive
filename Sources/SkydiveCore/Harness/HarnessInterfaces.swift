@@ -91,6 +91,7 @@ public protocol PromptContractProviding: Sendable {
     var intentRoutingContract: PromptContract { get }
     var readingSynthesisContract: PromptContract { get }
     var visionGroundingContract: PromptContract { get }
+    var windowContextSummaryContract: PromptContract { get }
 
     func formatWorkspaceSnapshot(_ workspace: WorkspaceSnapshot) -> String
     func formatSpeechUserPrompt(rawTranscript: String, cursor: CursorContext, vocabulary: [String]) -> String
@@ -101,9 +102,19 @@ public protocol PromptContractProviding: Sendable {
         focusedWindowContext: String
     ) -> String
     func formatControlUserPrompt(rawTranscript: String, refinedText: String, workspace: WorkspaceSnapshot) -> String
+    func formatWindowContextSummaryUserPrompt(
+        appName: String,
+        windowTitle: String,
+        rawWindowText: String,
+        userGlossary: [String]
+    ) -> String
 }
 
 public extension PromptContractProviding {
+    var windowContextSummaryContract: PromptContract {
+        CanonicalPromptContractRegistry.shared.windowContextSummaryContract
+    }
+
     func formatSpeechUserPrompt(
         rawTranscript: String,
         cursor: CursorContext,
@@ -111,6 +122,20 @@ public extension PromptContractProviding {
         focusedWindowContext: String
     ) -> String {
         formatSpeechUserPrompt(rawTranscript: rawTranscript, cursor: cursor, vocabulary: vocabulary)
+    }
+
+    func formatWindowContextSummaryUserPrompt(
+        appName: String,
+        windowTitle: String,
+        rawWindowText: String,
+        userGlossary: [String]
+    ) -> String {
+        CanonicalPromptContractRegistry.shared.formatWindowContextSummaryUserPrompt(
+            appName: appName,
+            windowTitle: windowTitle,
+            rawWindowText: rawWindowText,
+            userGlossary: userGlossary
+        )
     }
 }
 
