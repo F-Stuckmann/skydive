@@ -108,11 +108,34 @@ public protocol PromptContractProviding: Sendable {
         rawWindowText: String,
         userGlossary: [String]
     ) -> String
+    func formatWindowContextSummaryUserPrompt(
+        appName: String,
+        windowTitle: String,
+        rawWindowText: String,
+        userGlossary: [String],
+        maxRawCharacters: Int
+    ) -> String
 }
 
 public extension PromptContractProviding {
     var windowContextSummaryContract: PromptContract {
         CanonicalPromptContractRegistry.shared.windowContextSummaryContract
+    }
+
+    func formatWindowContextSummaryUserPrompt(
+        appName: String,
+        windowTitle: String,
+        rawWindowText: String,
+        userGlossary: [String],
+        maxRawCharacters: Int
+    ) -> String {
+        let clipped = String(rawWindowText.suffix(max(64, maxRawCharacters)))
+        return formatWindowContextSummaryUserPrompt(
+            appName: appName,
+            windowTitle: windowTitle,
+            rawWindowText: clipped,
+            userGlossary: userGlossary
+        )
     }
 
     func formatSpeechUserPrompt(

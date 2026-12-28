@@ -329,6 +329,105 @@ final class WindowContextSummarizerTests: XCTestCase {
         ])
         XCTAssertEqual(resolved?.weightsPath, tmpFile.path)
     }
+
+    func testWindowContextBudgetClampingPersistenceAndDynamicSizingEdgeCases() async {
+        // 1. Clamping edge cases
+        XCTAssertEqual(WindowContextBudget.clamp(-100), WindowContextBudget.minCharacters)
+        XCTAssertEqual(WindowContextBudget.clamp(0), WindowContextBudget.minCharacters)
+        XCTAssertEqual(WindowContextBudget.clamp(WindowContextBudget.minCharacters - 1), WindowContextBudget.minCharacters)
+        XCTAssertEqual(WindowContextBudget.clamp(WindowContextBudget.minCharacters), WindowContextBudget.minCharacters)
+        XCTAssertEqual(WindowContextBudget.clamp(WindowContextBudget.defaultMaxCharacters), WindowContextBudget.defaultMaxCharacters)
+        XCTAssertEqual(WindowContextBudget.clamp(WindowContextBudget.maxCharacters), WindowContextBudget.maxCharacters)
+        XCTAssertEqual(WindowContextBudget.clamp(WindowContextBudget.maxCharacters + 5_000), WindowContextBudget.maxCharacters)
+        XCTAssertGreaterThan(WindowContextBudget.estimatedTokens(forCharacters: 2_400), 0)
+
+        // 2. Isolated UserDefaults persistence edge cases
+        let suiteName = "skydive.window-context-budget.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        XCTAssertEqual(WindowContextBudget.loadPersistedMaxCharacters(from: defaults), WindowContextBudget.defaultMaxCharacters)
+        defaults.set(0, forKey: WindowContextBudget.userDefaultsKey)
+        XCTAssertEqual(WindowContextBudget.loadPersistedMaxCharacters(from: defaults), WindowContextBudget.defaultMaxCharacters)
+        defaults.set(-50, forKey: WindowContextBudget.userDefaultsKey)
+        XCTAssertEqual(WindowContextBudget.loadPersistedMaxCharacters(from: defaults), WindowContextBudget.defaultMaxCharacters)
+        defaults.set(99_999, forKey: WindowContextBudget.userDefaultsKey)
+        XCTAssertEqual(WindowContextBudget.loadPersistedMaxCharacters(from: defaults), WindowContextBudget.maxCharacters)
+
+        WindowContextBudget.persistMaxCharacters(3_200, to: defaults)
+        XCTAssertEqual(WindowContextBudget.loadPersistedMaxCharacters(from: defaults), 3_200)
+        WindowContextBudget.persistMaxCharacters(10, to: defaults)
+        XCTAssertEqual(WindowContextBudget.loadPersistedMaxCharacters(from: defaults), WindowContextBudget.minCharacters)
+
+        // 3. Dynamic resizing updates summarizer, invalidates cache, and respects >2,400 chars
+        final class PromptRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            var prompts: [String] = []
+            func append(_ p: String) { lock.withLock { prompts.append(p) } }
+            func snapshot() -> [String] { lock.withLock { prompts } }
+        }
+        let recorder = PromptRecorder()
+        let backend = MockStochasticBackend(behavior: .handler { _, req in
+            recorder.append(req.userPrompt)
+            return #"{"asrInitialContext":"Working on metal shader prefill.","keyTerms":["Q4_G64"],"topicSummary":"Metal"}"#
+        })
+        let summarizer = WindowContextSummarizer(backend: backend)
+        let initialCap = await summarizer.currentMaxRawCharacters()
+        XCTAssertEqual(initialCap, WindowContextBudget.defaultMaxCharacters)
+
+        let longText = "START_MARKER " + String(repeating: "A", count: 3_400) + " END_MARKER"
+        let input = WindowContextRawInput(appName: "Xcode", windowTitle: "kernel.mm", rawWindowText: longText)
+
+        let r1 = await summarizer.summarizeRawInput(input, focusSessionKey: "win-size")
+        XCTAssertEqual(r1.source, .llmGenerated)
+        XCTAssertFalse(recorder.snapshot().last?.contains("START_MARKER") ?? true, "2,400 char cap must clip START_MARKER")
+
+        // Increasing to 3,600 clears cache and allows full >2,400 char text through without premature clamping
+        await summarizer.setMaxRawCharacters(3_600)
+        let updatedCap = await summarizer.currentMaxRawCharacters()
+        XCTAssertEqual(updatedCap, 3_600)
+        let cachedAfterResize = await summarizer.cachedSummary(for: "win-size")
+        XCTAssertNil(cachedAfterResize, "Resizing context budget must invalidate cached summaries")
+
+        let r2 = await summarizer.summarizeRawInput(input, focusSessionKey: "win-size")
+        XCTAssertEqual(r2.source, .llmGenerated)
+        XCTAssertTrue(recorder.snapshot().last?.contains("START_MARKER") ?? false, "3,600 char budget must retain START_MARKER")
+        XCTAssertTrue(recorder.snapshot().last?.contains("END_MARKER") ?? false)
+
+        // 4. Orchestrator propagates clamped size to state & summarizer without touching standard defaults
+        let orchestrator = await MainActor.run {
+            SkydiveOrchestrator(
+                backend: backend,
+                speechInput: DummyNoopSpeechInputMock(),
+                speechOutput: SilentSpeechOutputMock(),
+                textInjector: SpyTextInjectorMock(),
+                terminalProvider: EmptyTerminalProviderMock(),
+                antigravityClient: EmptyAntigravityClientMock(),
+                screenCapture: nil,
+                windowContextSummarizer: summarizer,
+                flightRecorder: InteractionFlightRecorder(
+                    rootDirectory: FileManager.default.temporaryDirectory
+                        .appendingPathComponent("skydive-wcs-budget-\(UUID().uuidString)")
+                ),
+                initialDeliveryMode: .directCursorDictation,
+                initialSpeechRefinementEnabled: false
+            )
+        }
+        await MainActor.run {
+            orchestrator.setWindowContextMaxCharacters(99_999, persistTo: nil)
+        }
+        let orchStateChars = await MainActor.run { orchestrator.state.windowContextMaxCharacters }
+        XCTAssertEqual(orchStateChars, WindowContextBudget.maxCharacters)
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        let summarizerCapAfterOrch = await summarizer.currentMaxRawCharacters()
+        XCTAssertEqual(summarizerCapAfterOrch, WindowContextBudget.maxCharacters)
+    }
+}
+
+private final class DummyNoopSpeechInputMock: SpeechInputBackend, @unchecked Sendable {
+    let backendName = "DummyNoopSpeechInputMock"
+    func startListening(onEvent: @escaping @Sendable (SpeechInputEvent) -> Void) async throws {}
+    func stopListening() async {}
 }
 
 private final class SilentSpeechOutputMock: SpeechOutputBackend, @unchecked Sendable {

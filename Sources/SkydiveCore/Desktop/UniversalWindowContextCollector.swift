@@ -231,7 +231,8 @@ public actor CachedWindowOCRContextProvider {
         windowBounds: CodableRect?,
         cursorBounds: CodableRect?,
         focusSessionKey: String,
-        existingContextText: String
+        existingContextText: String,
+        maxCharacters: Int = WindowContextBudget.defaultMaxCharacters
     ) async -> String {
         let existingWordCount = existingContextText.split(whereSeparator: \.isWhitespace).count
         guard existingWordCount < minExistingWordsThreshold else {
@@ -241,7 +242,9 @@ public actor CachedWindowOCRContextProvider {
             return ""
         }
 
-        let key = focusSessionKey.isEmpty ? "win:\(windowID)" : focusSessionKey
+        let budget = max(64, maxCharacters)
+        let baseKey = focusSessionKey.isEmpty ? "win:\(windowID)" : focusSessionKey
+        let key = "\(baseKey)|\(budget)"
         let now = nowProvider()
         if let entry = cacheByFocusKey[key], now.timeIntervalSince(entry.capturedAt) < cacheTTLSeconds {
             return entry.text
@@ -280,7 +283,7 @@ public actor CachedWindowOCRContextProvider {
                 snippets: snippets,
                 cursorBounds: cursorBounds,
                 windowBounds: effectiveBounds,
-                maxCharacters: 900
+                maxCharacters: budget
             )
             cacheByFocusKey[key] = CacheEntry(text: assembled, capturedAt: now)
             return assembled

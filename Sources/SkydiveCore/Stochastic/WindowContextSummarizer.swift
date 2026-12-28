@@ -1,5 +1,38 @@
 import Foundation
 
+/// Single canonical budget definition governing how much raw active-window text
+/// is harvested and sent to `WindowContextSummarizer` for Whisper priming.
+public enum WindowContextBudget {
+    public static let minCharacters: Int = 600
+    public static let maxCharacters: Int = 4_000
+    public static let stepCharacters: Int = 200
+    public static let defaultMaxCharacters: Int = 2_400
+    public static let userDefaultsKey: String = "skydive.windowContextMaxCharacters"
+
+    public static func clamp(_ characters: Int) -> Int {
+        max(minCharacters, min(maxCharacters, characters))
+    }
+
+    public static func estimatedTokens(forCharacters characters: Int) -> Int {
+        max(1, Int((Double(clamp(characters)) / 3.0).rounded()))
+    }
+
+    public static func loadPersistedMaxCharacters(from defaults: UserDefaults = .standard) -> Int {
+        guard defaults.object(forKey: userDefaultsKey) != nil else {
+            return defaultMaxCharacters
+        }
+        let stored = defaults.integer(forKey: userDefaultsKey)
+        guard stored > 0 else {
+            return defaultMaxCharacters
+        }
+        return clamp(stored)
+    }
+
+    public static func persistMaxCharacters(_ characters: Int, to defaults: UserDefaults = .standard) {
+        defaults.set(clamp(characters), forKey: userDefaultsKey)
+    }
+}
+
 /// Pure, deterministic change detector ignoring volatile UI noise (clocks, percentages, memory/power readouts)
 /// so `WindowContextSummarizer` only calls the LLM when the active window context meaningfully changes.
 public enum WindowContextChangeDetector {
@@ -89,7 +122,7 @@ public struct WindowContextRawInput: Sendable, Equatable {
         from workspace: WorkspaceSnapshot,
         ocrText: String = "",
         userGlossary: [String] = [],
-        maxRawCharacters: Int = 2_400
+        maxRawCharacters: Int = WindowContextBudget.defaultMaxCharacters
     ) -> WindowContextRawInput {
         var sections: [String] = []
 
@@ -115,7 +148,7 @@ public struct WindowContextRawInput: Sendable, Equatable {
 
         // Active terminal tab visible buffer tail
         if let tab = workspace.focusedTerminalTab, !tab.visibleContents.isEmpty {
-            appendSection(String(tab.visibleContents.suffix(1_400)))
+            appendSection(String(tab.visibleContents.suffix(max(64, maxRawCharacters))))
         }
 
         // Cursor surrounding, selected, and preceding text
@@ -203,6 +236,7 @@ public actor WindowContextSummarizer {
     private let maxCachedWindows: Int
     private let llmTimeoutSeconds: TimeInterval
     private let nowProvider: @Sendable () -> Date
+    private var maxRawCharacters: Int
 
     private var cache: [String: CacheEntry] = [:]
     private var inFlightTasks: [String: Task<WindowContextResolution, Never>] = [:]
@@ -218,6 +252,7 @@ public actor WindowContextSummarizer {
         cacheTTLSeconds: TimeInterval = 120.0,
         maxCachedWindows: Int = 16,
         llmTimeoutSeconds: TimeInterval = 6.0,
+        maxRawCharacters: Int = WindowContextBudget.defaultMaxCharacters,
         nowProvider: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.backend = backend
@@ -227,7 +262,19 @@ public actor WindowContextSummarizer {
         self.cacheTTLSeconds = max(0.0, cacheTTLSeconds)
         self.maxCachedWindows = max(1, maxCachedWindows)
         self.llmTimeoutSeconds = max(0.05, llmTimeoutSeconds)
+        self.maxRawCharacters = WindowContextBudget.clamp(maxRawCharacters)
         self.nowProvider = nowProvider
+    }
+
+    public func currentMaxRawCharacters() -> Int {
+        maxRawCharacters
+    }
+
+    public func setMaxRawCharacters(_ newValue: Int) {
+        let clamped = WindowContextBudget.clamp(newValue)
+        guard clamped != maxRawCharacters else { return }
+        maxRawCharacters = clamped
+        cache.removeAll()
     }
 
     public func summarizeIfNeeded(
@@ -236,9 +283,11 @@ public actor WindowContextSummarizer {
         forceRefresh: Bool = false
     ) async -> WindowContextResolution {
         let focusKey = Self.resolveFocusKey(for: workspace)
+        let activeMaxChars = maxRawCharacters
         var rawInput = WindowContextRawInput.collectRawInput(
             from: workspace,
-            userGlossary: userGlossary
+            userGlossary: userGlossary,
+            maxRawCharacters: activeMaxChars
         )
 
         let rawWordCount = rawInput.rawWindowText.split(whereSeparator: \.isWhitespace).count
@@ -248,13 +297,15 @@ public actor WindowContextSummarizer {
                 windowBounds: workspace.cursor.windowBounds,
                 cursorBounds: workspace.cursor.elementBounds,
                 focusSessionKey: focusKey,
-                existingContextText: rawInput.rawWindowText
+                existingContextText: rawInput.rawWindowText,
+                maxCharacters: activeMaxChars
             )
             if !ocrText.isEmpty {
                 rawInput = WindowContextRawInput.collectRawInput(
                     from: workspace,
                     ocrText: ocrText,
-                    userGlossary: userGlossary
+                    userGlossary: userGlossary,
+                    maxRawCharacters: activeMaxChars
                 )
             }
         }
@@ -320,7 +371,8 @@ public actor WindowContextSummarizer {
             appName: rawInput.appName,
             windowTitle: rawInput.windowTitle,
             rawWindowText: rawInput.rawWindowText,
-            userGlossary: normalizedGlossary
+            userGlossary: normalizedGlossary,
+            maxRawCharacters: maxRawCharacters
         )
         let timeoutSeconds = self.llmTimeoutSeconds
         llmCalls += 1

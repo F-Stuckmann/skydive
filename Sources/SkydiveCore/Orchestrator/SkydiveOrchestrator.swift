@@ -92,6 +92,7 @@ public struct SkydiveStateSnapshot: Sendable, Equatable {
     public var hasFlaggableRecentTranscription: Bool
     public var customVocabularyTerms: [String]
     public var activeWindowContextSummary: String
+    public var windowContextMaxCharacters: Int
 
     public init(
         mode: InteractionMode = .guidedHotkey,
@@ -121,7 +122,8 @@ public struct SkydiveStateSnapshot: Sendable, Equatable {
         unflaggedRetentionExpiresAt: Date? = nil,
         hasFlaggableRecentTranscription: Bool = false,
         customVocabularyTerms: [String] = [],
-        activeWindowContextSummary: String = ""
+        activeWindowContextSummary: String = "",
+        windowContextMaxCharacters: Int = WindowContextBudget.defaultMaxCharacters
     ) {
         self.mode = mode
         self.deliveryMode = deliveryMode
@@ -151,6 +153,7 @@ public struct SkydiveStateSnapshot: Sendable, Equatable {
         self.hasFlaggableRecentTranscription = hasFlaggableRecentTranscription
         self.customVocabularyTerms = customVocabularyTerms
         self.activeWindowContextSummary = activeWindowContextSummary
+        self.windowContextMaxCharacters = WindowContextBudget.clamp(windowContextMaxCharacters)
     }
 
     /// True whenever Skydive has an active dictation/insertion operation that bare `Escape`
@@ -393,6 +396,7 @@ public final class SkydiveOrchestrator {
         initialMode: InteractionMode = .guidedHotkey,
         initialDeliveryMode: DictationDeliveryMode = .agentAndDictation,
         initialSpeechRefinementEnabled: Bool = true,
+        initialWindowContextMaxCharacters: Int = WindowContextBudget.defaultMaxCharacters,
         nowProvider: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.backend = backend
@@ -455,7 +459,8 @@ public final class SkydiveOrchestrator {
             activeBackendName: backend.backendName,
             activeSpeechBackendName: speechInput.backendName,
             evalDatasetDirectoryPath: resolvedBenchmarksDir.path,
-            customVocabularyTerms: initialGlossary
+            customVocabularyTerms: initialGlossary,
+            windowContextMaxCharacters: initialWindowContextMaxCharacters
         )
     }
 
@@ -483,9 +488,11 @@ public final class SkydiveOrchestrator {
         } else {
             contextBackend = compositeBackend
         }
+        let initialContextChars = WindowContextBudget.loadPersistedMaxCharacters()
         let contextSummarizer = WindowContextSummarizer(
             backend: contextBackend,
-            ocrContextProvider: ocrProvider
+            ocrContextProvider: ocrProvider,
+            maxRawCharacters: initialContextChars
         )
         return SkydiveOrchestrator(
             backend: compositeBackend,
@@ -498,7 +505,8 @@ public final class SkydiveOrchestrator {
             flightRecorder: recorder,
             benchmarksDirectory: benchmarksDir,
             initialDeliveryMode: initialDeliveryMode,
-            initialSpeechRefinementEnabled: initialSpeechRefinementEnabled
+            initialSpeechRefinementEnabled: initialSpeechRefinementEnabled,
+            initialWindowContextMaxCharacters: initialContextChars
         )
     }
 
@@ -507,6 +515,28 @@ public final class SkydiveOrchestrator {
         state.deliveryMode = newMode
         state.lastOverlayMessage = "Mode: \(newMode.displayName)"
         SkydiveRuntimeLogger.shared.info("orchestrator", "deliveryMode -> \(newMode.rawValue)")
+    }
+
+    public func setWindowContextMaxCharacters(
+        _ characters: Int,
+        persistTo defaults: UserDefaults? = .standard
+    ) {
+        let clamped = WindowContextBudget.clamp(characters)
+        state.windowContextMaxCharacters = clamped
+        if let defaults {
+            WindowContextBudget.persistMaxCharacters(clamped, to: defaults)
+        }
+        SkydiveRuntimeLogger.shared.info("orchestrator", "windowContextMaxCharacters -> \(clamped)")
+        let summarizer = self.windowContextSummarizer
+        let epoch = activeFocusEpoch
+        let workspace = state.workspace
+        Task { @MainActor [weak self] in
+            if let summarizer {
+                await summarizer.setMaxRawCharacters(clamped)
+            }
+            guard let self, self.activeFocusEpoch == epoch else { return }
+            self.scheduleWindowContextSummaryRefresh(workspace: workspace, expectedEpoch: epoch)
+        }
     }
 
     // MARK: - Automatic Context Switching (Focus Monitoring)
@@ -919,7 +949,8 @@ public final class SkydiveOrchestrator {
         self.reader = StochasticContentReader(backend: compositeBackend)
         self.windowContextSummarizer = WindowContextSummarizer(
             backend: contextBackend,
-            ocrContextProvider: windowOCRContextProvider
+            ocrContextProvider: windowOCRContextProvider,
+            maxRawCharacters: state.windowContextMaxCharacters
         )
         prewarmSpeechBackend()
         let health = await probeStackHealth()

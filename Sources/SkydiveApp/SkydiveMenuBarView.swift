@@ -34,6 +34,8 @@ public struct SkydiveMenuBarView: View {
     @State private var vocabularyFeedback: String?
     @State private var showHotkeySettings: Bool = false
     @State private var showUpdatesAndModels: Bool = false
+    @State private var contextSizeDraft: Double = Double(WindowContextBudget.defaultMaxCharacters)
+    @State private var isEditingContextSlider: Bool = false
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -63,10 +65,16 @@ public struct SkydiveMenuBarView: View {
         .padding(14)
         .frame(width: 360)
         .onAppear {
+            contextSizeDraft = Double(viewModel.state.windowContextMaxCharacters)
             onRefreshKeyboards()
             Task {
                 _ = await viewModel.orchestrator.purgeExpiredUnflaggedTranscriptionsIfNeeded()
                 _ = await viewModel.orchestrator.reloadCustomVocabulary()
+            }
+        }
+        .onChange(of: viewModel.state.windowContextMaxCharacters) { _, newValue in
+            if !isEditingContextSlider {
+                contextSizeDraft = Double(newValue)
             }
         }
         .onDisappear {
@@ -559,7 +567,56 @@ public struct SkydiveMenuBarView: View {
                 .pickerStyle(.segmented)
                 .labelsHidden()
             }
+
+            windowContextSizeControl
         }
+    }
+
+    private var windowContextSizeControl: some View {
+        let displayedChars = WindowContextBudget.clamp(Int(contextSizeDraft.rounded()))
+        let estTokens = WindowContextBudget.estimatedTokens(forCharacters: displayedChars)
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Text("Window Context Size")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("\(displayedChars) chars (~\(estTokens) tok)")
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                if displayedChars != WindowContextBudget.defaultMaxCharacters {
+                    Button("Reset") {
+                        let def = WindowContextBudget.defaultMaxCharacters
+                        contextSizeDraft = Double(def)
+                        viewModel.orchestrator.setWindowContextMaxCharacters(def)
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                    .help("Reset window context size to default (\(WindowContextBudget.defaultMaxCharacters) chars)")
+                }
+            }
+
+            Slider(
+                value: $contextSizeDraft,
+                in: Double(WindowContextBudget.minCharacters)...Double(WindowContextBudget.maxCharacters),
+                step: Double(WindowContextBudget.stepCharacters),
+                onEditingChanged: { editing in
+                    isEditingContextSlider = editing
+                    if !editing {
+                        let committed = WindowContextBudget.clamp(Int(contextSizeDraft.rounded()))
+                        contextSizeDraft = Double(committed)
+                        viewModel.orchestrator.setWindowContextMaxCharacters(committed)
+                    }
+                }
+            )
+            .controlSize(.small)
+
+            Text("Raw window text summarized for Whisper priming (default: \(WindowContextBudget.defaultMaxCharacters) chars).")
+                .font(.system(size: 9.5))
+                .foregroundStyle(.tertiary)
+        }
+        .padding(.top, 2)
     }
 
     private var customVocabularySection: some View {

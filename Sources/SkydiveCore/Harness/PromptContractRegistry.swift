@@ -235,8 +235,24 @@ public struct CanonicalPromptContractRegistry: PromptContractProviding, Sendable
         rawWindowText: String,
         userGlossary: [String]
     ) -> String {
+        formatWindowContextSummaryUserPrompt(
+            appName: appName,
+            windowTitle: windowTitle,
+            rawWindowText: rawWindowText,
+            userGlossary: userGlossary,
+            maxRawCharacters: WindowContextBudget.defaultMaxCharacters
+        )
+    }
+
+    public func formatWindowContextSummaryUserPrompt(
+        appName: String,
+        windowTitle: String,
+        rawWindowText: String,
+        userGlossary: [String],
+        maxRawCharacters: Int
+    ) -> String {
         let glossaryLine = userGlossary.prefix(24).joined(separator: ", ")
-        let clippedRaw = String(rawWindowText.suffix(2_400))
+        let clippedRaw = String(rawWindowText.suffix(max(64, maxRawCharacters)))
         var lines: [String] = [
             "App: \(appName)",
             "Window Title: \(windowTitle)",
