@@ -1,0 +1,726 @@
+import AVFAudio
+import Foundation
+
+/// Configuration for the default speculative-decoding Whisper pair (`large_v2_spec_hangover`):
+/// - `drafter`: Whisper Large v3 Turbo V2 (4-layer decoder, fast split encoder)
+/// - `verifier`: Whisper Large v3 Full V2 (32-layer lossless `verify(T=verify_t)` decoder)
+///
+/// During `.continuousVAD` hangover (`>= 0.25s` silence), BOTH Turbo (`preEncode` + `decode`)
+/// and Large-v3 (`preEncode`) run concurrently off the mic thread so post-hangover completion only
+/// needs parallel lossless `verify(...)` passes (~367 ms or faster with `T=16` / GPU encoder).
+public struct WhisperSpeculativePairConfiguration: Sendable, Equatable {
+    public let drafter: WhisperCoreMLANEConfiguration
+    public let verifier: WhisperCoreMLANEConfiguration
+    public let minHangoverSilenceSeconds: Double
+    public let minHangoverSpeechSeconds: Double
+
+    public init(
+        drafter: WhisperCoreMLANEConfiguration,
+        verifier: WhisperCoreMLANEConfiguration,
+        minHangoverSilenceSeconds: Double = 0.25,
+        minHangoverSpeechSeconds: Double = 0.35
+    ) {
+        self.drafter = drafter
+        self.verifier = verifier
+        self.minHangoverSilenceSeconds = minHangoverSilenceSeconds
+        self.minHangoverSpeechSeconds = minHangoverSpeechSeconds
+    }
+
+    public var computePreference: WhisperComputePreference {
+        verifier.computePreference
+    }
+
+    public var hasRequiredArtifacts: Bool {
+        drafter.hasV2ComputeBoundArtifacts && verifier.hasV2ComputeBoundArtifacts
+    }
+
+    public var displayName: String {
+        "Whisper Large v3 + Turbo Spec V2 (\(computePreference.displayTag) · 99 langs)"
+    }
+
+    public static func fromEnvironment(
+        _ env: [String: String] = ProcessInfo.processInfo.environment,
+        defaultComputePreference: WhisperComputePreference = .pureANE
+    ) -> WhisperSpeculativePairConfiguration? {
+        let rawEngine = env["SKYDIVE_STT_ENGINE"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if rawEngine == "apple" || rawEngine == "speechanalyzer"
+            || rawEngine.hasPrefix("qwen3")
+            || rawEngine == "whisper_turbo_ane"
+            || rawEngine == "whisper_large_v3_turbo_ane"
+            || rawEngine == "whisper_ane"
+            || rawEngine == "whisper_large_v3_ane"
+            || rawEngine == "whisper_v3_ane"
+            || rawEngine == "whisper_large"
+        {
+            return nil
+        }
+        // Explicit single-directory override pins a single model rather than a pair.
+        if let explicitDir = env["SKYDIVE_WHISPER_ANE_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !explicitDir.isEmpty
+        {
+            return nil
+        }
+
+        let language = {
+            if let raw = env["SKYDIVE_STT_LANGUAGE"]?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+                return raw
+            }
+            return "auto"
+        }()
+        let computePref = WhisperComputePreference.resolve(
+            environment: env,
+            defaultPreference: defaultComputePreference
+        )
+        let turboResolved = SkydiveArtifactPaths.resolveModelArtifactWithSource(
+            modelRelativeSubpath: "whisper-large-v3-turbo-ane",
+            legacyRelativePath: WhisperCoreMLANEVariant.largeV3Turbo.defaultRelativeDirectory,
+            environment: env
+        )
+        let largeResolved = SkydiveArtifactPaths.resolveModelArtifactWithSource(
+            modelRelativeSubpath: "whisper-large-v3-ane",
+            legacyRelativePath: WhisperCoreMLANEVariant.largeV3.defaultRelativeDirectory,
+            environment: env
+        )
+        guard turboResolved.source != .missing, largeResolved.source != .missing else {
+            return nil
+        }
+        let drafter = WhisperCoreMLANEConfiguration(
+            variant: .largeV3Turbo,
+            modelDirectory: turboResolved.path,
+            language: language,
+            maxPromptTokens: 62,
+            computePreference: computePref,
+            allowLegacyV1: false
+        )
+        let verifier = WhisperCoreMLANEConfiguration(
+            variant: .largeV3,
+            modelDirectory: largeResolved.path,
+            language: language,
+            maxPromptTokens: 62,
+            computePreference: computePref,
+            allowLegacyV1: false
+        )
+        let pair = WhisperSpeculativePairConfiguration(drafter: drafter, verifier: verifier)
+        return pair.hasRequiredArtifacts ? pair : nil
+    }
+}
+
+private struct SpeculativeHangoverResult: Sendable {
+    let sampleCount: Int
+    let largePreEncoded: PreEncodedWhisperChunk?
+    let draftTokens: [Int]
+}
+
+private struct PendingSpeculativeUtterance: Sendable {
+    let epoch: UInt64
+    let samples: [Float]
+    let hangoverTask: Task<SpeculativeHangoverResult, Never>?
+    let maxTrailingRMS: Float
+    let handler: @Sendable (SpeechInputEvent) -> Void
+}
+
+/// Default live `SpeechInputBackend` implementing `large_v2_spec_hangover`:
+/// parallel Turbo V2 draft + Large-v3 V2 pre-encode during the 750 ms VAD hangover,
+/// finalized by lossless Large-v3 V2 `verify(T=verify_t)`.
+public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
+    public nonisolated let backendName: String
+    public nonisolated let configuration: WhisperSpeculativePairConfiguration
+    public let drafter: WhisperCoreMLANEBackend
+    public let verifier: WhisperCoreMLANEBackend
+
+    public nonisolated var offlineModelID: String { WhisperCoreMLANEVariant.largeV3.rawValue }
+    public nonisolated var offlineModelFamily: String { "whisper" }
+    public nonisolated var offlineDisplayName: String { backendName }
+    public nonisolated var isOfflineTranscriptionAvailable: Bool { configuration.hasRequiredArtifacts }
+
+    private let captureBuffer: LosslessAudioCaptureRingBuffer
+    private let frameSink: WhisperAudioFrameSink
+    private var voiceCapture: VoiceProcessingAudioCapture?
+    private var reusableCapture: VoiceProcessingAudioCapture?
+    private var activeCaptureMode: SpeechCaptureMode = .continuousVAD
+    private var activeEventHandler: (@Sendable (SpeechInputEvent) -> Void)?
+    private var sessionEpoch: UInt64 = 0
+    private var vad = HysteresisVAD.makeContinuousDictationVAD(maxUtteranceSeconds: 28.0)
+    private var manualRecorder = ManualUtteranceRecorder(silencePeakFloor: 0.0015, maxDurationSeconds: 60.0)
+    private var lastSpeechActive = false
+    private var sessionIngestedSamples: Int = 0
+    private var sessionPeakRMS: Float = 0
+    private var sessionRejectedSegments: Int = 0
+
+    private var activeInitialContextPrompt: String?
+    private var activeKeyTerms: [String] = []
+    private var speculativeHangoverTask: Task<SpeculativeHangoverResult, Never>?
+    private var speculativeHangoverEpoch: UInt64 = 0
+    private var isWarmedUp: Bool = false
+    private var audioConsumerTask: Task<Void, Never>?
+    private var transcriptionContinuation: AsyncStream<PendingSpeculativeUtterance>.Continuation?
+    private var transcriptionWorkerTask: Task<Void, Never>?
+
+    public init(configuration: WhisperSpeculativePairConfiguration) {
+        self.configuration = configuration
+        self.drafter = WhisperCoreMLANEBackend(configuration: configuration.drafter)
+        self.verifier = WhisperCoreMLANEBackend(configuration: configuration.verifier)
+        self.backendName = configuration.displayName
+        let ring = LosslessAudioCaptureRingBuffer(maxDurationSeconds: 60.0, maxQueuedUtterances: 8)
+        self.captureBuffer = ring
+        self.frameSink = WhisperAudioFrameSink(captureBuffer: ring)
+    }
+
+    internal init(
+        configuration: WhisperSpeculativePairConfiguration,
+        drafter: WhisperCoreMLANEBackend,
+        verifier: WhisperCoreMLANEBackend
+    ) {
+        self.configuration = configuration
+        self.drafter = drafter
+        self.verifier = verifier
+        self.backendName = configuration.displayName
+        let ring = LosslessAudioCaptureRingBuffer(maxDurationSeconds: 60.0, maxQueuedUtterances: 8)
+        self.captureBuffer = ring
+        self.frameSink = WhisperAudioFrameSink(captureBuffer: ring)
+    }
+
+    public static func checkStaticStatus(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        defaultComputePreference: WhisperComputePreference = .pureANE
+    ) -> SpeechBackendStatus? {
+        guard let pair = WhisperSpeculativePairConfiguration.fromEnvironment(
+            environment,
+            defaultComputePreference: defaultComputePreference
+        ) else {
+            return nil
+        }
+        return SpeechBackendStatus(
+            name: pair.displayName,
+            isAvailable: true,
+            isLocal: true,
+            detail: "Turbo V2 draft + Large-v3 V2 lossless verify + parallel VAD-hangover pre-encode (\(pair.computePreference.displayTag), lang=\(pair.verifier.language))"
+        )
+    }
+
+    public func lastCapturedWAVData() async -> Data? {
+        captureBuffer.latestCapturedWAVData()
+    }
+
+    public func consumeCapturedWAVData() async -> Data? {
+        captureBuffer.consumeNextUtteranceWAV()
+    }
+
+    private func kickOffWarmUpIfNeeded() {
+        guard !isWarmedUp else { return }
+        let d = drafter
+        let v = verifier
+        Task.detached(priority: .userInitiated) {
+            async let dw: Void = { try? await d.warmUp() }()
+            async let vw: Void = { try? await v.warmUp() }()
+            _ = await (dw, vw)
+        }
+        isWarmedUp = true
+    }
+
+    public func prewarm() async {
+        let capture = reusableCapture ?? VoiceProcessingAudioCapture()
+        reusableCapture = capture
+        async let audioPrime: Void = Task.detached(priority: .utility) {
+            capture.prewarm(outputFormat: VoiceProcessingAudioCapture.targetFormat)
+        }.value
+        let d = drafter
+        let v = verifier
+        async let drafterWarm: Void = { try? await d.warmUp() }()
+        async let verifierWarm: Void = { try? await v.warmUp() }()
+        _ = await (audioPrime, drafterWarm, verifierWarm)
+        isWarmedUp = true
+    }
+
+    public func refreshAudioStandby() async {
+        let capture = reusableCapture ?? VoiceProcessingAudioCapture()
+        reusableCapture = capture
+        await Task.detached(priority: .utility) {
+            capture.refreshStandbyCapture(outputFormat: VoiceProcessingAudioCapture.targetFormat)
+        }.value
+    }
+
+    public func discardBufferedVoice() async {
+        sessionEpoch &+= 1
+        let newEpoch = sessionEpoch
+        vad.reset()
+        manualRecorder.reset()
+        sessionIngestedSamples = 0
+        sessionPeakRMS = 0
+        sessionRejectedSegments = 0
+        if lastSpeechActive {
+            lastSpeechActive = false
+            activeEventHandler?(.vadSpeechDetected(false))
+        }
+
+        audioConsumerTask?.cancel()
+        audioConsumerTask = nil
+        speculativeHangoverTask?.cancel()
+        speculativeHangoverTask = nil
+        transcriptionContinuation?.finish()
+        transcriptionContinuation = nil
+        transcriptionWorkerTask?.cancel()
+        transcriptionWorkerTask = nil
+
+        guard voiceCapture != nil, let handler = activeEventHandler else {
+            frameSink.replace(epoch: newEpoch, continuation: nil, resetCaptureBuffer: true)
+            return
+        }
+
+        let (audioStream, audioCont) = AsyncStream.makeStream(of: (epoch: UInt64, samples: [Float]).self)
+        frameSink.replace(epoch: newEpoch, continuation: audioCont, resetCaptureBuffer: true)
+        startTranscriptionWorker(expectedEpoch: newEpoch)
+        audioConsumerTask = Task { [weak self] in
+            for await item in audioStream {
+                guard let self else { break }
+                await self.ingestAudioSamples(item.samples, epoch: item.epoch, onEvent: handler)
+            }
+        }
+    }
+
+    public func resetTranscriptionForFocusChange() async {
+        activeInitialContextPrompt = nil
+        activeKeyTerms = []
+        await drafter.updateInitialContextPrompt(nil, keyTerms: [])
+        await verifier.updateInitialContextPrompt(nil, keyTerms: [])
+        await discardBufferedVoice()
+    }
+
+    public func updateInitialContextPrompt(_ contextPrompt: String?, keyTerms: [String]) async {
+        let trimmed = contextPrompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        activeInitialContextPrompt = trimmed.isEmpty ? nil : trimmed
+        activeKeyTerms = keyTerms
+        await drafter.updateInitialContextPrompt(activeInitialContextPrompt, keyTerms: keyTerms)
+        await verifier.updateInitialContextPrompt(activeInitialContextPrompt, keyTerms: keyTerms)
+    }
+
+    /// For offline WAV files without live hangover overlap, direct Large-v3 V2 decode is faster
+    /// than serial Turbo draft + verify while maintaining the exact same lossless accuracy.
+    public func transcribeOfflineWAV(url: URL, contextualVocabulary: [String]) async throws -> String {
+        try await verifier.transcribeOfflineWAV(url: url, contextualVocabulary: contextualVocabulary)
+    }
+
+    public func startListening(
+        onEvent: @escaping @Sendable (SpeechInputEvent) -> Void
+    ) async throws {
+        try await startListening(
+            captureMode: .continuousVAD,
+            requireEchoCancellation: false,
+            onEvent: onEvent
+        )
+    }
+
+    public func startListening(
+        captureMode: SpeechCaptureMode,
+        onEvent: @escaping @Sendable (SpeechInputEvent) -> Void
+    ) async throws {
+        try await startListening(
+            captureMode: captureMode,
+            requireEchoCancellation: false,
+            onEvent: onEvent
+        )
+    }
+
+    public func startListening(
+        captureMode: SpeechCaptureMode,
+        requireEchoCancellation: Bool,
+        onEvent: @escaping @Sendable (SpeechInputEvent) -> Void
+    ) async throws {
+        guard configuration.hasRequiredArtifacts else {
+            throw SpeechInputError.recognizerUnavailable(
+                "Whisper V2 speculative pair bundles missing (\(configuration.drafter.modelDirectory), \(configuration.verifier.modelDirectory))"
+            )
+        }
+
+        await stopListening(discardPending: true)
+        sessionEpoch &+= 1
+        let startEpoch = sessionEpoch
+        activeCaptureMode = captureMode
+        activeEventHandler = onEvent
+        vad.reset()
+        manualRecorder.reset()
+        lastSpeechActive = false
+        sessionIngestedSamples = 0
+        sessionPeakRMS = 0
+        sessionRejectedSegments = 0
+
+        kickOffWarmUpIfNeeded()
+
+        let (audioStream, audioCont) = AsyncStream.makeStream(of: (epoch: UInt64, samples: [Float]).self)
+        frameSink.replace(epoch: startEpoch, continuation: audioCont, resetCaptureBuffer: true)
+        startTranscriptionWorker(expectedEpoch: startEpoch)
+
+        audioConsumerTask = Task { [weak self] in
+            for await item in audioStream {
+                guard let self else { break }
+                await self.ingestAudioSamples(item.samples, epoch: item.epoch, onEvent: onEvent)
+            }
+        }
+
+        let capture = reusableCapture ?? VoiceProcessingAudioCapture()
+        reusableCapture = capture
+        let sink = self.frameSink
+        do {
+            try capture.startBuffers(
+                outputFormat: VoiceProcessingAudioCapture.targetFormat,
+                requireEchoCancellation: requireEchoCancellation,
+                onCaptureError: { errMsg in
+                    onEvent(.error(errMsg))
+                }
+            ) { buffer in
+                sink.appendAndYield(buffer: buffer)
+            }
+            voiceCapture = capture
+        } catch {
+            frameSink.replace(epoch: startEpoch, continuation: nil, resetCaptureBuffer: true)
+            audioConsumerTask?.cancel()
+            audioConsumerTask = nil
+            speculativeHangoverTask?.cancel()
+            speculativeHangoverTask = nil
+            transcriptionContinuation?.finish()
+            transcriptionContinuation = nil
+            transcriptionWorkerTask?.cancel()
+            transcriptionWorkerTask = nil
+            activeEventHandler = nil
+            throw error
+        }
+    }
+
+    public func stopListening() async {
+        await stopListening(discardPending: false)
+    }
+
+    public func stopListening(discardPending: Bool) async {
+        let stopEpoch = sessionEpoch
+        if discardPending {
+            sessionEpoch &+= 1
+        }
+
+        voiceCapture?.stop()
+        voiceCapture = nil
+        frameSink.replace(epoch: sessionEpoch, continuation: nil, resetCaptureBuffer: discardPending)
+
+        if discardPending {
+            audioConsumerTask?.cancel()
+            audioConsumerTask = nil
+            speculativeHangoverTask?.cancel()
+            speculativeHangoverTask = nil
+            transcriptionContinuation?.finish()
+            transcriptionContinuation = nil
+            transcriptionWorkerTask?.cancel()
+            transcriptionWorkerTask = nil
+            vad.reset()
+            manualRecorder.reset()
+            lastSpeechActive = false
+            sessionIngestedSamples = 0
+            sessionPeakRMS = 0
+            sessionRejectedSegments = 0
+            activeEventHandler = nil
+            return
+        }
+
+        if let consumer = audioConsumerTask {
+            await consumer.value
+            audioConsumerTask = nil
+        }
+
+        if let handler = activeEventHandler {
+            let finalSamples: [Float]?
+            switch activeCaptureMode {
+            case .manualToggle:
+                finalSamples = manualRecorder.flush()
+            case .continuousVAD:
+                finalSamples = vad.flush()
+            }
+            if let utterance = finalSamples, !utterance.isEmpty {
+                let pendingSpec = (speculativeHangoverEpoch == stopEpoch) ? speculativeHangoverTask : nil
+                speculativeHangoverTask = nil
+                enqueueTranscription(
+                    PendingSpeculativeUtterance(
+                        epoch: stopEpoch,
+                        samples: utterance,
+                        hangoverTask: pendingSpec,
+                        maxTrailingRMS: max(0.004, vad.currentEffectiveReleaseThreshold * 1.15),
+                        handler: handler
+                    )
+                )
+            }
+        }
+
+        transcriptionContinuation?.finish()
+        transcriptionContinuation = nil
+        if let worker = transcriptionWorkerTask {
+            await worker.value
+            transcriptionWorkerTask = nil
+        }
+
+        vad.reset()
+        manualRecorder.reset()
+        sessionIngestedSamples = 0
+        sessionPeakRMS = 0
+        sessionRejectedSegments = 0
+        if lastSpeechActive {
+            lastSpeechActive = false
+            activeEventHandler?(.vadSpeechDetected(false))
+        }
+        activeEventHandler = nil
+    }
+
+    private func currentDecodingOptions() -> WhisperDecodingOptions {
+        let hasPrompt = !(activeInitialContextPrompt?.isEmpty ?? true)
+        let hasTrieTerms = !activeKeyTerms.isEmpty
+        if hasPrompt || hasTrieTerms {
+            return WhisperDecodingOptions(
+                trieBiasTerms: activeKeyTerms,
+                initialPromptText: hasPrompt ? activeInitialContextPrompt : nil,
+                enablePromptEchoGuard: true
+            )
+        }
+        return .default
+    }
+
+    private func startTranscriptionWorker(expectedEpoch: UInt64) {
+        transcriptionContinuation?.finish()
+        transcriptionWorkerTask?.cancel()
+        let (stream, cont) = AsyncStream.makeStream(of: PendingSpeculativeUtterance.self)
+        transcriptionContinuation = cont
+        transcriptionWorkerTask = Task { [weak self] in
+            for await job in stream {
+                guard !Task.isCancelled, let self else { break }
+                guard await self.isCurrentEpoch(job.epoch, expected: expectedEpoch) else { continue }
+                await self.processUtterance(job)
+            }
+        }
+    }
+
+    private func isCurrentEpoch(_ jobEpoch: UInt64, expected: UInt64) -> Bool {
+        sessionEpoch == expected && jobEpoch == sessionEpoch
+    }
+
+    private func enqueueTranscription(_ job: PendingSpeculativeUtterance) {
+        transcriptionContinuation?.yield(job)
+    }
+
+    // Internal test hooks matching `WhisperCoreMLANEBackend`.
+    internal func debugIngestSyntheticAudio(
+        samples: [Float],
+        sampleRate: Double = VoiceProcessingAudioCapture.targetSampleRate,
+        captureMode: SpeechCaptureMode,
+        handler: @escaping @Sendable (SpeechInputEvent) -> Void
+    ) {
+        activeCaptureMode = captureMode
+        activeEventHandler = handler
+        captureBuffer.appendFloats(samples, sampleRate: sampleRate)
+        ingestAudioSamples(samples, epoch: sessionEpoch, onEvent: handler)
+    }
+
+    internal func debugHasInFlightHangoverTask() -> Bool {
+        speculativeHangoverTask != nil
+    }
+
+    internal func debugProcessUtterance(
+        samples: [Float],
+        hangoverResult: (sampleCount: Int, largePreEncoded: PreEncodedWhisperChunk?, draftTokens: [Int])? = nil,
+        maxTrailingRMS: Float = 0.004,
+        handler: @escaping @Sendable (SpeechInputEvent) -> Void
+    ) async {
+        let task: Task<SpeculativeHangoverResult, Never>? = hangoverResult.map { res in
+            Task {
+                SpeculativeHangoverResult(
+                    sampleCount: res.sampleCount,
+                    largePreEncoded: res.largePreEncoded,
+                    draftTokens: res.draftTokens
+                )
+            }
+        }
+        await processUtterance(
+            PendingSpeculativeUtterance(
+                epoch: sessionEpoch,
+                samples: samples,
+                hangoverTask: task,
+                maxTrailingRMS: maxTrailingRMS,
+                handler: handler
+            )
+        )
+    }
+
+    private func ingestAudioSamples(
+        _ samples: [Float],
+        epoch: UInt64,
+        onEvent: @escaping @Sendable (SpeechInputEvent) -> Void
+    ) {
+        guard epoch == sessionEpoch, !samples.isEmpty else { return }
+        let sampleRate = VoiceProcessingAudioCapture.targetSampleRate
+        sessionIngestedSamples += samples.count
+        let chunkRMS = HysteresisVAD.computeRMS(samples)
+        if chunkRMS > sessionPeakRMS {
+            sessionPeakRMS = chunkRMS
+        }
+
+        switch activeCaptureMode {
+        case .manualToggle:
+            manualRecorder.append(monoSamples: samples, sampleRate: sampleRate)
+            let isTalking = chunkRMS >= 0.004
+            if isTalking != lastSpeechActive {
+                lastSpeechActive = isTalking
+                onEvent(.vadSpeechDetected(isTalking))
+            }
+
+        case .continuousVAD:
+            let actions = vad.processFrames(monoSamples: samples, sampleRate: sampleRate)
+            var didComplete = false
+            for action in actions {
+                switch action {
+                case .none, .speechContinuing:
+                    break
+                case .speechStarted:
+                    if !lastSpeechActive {
+                        lastSpeechActive = true
+                        onEvent(.vadSpeechDetected(true))
+                    }
+                case .utteranceComplete(let completed):
+                    didComplete = true
+                    let pendingSpec = (speculativeHangoverEpoch == epoch) ? speculativeHangoverTask : nil
+                    speculativeHangoverTask = nil
+                    let maxTailRMS = max(0.004, vad.currentEffectiveReleaseThreshold * 1.15)
+                    if lastSpeechActive {
+                        lastSpeechActive = false
+                        onEvent(.vadSpeechDetected(false))
+                    }
+                    let noiseFloor = vad.currentNoiseFloorEstimate
+                    let dynFrameFloor = max(0.0022, min(0.008, noiseFloor * 1.8))
+                    let dynMinPeak = max(0.0030, min(0.015, noiseFloor * 2.8))
+                    guard AudioSignalProcessor.hasSustainedSpeech(
+                        completed,
+                        sampleRate: sampleRate,
+                        minActiveSeconds: 0.10,
+                        frameRMSFloor: dynFrameFloor,
+                        minPeak: dynMinPeak
+                    ) else {
+                        pendingSpec?.cancel()
+                        sessionRejectedSegments += 1
+                        let segRMS = HysteresisVAD.computeRMS(completed)
+                        vad.observeAmbientNoise(rms: segRMS)
+                        continue
+                    }
+                    _ = captureBuffer.snapshotLiveMonoFloatSamples(clearLiveBuffer: true)
+                    enqueueTranscription(
+                        PendingSpeculativeUtterance(
+                            epoch: epoch,
+                            samples: completed,
+                            hangoverTask: pendingSpec,
+                            maxTrailingRMS: maxTailRMS,
+                            handler: onEvent
+                        )
+                    )
+                }
+            }
+            if !didComplete {
+                if vad.currentSilenceDuration == 0 {
+                    speculativeHangoverTask?.cancel()
+                    speculativeHangoverTask = nil
+                } else if speculativeHangoverTask == nil,
+                          let candidate = vad.takePreEncodeCandidateIfReady(
+                            minSilenceSeconds: configuration.minHangoverSilenceSeconds,
+                            minSpeechSeconds: configuration.minHangoverSpeechSeconds
+                          ),
+                          candidate.count <= 480_000
+                {
+                    let opts = currentDecodingOptions()
+                    let d = drafter
+                    let v = verifier
+                    let sampleCount = candidate.count
+                    speculativeHangoverEpoch = epoch
+                    speculativeHangoverTask = Task.detached(priority: .userInitiated) {
+                        async let largePre = try? v.preEncode(samples: candidate)
+                        async let turboDraft = try? d.transcribe(samples: candidate, decodingOptions: opts)
+                        let (preRes, draftRes) = await (largePre, turboDraft)
+                        return SpeculativeHangoverResult(
+                            sampleCount: sampleCount,
+                            largePreEncoded: preRes,
+                            draftTokens: draftRes?.generatedTokenIDs ?? []
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private func processUtterance(_ job: PendingSpeculativeUtterance) async {
+        do {
+            let liveOptions = currentDecodingOptions()
+            var usablePreEncoded: PreEncodedWhisperChunk?
+            var usableDraftTokens: [Int] = []
+            if let specTask = job.hangoverTask {
+                let res = await specTask.value
+                if WhisperSpeculativeVerifier.isTrailingAudioPureSilence(
+                    fullSamples: job.samples,
+                    preEncodedSampleCount: res.sampleCount,
+                    maxTrailingRMS: job.maxTrailingRMS
+                ) {
+                    usablePreEncoded = res.largePreEncoded
+                    usableDraftTokens = res.draftTokens
+                }
+            }
+
+            let result = try await verifier.transcribeWithHints(
+                samples: job.samples,
+                decodingOptions: liveOptions,
+                preEncoded: usablePreEncoded,
+                draftSpeechTokens: usableDraftTokens
+            )
+            guard !Task.isCancelled, job.epoch == sessionEpoch else {
+                return
+            }
+            let segRMS = HysteresisVAD.computeRMS(job.samples)
+            let cleaned = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let reason = result.suppressionReason {
+                if !reason.contains("repetition_loop") && !reason.contains("compression_ratio") {
+                    vad.observeAmbientNoise(rms: segRMS)
+                }
+                SkydiveRuntimeLogger.shared.info(
+                    "stt.whisper_spec",
+                    String(
+                        format: "suppressed reason=%@ dur=%.2fs ms=%.0f pre=%@ drafts=%d",
+                        reason,
+                        result.audioDurationSeconds,
+                        result.totalMs,
+                        usablePreEncoded != nil ? "hit" : "miss",
+                        usableDraftTokens.count
+                    )
+                )
+            } else if !cleaned.isEmpty {
+                captureBuffer.recordUtteranceWAV(
+                    samples: job.samples,
+                    sampleRate: VoiceProcessingAudioCapture.targetSampleRate,
+                    clearLiveBuffer: false
+                )
+                let accStr = result.speculativeStats.map {
+                    String(format: "acc=%.0f%% tok/v=%.2f", $0.acceptanceRate * 100.0, $0.acceptedPerVerify)
+                } ?? "acc=n/a"
+                SkydiveRuntimeLogger.shared.info(
+                    "stt.whisper_spec",
+                    String(
+                        format: "final dur=%.2fs lang=%@(%.2f) ms=%.0f enc=%.0f dec=%.0f pre=%@ drafts=%d %@ mode=%@ text=\"%@\"",
+                        result.audioDurationSeconds,
+                        result.detectedLanguage,
+                        result.languageConfidence,
+                        result.totalMs,
+                        result.encoderMs,
+                        result.decodeMs,
+                        usablePreEncoded != nil ? "hit" : "miss",
+                        usableDraftTokens.count,
+                        accStr,
+                        configuration.computePreference.rawValue,
+                        cleaned
+                    )
+                )
+                job.handler(.finalTranscript(cleaned))
+            }
+        } catch {
+            guard !Task.isCancelled, job.epoch == sessionEpoch else { return }
+            SkydiveRuntimeLogger.shared.error("stt.whisper_spec", "failed: \(error.localizedDescription)")
+            job.handler(.error("Whisper Speculative V2 failed: \(error.localizedDescription)"))
+        }
+    }
+}

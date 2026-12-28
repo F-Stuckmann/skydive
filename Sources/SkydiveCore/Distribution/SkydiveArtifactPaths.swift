@@ -364,12 +364,14 @@ public enum SkydiveArtifactPaths {
         environment: [String: String],
         bundle: Bundle
     ) -> [URL] {
-        var roots: [URL] = []
+        // When SKYDIVE_REPO_ROOT is explicitly set (e.g. isolated test or custom install),
+        // honor it exclusively instead of leaking into the compile-time developer checkout.
         if let envRoot = environment["SKYDIVE_REPO_ROOT"]?.trimmingCharacters(in: .whitespacesAndNewlines),
            !envRoot.isEmpty
         {
-            roots.append(URL(fileURLWithPath: envRoot, isDirectory: true))
+            return [URL(fileURLWithPath: envRoot, isDirectory: true)]
         }
+        var roots: [URL] = []
         if let appBundle = effectiveAppBundle(for: bundle),
            let plistRoot = (appBundle.object(forInfoDictionaryKey: "SkydiveRepoRoot") as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines),
@@ -378,7 +380,6 @@ public enum SkydiveArtifactPaths {
             roots.append(URL(fileURLWithPath: plistRoot, isDirectory: true))
         }
         roots.append(URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true))
-        // If someone explicitly isolated SKYDIVE_MODELS_DIR and didn't point to a repo root, still match existing behavior.
         roots.append(compileTimeRepoRoot)
         return roots
     }

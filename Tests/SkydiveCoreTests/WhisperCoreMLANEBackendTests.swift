@@ -940,4 +940,197 @@ final class WhisperCoreMLANEBackendTests: XCTestCase {
         let loudTail = [Float](repeating: 0.5, count: 100) + [Float](repeating: 0.05, count: 400)
         XCTAssertFalse(WhisperSpeculativeVerifier.isTrailingAudioPureSilence(fullSamples: loudTail, preEncodedSampleCount: 100, maxTrailingRMS: 0.004))
     }
+
+    func testWhisperComputePreferencePersistenceAndRoutingSplit() {
+        let suiteName = "skydive.test.whisperCompute.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Default is pure ANE (0% GPU)
+        XCTAssertEqual(WhisperComputePreference.loadPersisted(from: defaults), .pureANE)
+        XCTAssertEqual(WhisperComputePreference.pureANE.encoderComputeUnits, .cpuAndNeuralEngine)
+        XCTAssertEqual(WhisperComputePreference.pureANE.decoderComputeUnits, .cpuAndNeuralEngine)
+        XCTAssertFalse(WhisperComputePreference.pureANE.isGPUAccelerated)
+
+        // GPU accelerated routes ONLY encoder to GPU; decoder stays on ANE
+        XCTAssertEqual(WhisperComputePreference.gpuAccelerated.encoderComputeUnits, .cpuAndGPU)
+        XCTAssertEqual(WhisperComputePreference.gpuAccelerated.decoderComputeUnits, .cpuAndNeuralEngine)
+        XCTAssertTrue(WhisperComputePreference.gpuAccelerated.isGPUAccelerated)
+
+        // Persistence round-trip
+        WhisperComputePreference.persist(.gpuAccelerated, to: defaults)
+        XCTAssertEqual(WhisperComputePreference.loadPersisted(from: defaults), .gpuAccelerated)
+        WhisperComputePreference.persist(.pureANE, to: defaults)
+        XCTAssertEqual(WhisperComputePreference.loadPersisted(from: defaults), .pureANE)
+
+        // Env override precedence & invalid fallback
+        XCTAssertEqual(WhisperComputePreference.resolve(environment: ["SKYDIVE_WHISPER_GPU_ACCEL": "1"], defaultPreference: .pureANE), .gpuAccelerated)
+        XCTAssertEqual(WhisperComputePreference.resolve(environment: ["SKYDIVE_WHISPER_GPU_ACCEL": "gpu"], defaultPreference: .pureANE), .gpuAccelerated)
+        XCTAssertEqual(WhisperComputePreference.resolve(environment: ["SKYDIVE_WHISPER_GPU_ACCEL": "0"], defaultPreference: .gpuAccelerated), .pureANE)
+        XCTAssertEqual(WhisperComputePreference.resolve(environment: ["SKYDIVE_WHISPER_GPU_ACCEL": "ane"], defaultPreference: .gpuAccelerated), .pureANE)
+        XCTAssertEqual(WhisperComputePreference.resolve(environment: ["SKYDIVE_WHISPER_GPU_ACCEL": "bogus"], defaultPreference: .gpuAccelerated), .gpuAccelerated)
+        XCTAssertEqual(WhisperComputePreference.resolve(environment: [:], defaultPreference: .pureANE), .pureANE)
+    }
+
+    func testLegacyWhisperV1DisabledByDefault() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("skydive-v1-check-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        for dirName in ["MelSpectrogram.mlmodelc", "AudioEncoder.mlmodelc", "TextDecoder.mlmodelc"] {
+            try fm.createDirectory(at: tmp.appendingPathComponent(dirName), withIntermediateDirectories: true)
+        }
+        try Data("{}".utf8).write(to: tmp.appendingPathComponent("tokenizer.json"))
+
+        let defaultCfg = WhisperCoreMLANEConfiguration(variant: .largeV3Turbo, modelDirectory: tmp.path)
+        XCTAssertTrue(defaultCfg.hasLegacyV1Artifacts)
+        XCTAssertFalse(defaultCfg.hasV2ComputeBoundArtifacts)
+        XCTAssertFalse(defaultCfg.hasRequiredArtifacts, "Legacy V1 must be disabled by default")
+
+        let optInCfg = WhisperCoreMLANEConfiguration(variant: .largeV3Turbo, modelDirectory: tmp.path, allowLegacyV1: true)
+        XCTAssertTrue(optInCfg.hasRequiredArtifacts, "Explicit opt-in allows V1")
+
+        let envDisabled = WhisperCoreMLANEConfiguration.fromEnvironment(["SKYDIVE_WHISPER_ANE_DIR": tmp.path])
+        XCTAssertNil(envDisabled)
+        let envOptIn = WhisperCoreMLANEConfiguration.fromEnvironment([
+            "SKYDIVE_WHISPER_ANE_DIR": tmp.path,
+            "SKYDIVE_ALLOW_LEGACY_WHISPER_V1": "1",
+        ])
+        XCTAssertNotNil(envOptIn)
+    }
+
+    func testWhisperSpeculativePairDefaultRoutingAndFocusReset() async throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("skydive-spec-pair-\(UUID().uuidString)", isDirectory: true)
+        let turboDir = tmp.appendingPathComponent("whisper-large-v3-turbo-ane", isDirectory: true)
+        let largeDir = tmp.appendingPathComponent("whisper-large-v3-ane", isDirectory: true)
+        try fm.createDirectory(at: turboDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: largeDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        func touchV2(_ dir: URL, splitEncoder: Bool) throws {
+            let dirs = splitEncoder
+                ? ["MelSpectrogram.mlmodelc", "AudioEncoder.mlmodelc", "CrossKVProjector_v2.mlmodelc", "TextDecoder_v2.mlmodelc"]
+                : ["MelSpectrogram.mlmodelc", "AudioEncoder_v2.mlmodelc", "TextDecoder_v2.mlmodelc"]
+            for d in dirs {
+                try fm.createDirectory(at: dir.appendingPathComponent(d), withIntermediateDirectories: true)
+            }
+            for f in ["decoder_token_embeddings.bin", "decoder_pos_embeddings.bin", "v2_config.json", "tokenizer.json"] {
+                try Data("{}".utf8).write(to: dir.appendingPathComponent(f))
+            }
+        }
+        try touchV2(turboDir, splitEncoder: true)
+        try touchV2(largeDir, splitEncoder: false)
+
+        let env = [
+            "SKYDIVE_MODELS_DIR": tmp.path,
+            "SKYDIVE_REPO_ROOT": tmp.appendingPathComponent("no-repo").path,
+        ]
+        // Default selects WhisperSpeculativePairBackend with requested compute preference
+        let defaultBackend = SpeechInputBackendFactory.makeDefault(environment: env, computePreference: .gpuAccelerated)
+        guard let specBackend = defaultBackend as? WhisperSpeculativePairBackend else {
+            return XCTFail("Expected WhisperSpeculativePairBackend as default, got \(type(of: defaultBackend))")
+        }
+        let specCfg = specBackend.configuration
+        XCTAssertEqual(specCfg.computePreference, .gpuAccelerated)
+        XCTAssertEqual(specCfg.drafter.computePreference, .gpuAccelerated)
+        XCTAssertEqual(specCfg.verifier.computePreference, .gpuAccelerated)
+        XCTAssertEqual(specBackend.offlineModelFamily, "whisper")
+        XCTAssertTrue(specBackend.backendName.contains("GPU Enc + ANE Dec"))
+
+        let status = SpeechInputBackendFactory.checkDefaultStatus(environment: env, computePreference: .pureANE)
+        XCTAssertTrue(status.isAvailable)
+        XCTAssertTrue(status.name.contains("Pure ANE"))
+
+        // Explicit engine overrides disable pair routing
+        XCTAssertNil(WhisperSpeculativePairConfiguration.fromEnvironment([
+            "SKYDIVE_MODELS_DIR": tmp.path,
+            "SKYDIVE_REPO_ROOT": tmp.appendingPathComponent("no-repo").path,
+            "SKYDIVE_STT_ENGINE": "whisper_turbo_ane",
+        ]))
+        XCTAssertNil(WhisperSpeculativePairConfiguration.fromEnvironment([
+            "SKYDIVE_MODELS_DIR": tmp.path,
+            "SKYDIVE_REPO_ROOT": tmp.appendingPathComponent("no-repo").path,
+            "SKYDIVE_STT_ENGINE": "whisper_large_v3_ane",
+        ]))
+        XCTAssertNil(WhisperSpeculativePairConfiguration.fromEnvironment([
+            "SKYDIVE_MODELS_DIR": tmp.path,
+            "SKYDIVE_REPO_ROOT": tmp.appendingPathComponent("no-repo").path,
+            "SKYDIVE_WHISPER_ANE_DIR": largeDir.path,
+        ]))
+
+        // Missing verifier falls back to single Turbo V2 backend
+        try fm.removeItem(at: largeDir)
+        let fallbackBackend = SpeechInputBackendFactory.makeDefault(environment: env, computePreference: .pureANE)
+        XCTAssertTrue(fallbackBackend is WhisperCoreMLANEBackend)
+
+        // Focus reset and discardBufferedVoice clear hangover cleanly
+        let drafterEngine = StubPairWhisperRunner(outputText: "draft")
+        let verifierEngine = StubPairWhisperRunner(outputText: "verified")
+        let pairCfg = WhisperSpeculativePairConfiguration(
+            drafter: WhisperCoreMLANEConfiguration(variant: .largeV3Turbo, modelDirectory: turboDir.path),
+            verifier: WhisperCoreMLANEConfiguration(variant: .largeV3, modelDirectory: largeDir.path)
+        )
+        let pair = WhisperSpeculativePairBackend(
+            configuration: pairCfg,
+            drafter: WhisperCoreMLANEBackend(configuration: pairCfg.drafter, preloadedEngine: drafterEngine),
+            verifier: WhisperCoreMLANEBackend(configuration: pairCfg.verifier, preloadedEngine: verifierEngine)
+        )
+        await pair.updateInitialContextPrompt("Using Metal", keyTerms: ["CoreML"])
+        await pair.resetTranscriptionForFocusChange()
+        let hasHangover = await pair.debugHasInFlightHangoverTask()
+        XCTAssertFalse(hasHangover)
+
+        // Synthetic utterance flows through verifier cleanly
+        let collected = LockedTranscripts()
+        let speech = [Float](repeating: 0.05, count: 8_000)
+        await pair.debugProcessUtterance(samples: speech, handler: { event in
+            if case .finalTranscript(let text) = event {
+                collected.append(text)
+            }
+        })
+        XCTAssertEqual(collected.values, ["verified"])
+    }
+}
+
+private final class StubPairWhisperRunner: WhisperANERunnerProtocol, @unchecked Sendable {
+    let outputText: String
+    init(outputText: String) { self.outputText = outputText }
+    func preEncode(samples: [Float]) throws -> PreEncodedWhisperChunk? { nil }
+    func transcribe(samples: [Float], configuration: WhisperCoreMLANEConfiguration) throws -> WhisperANETranscriptionResult {
+        try transcribe(samples: samples, configuration: configuration, decodingOptions: .default)
+    }
+    func transcribe(samples: [Float], configuration: WhisperCoreMLANEConfiguration, decodingOptions: WhisperDecodingOptions) throws -> WhisperANETranscriptionResult {
+        WhisperANETranscriptionResult(
+            text: outputText,
+            variant: configuration.variant,
+            detectedLanguage: "en",
+            audioDurationSeconds: Double(samples.count) / 16_000.0,
+            melMs: 0,
+            encoderMs: 0,
+            decodeMs: 0,
+            totalMs: 1,
+            generatedTokenCount: 1,
+            noSpeechProb: 0.01,
+            firstTokenLogProb: -0.1,
+            minTokenLogProb: -0.1,
+            avgLogProb: -0.1,
+            compressionRatio: 1.0,
+            suppressedAsSilenceOrHallucination: false,
+            suppressionReason: nil,
+            usedBeamRescore: false
+        )
+    }
+}
+
+private final class LockedTranscripts: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [String] = []
+    func append(_ value: String) {
+        lock.lock(); storage.append(value); lock.unlock()
+    }
+    var values: [String] {
+        lock.lock(); defer { lock.unlock() }; return storage
+    }
 }

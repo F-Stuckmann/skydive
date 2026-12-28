@@ -4,17 +4,87 @@ import Compression
 import CoreML
 import Foundation
 
-/// Variant selector for Skydive's native Pure-ANE CoreML Whisper backend (`0% GPU`).
+/// Compute-unit routing preference for Whisper CoreML V2 engines.
+///
+/// Measured on Apple Silicon:
+/// - `pureANE` (`0% GPU`): encoders and decoders both run on `.cpuAndNeuralEngine`.
+/// - `gpuAccelerated`: encoders move to `.cpuAndGPU` (`-162 to -204 ms` per utterance!), while
+///   decoders remain on `.cpuAndNeuralEngine` (strictly faster than GPU and avoids the CoreML
+///   `.all` `.functionName` compilation error on Large-v3 `decode`).
+public enum WhisperComputePreference: String, Codable, Sendable, Equatable {
+    case pureANE = "ane"
+    case gpuAccelerated = "gpu"
+
+    public static let userDefaultsKey = "skydive.whisperGPUAccelerationEnabled"
+
+    public var isGPUAccelerated: Bool { self == .gpuAccelerated }
+
+    public var encoderComputeUnits: MLComputeUnits {
+        switch self {
+        case .pureANE: return .cpuAndNeuralEngine
+        case .gpuAccelerated: return .cpuAndGPU
+        }
+    }
+
+    /// Always `.cpuAndNeuralEngine` (faster than GPU on autoregressive/verify decode and avoids `.all` failure on Large-v3).
+    public var decoderComputeUnits: MLComputeUnits {
+        .cpuAndNeuralEngine
+    }
+
+    public var displayTag: String {
+        switch self {
+        case .pureANE: return "Pure ANE · 0% GPU"
+        case .gpuAccelerated: return "GPU Enc + ANE Dec"
+        }
+    }
+
+    public static func loadPersisted(
+        from defaults: UserDefaults = .standard
+    ) -> WhisperComputePreference {
+        defaults.bool(forKey: userDefaultsKey) ? .gpuAccelerated : .pureANE
+    }
+
+    public static func persist(
+        _ preference: WhisperComputePreference,
+        to defaults: UserDefaults = .standard
+    ) {
+        defaults.set(preference.isGPUAccelerated, forKey: userDefaultsKey)
+    }
+
+    public static func resolve(
+        environment: [String: String],
+        defaultPreference: WhisperComputePreference = .pureANE
+    ) -> WhisperComputePreference {
+        if let raw = environment["SKYDIVE_WHISPER_GPU_ACCEL"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(), !raw.isEmpty
+        {
+            if raw == "1" || raw == "true" || raw == "yes" || raw == "on" || raw == "gpu" {
+                return .gpuAccelerated
+            }
+            if raw == "0" || raw == "false" || raw == "no" || raw == "off" || raw == "ane" {
+                return .pureANE
+            }
+        }
+        return defaultPreference
+    }
+}
+
+/// Variant selector for Skydive's native Pure-ANE CoreML Whisper backend (`0% GPU` by default).
 public enum WhisperCoreMLANEVariant: String, Codable, Sendable, Equatable {
-    /// OpenAI Whisper Large v3 Turbo (809M, 32-layer encoder + 4-layer decoder, 99 languages, 632 MB CoreML ANE).
+    /// OpenAI Whisper Large v3 Turbo (809M, 32-layer encoder + 4-layer decoder, 99 languages, V2 CoreML ANE).
     case largeV3Turbo = "whisper_large_v3_turbo_ane"
-    /// OpenAI Whisper Large v3 Full (1.55B, 32-layer encoder + 32-layer decoder, 99 languages, 948 MB CoreML ANE).
+    /// OpenAI Whisper Large v3 Full (1.55B, 32-layer encoder + 32-layer decoder, 99 languages, V2 CoreML ANE).
     case largeV3 = "whisper_large_v3_ane"
 
     public var displayName: String {
+        displayName(computePreference: .pureANE)
+    }
+
+    public func displayName(computePreference: WhisperComputePreference) -> String {
         switch self {
-        case .largeV3Turbo: return "Whisper Large v3 Turbo Pure ANE (CoreML · 0% GPU · 99 langs)"
-        case .largeV3: return "Whisper Large v3 Pure ANE (CoreML · 0% GPU · 99 langs)"
+        case .largeV3Turbo: return "Whisper Large v3 Turbo V2 (\(computePreference.displayTag) · 99 langs)"
+        case .largeV3: return "Whisper Large v3 V2 (\(computePreference.displayTag) · 99 langs)"
         }
     }
 
@@ -26,7 +96,7 @@ public enum WhisperCoreMLANEVariant: String, Codable, Sendable, Equatable {
     }
 }
 
-/// Configuration for `WhisperCoreMLANEBackend` (native Swift CoreML `.cpuAndNeuralEngine`, zero Python, 0% GPU).
+/// Configuration for `WhisperCoreMLANEBackend` (native Swift CoreML V2, zero Python, `0% GPU` by default).
 public struct WhisperCoreMLANEConfiguration: Sendable, Equatable {
     public let variant: WhisperCoreMLANEVariant
     public let modelDirectory: String
@@ -39,6 +109,9 @@ public struct WhisperCoreMLANEConfiguration: Sendable, Equatable {
     public let compressionRatioThreshold: Double
     public let minSpeechPeakAmplitude: Float
     public let minSpeechRMS: Float
+    public let computePreference: WhisperComputePreference
+    /// Legacy V1 bundles are disabled by default; opt in explicitly via `SKYDIVE_ALLOW_LEGACY_WHISPER_V1=1`.
+    public let allowLegacyV1: Bool
 
     public init(
         variant: WhisperCoreMLANEVariant = .largeV3Turbo,
@@ -50,7 +123,9 @@ public struct WhisperCoreMLANEConfiguration: Sendable, Equatable {
         logProbThreshold: Float = -1.0,
         compressionRatioThreshold: Double = 2.2,
         minSpeechPeakAmplitude: Float = 0.008,
-        minSpeechRMS: Float = 0.0018
+        minSpeechRMS: Float = 0.0018,
+        computePreference: WhisperComputePreference = .pureANE,
+        allowLegacyV1: Bool = false
     ) {
         self.variant = variant
         self.modelDirectory = modelDirectory
@@ -62,6 +137,8 @@ public struct WhisperCoreMLANEConfiguration: Sendable, Equatable {
         self.compressionRatioThreshold = compressionRatioThreshold
         self.minSpeechPeakAmplitude = minSpeechPeakAmplitude
         self.minSpeechRMS = minSpeechRMS
+        self.computePreference = computePreference
+        self.allowLegacyV1 = allowLegacyV1
     }
 
     public var melModelURL: URL { URL(fileURLWithPath: modelDirectory).appendingPathComponent("MelSpectrogram.mlmodelc") }
@@ -72,6 +149,7 @@ public struct WhisperCoreMLANEConfiguration: Sendable, Equatable {
     public var decoderV2ModelURL: URL { URL(fileURLWithPath: modelDirectory).appendingPathComponent("TextDecoder_v2.mlmodelc") }
     public var tokenEmbeddingsURL: URL { URL(fileURLWithPath: modelDirectory).appendingPathComponent("decoder_token_embeddings.bin") }
     public var posEmbeddingsURL: URL { URL(fileURLWithPath: modelDirectory).appendingPathComponent("decoder_pos_embeddings.bin") }
+    public var v2ConfigURL: URL { URL(fileURLWithPath: modelDirectory).appendingPathComponent("v2_config.json") }
     public var tokenizerURL: URL { URL(fileURLWithPath: modelDirectory).appendingPathComponent("tokenizer.json") }
     public var generationConfigURL: URL { URL(fileURLWithPath: modelDirectory).appendingPathComponent("generation_config.json") }
 
@@ -92,8 +170,7 @@ public struct WhisperCoreMLANEConfiguration: Sendable, Equatable {
             && fm.fileExists(atPath: tokenizerURL.path)
     }
 
-    public var hasRequiredArtifacts: Bool {
-        if hasV2ComputeBoundArtifacts { return true }
+    public var hasLegacyV1Artifacts: Bool {
         let fm = FileManager.default
         return fm.fileExists(atPath: melModelURL.path)
             && fm.fileExists(atPath: encoderModelURL.path)
@@ -101,8 +178,14 @@ public struct WhisperCoreMLANEConfiguration: Sendable, Equatable {
             && fm.fileExists(atPath: tokenizerURL.path)
     }
 
+    public var hasRequiredArtifacts: Bool {
+        if hasV2ComputeBoundArtifacts { return true }
+        return allowLegacyV1 && hasLegacyV1Artifacts
+    }
+
     public static func fromEnvironment(
-        _ env: [String: String] = ProcessInfo.processInfo.environment
+        _ env: [String: String] = ProcessInfo.processInfo.environment,
+        defaultComputePreference: WhisperComputePreference = .pureANE
     ) -> WhisperCoreMLANEConfiguration? {
         let rawEngine = env["SKYDIVE_STT_ENGINE"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         if rawEngine == "apple" || rawEngine == "speechanalyzer"
@@ -118,9 +201,24 @@ public struct WhisperCoreMLANEConfiguration: Sendable, Equatable {
             }
             return "auto"
         }()
+        let computePref = WhisperComputePreference.resolve(
+            environment: env,
+            defaultPreference: defaultComputePreference
+        )
+        let allowLegacy = env["SKYDIVE_ALLOW_LEGACY_WHISPER_V1"] == "1"
 
-        let requestedLargeV3 = rawEngine == "whisper_large_v3_ane" || rawEngine == "whisper_v3_ane" || rawEngine == "whisper_large"
-        let requestedTurbo = rawEngine == "whisper_ane" || rawEngine == "whisper_turbo_ane" || rawEngine == "whisper_large_v3_turbo_ane" || rawEngine == "whisper"
+        let requestedSpecPair = rawEngine == "whisper_spec"
+            || rawEngine == "whisper_large_v2_spec"
+            || rawEngine == "whisper_spec_pair"
+            || rawEngine == "large_v2_spec_hangover"
+        let requestedLargeV3 = rawEngine == "whisper_large_v3_ane"
+            || rawEngine == "whisper_v3_ane"
+            || rawEngine == "whisper_large"
+            || requestedSpecPair
+        let requestedTurbo = rawEngine == "whisper_ane"
+            || rawEngine == "whisper_turbo_ane"
+            || rawEngine == "whisper_large_v3_turbo_ane"
+            || rawEngine == "whisper"
 
         if !explicitDir.isEmpty {
             let inferredVariant: WhisperCoreMLANEVariant = (requestedLargeV3 || (!requestedTurbo && !explicitDir.lowercased().contains("turbo")))
@@ -129,25 +227,47 @@ public struct WhisperCoreMLANEConfiguration: Sendable, Equatable {
             let cfg = WhisperCoreMLANEConfiguration(
                 variant: inferredVariant,
                 modelDirectory: explicitDir,
-                language: language
+                language: language,
+                computePreference: computePref,
+                allowLegacyV1: allowLegacy
             )
             return cfg.hasRequiredArtifacts ? cfg : nil
         }
 
-        let turboPath = Qwen3ASRConfiguration.resolveDefaultPath(WhisperCoreMLANEVariant.largeV3Turbo.defaultRelativeDirectory, environment: env)
-        let largePath = Qwen3ASRConfiguration.resolveDefaultPath(WhisperCoreMLANEVariant.largeV3.defaultRelativeDirectory, environment: env)
+        let turboResolved = SkydiveArtifactPaths.resolveModelArtifactWithSource(
+            modelRelativeSubpath: "whisper-large-v3-turbo-ane",
+            legacyRelativePath: WhisperCoreMLANEVariant.largeV3Turbo.defaultRelativeDirectory,
+            environment: env
+        )
+        let largeResolved = SkydiveArtifactPaths.resolveModelArtifactWithSource(
+            modelRelativeSubpath: "whisper-large-v3-ane",
+            legacyRelativePath: WhisperCoreMLANEVariant.largeV3.defaultRelativeDirectory,
+            environment: env
+        )
 
-        let turboCfg = WhisperCoreMLANEConfiguration(variant: .largeV3Turbo, modelDirectory: turboPath, language: language)
-        let largeCfg = WhisperCoreMLANEConfiguration(variant: .largeV3, modelDirectory: largePath, language: language)
+        let turboCfg = WhisperCoreMLANEConfiguration(
+            variant: .largeV3Turbo,
+            modelDirectory: turboResolved.path,
+            language: language,
+            computePreference: computePref,
+            allowLegacyV1: allowLegacy
+        )
+        let largeCfg = WhisperCoreMLANEConfiguration(
+            variant: .largeV3,
+            modelDirectory: largeResolved.path,
+            language: language,
+            computePreference: computePref,
+            allowLegacyV1: allowLegacy
+        )
 
-        if requestedLargeV3 {
-            if largeCfg.hasRequiredArtifacts { return largeCfg }
-            if turboCfg.hasRequiredArtifacts { return turboCfg }
+        if requestedLargeV3 || rawEngine.isEmpty {
+            if largeResolved.source != .missing && largeCfg.hasRequiredArtifacts { return largeCfg }
+            if turboResolved.source != .missing && turboCfg.hasRequiredArtifacts { return turboCfg }
             return nil
         }
-        if requestedTurbo || rawEngine.isEmpty {
-            if turboCfg.hasRequiredArtifacts { return turboCfg }
-            if largeCfg.hasRequiredArtifacts { return largeCfg }
+        if requestedTurbo {
+            if turboResolved.source != .missing && turboCfg.hasRequiredArtifacts { return turboCfg }
+            if largeResolved.source != .missing && largeCfg.hasRequiredArtifacts { return largeCfg }
             return nil
         }
         return nil
@@ -1396,12 +1516,15 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
         self.stackedState = parsedStackedState
         self.verifyT = parsedVerifyT
 
+        let encUnits = configuration.computePreference.encoderComputeUnits
+        let decUnits = configuration.computePreference.decoderComputeUnits
+
         let melCfg = MLModelConfiguration()
-        melCfg.computeUnits = .cpuAndNeuralEngine
+        melCfg.computeUnits = encUnits
         self.melModel = try MLModel(contentsOf: configuration.melModelURL, configuration: melCfg)
 
         let encCfg = MLModelConfiguration()
-        encCfg.computeUnits = .cpuAndNeuralEngine
+        encCfg.computeUnits = encUnits
         if configuration.hasFastSplitEncoderCrossKV {
             self.encoderModel = try MLModel(contentsOf: configuration.encoderModelURL, configuration: encCfg)
             self.crossKVModel = try MLModel(contentsOf: configuration.crossKVV2ModelURL, configuration: encCfg)
@@ -1411,12 +1534,12 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
         }
 
         let preCfg = MLModelConfiguration()
-        preCfg.computeUnits = .cpuAndNeuralEngine
+        preCfg.computeUnits = decUnits
         preCfg.functionName = "prefill"
         self.prefillModel = try MLModel(contentsOf: configuration.decoderV2ModelURL, configuration: preCfg)
 
         let decCfg = MLModelConfiguration()
-        decCfg.computeUnits = .cpuAndNeuralEngine
+        decCfg.computeUnits = decUnits
         decCfg.functionName = "decode"
         self.decodeModel = try MLModel(contentsOf: configuration.decoderV2ModelURL, configuration: decCfg)
         self.state = self.decodeModel.makeState()
@@ -1424,7 +1547,7 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
 
         if parsedVerifyT > 1 {
             let verCfg = MLModelConfiguration()
-            verCfg.computeUnits = .cpuAndNeuralEngine
+            verCfg.computeUnits = decUnits
             verCfg.functionName = "verify"
             self.verifyModel = try? MLModel(contentsOf: configuration.decoderV2ModelURL, configuration: verCfg)
         } else {
@@ -3417,7 +3540,7 @@ private struct PendingWhisperUtterance: Sendable {
     let handler: @Sendable (SpeechInputEvent) -> Void
 }
 
-private final class WhisperAudioFrameSink: @unchecked Sendable {
+internal final class WhisperAudioFrameSink: @unchecked Sendable {
     private let lock = NSLock()
     private let captureBuffer: LosslessAudioCaptureRingBuffer
     private var epoch: UInt64 = 0
@@ -3469,7 +3592,7 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
 
     public nonisolated var offlineModelID: String { configuration.variant.rawValue }
     public nonisolated var offlineModelFamily: String { "whisper" }
-    public nonisolated var offlineDisplayName: String { configuration.variant.displayName }
+    public nonisolated var offlineDisplayName: String { configuration.variant.displayName(computePreference: configuration.computePreference) }
     public nonisolated var isOfflineTranscriptionAvailable: Bool { configuration.hasRequiredArtifacts }
 
     private let captureBuffer: LosslessAudioCaptureRingBuffer
@@ -3498,7 +3621,7 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
 
     public init(configuration: WhisperCoreMLANEConfiguration) {
         self.configuration = configuration
-        self.backendName = configuration.variant.displayName
+        self.backendName = configuration.variant.displayName(computePreference: configuration.computePreference)
         let ring = LosslessAudioCaptureRingBuffer(maxDurationSeconds: 60.0, maxQueuedUtterances: 8)
         self.captureBuffer = ring
         self.frameSink = WhisperAudioFrameSink(captureBuffer: ring)
@@ -3509,7 +3632,7 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
         preloadedEngine: any WhisperANERunnerProtocol
     ) {
         self.configuration = configuration
-        self.backendName = configuration.variant.displayName
+        self.backendName = configuration.variant.displayName(computePreference: configuration.computePreference)
         let ring = LosslessAudioCaptureRingBuffer(maxDurationSeconds: 60.0, maxQueuedUtterances: 8)
         self.captureBuffer = ring
         self.frameSink = WhisperAudioFrameSink(captureBuffer: ring)
@@ -3517,18 +3640,21 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
     }
 
     public static func checkStaticStatus(
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        defaultComputePreference: WhisperComputePreference = .pureANE
     ) -> SpeechBackendStatus? {
-        guard let cfg = WhisperCoreMLANEConfiguration.fromEnvironment(environment),
-              cfg.hasRequiredArtifacts
+        guard let cfg = WhisperCoreMLANEConfiguration.fromEnvironment(
+            environment,
+            defaultComputePreference: defaultComputePreference
+        ), cfg.hasRequiredArtifacts
         else {
             return nil
         }
         return SpeechBackendStatus(
-            name: cfg.variant.displayName,
+            name: cfg.variant.displayName(computePreference: cfg.computePreference),
             isAvailable: true,
             isLocal: true,
-            detail: "CoreML ANE MelSpectrogram + AudioEncoder + TextDecoder (0% GPU, lang=\(cfg.language), context-free + native anti-hallucination guard)"
+            detail: "CoreML V2 MelSpectrogram + AudioEncoder + TextDecoder (\(cfg.computePreference.displayTag), lang=\(cfg.language), anti-hallucination guard)"
         )
     }
 
@@ -3553,7 +3679,10 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
             if cfg.hasV2ComputeBoundArtifacts {
                 return try WhisperCoreMLANEV2Engine(configuration: cfg)
             }
-            return try WhisperCoreMLANEEngine(configuration: cfg)
+            if cfg.allowLegacyV1 && cfg.hasLegacyV1Artifacts {
+                return try WhisperCoreMLANEEngine(configuration: cfg)
+            }
+            throw WhisperCoreMLANEError.missingArtifacts(cfg.modelDirectory)
         }
         warmUpTask = task
         return task

@@ -93,6 +93,7 @@ public struct SkydiveStateSnapshot: Sendable, Equatable {
     public var customVocabularyTerms: [String]
     public var activeWindowContextSummary: String
     public var windowContextMaxCharacters: Int
+    public var whisperGPUAccelerationEnabled: Bool
 
     public init(
         mode: InteractionMode = .guidedHotkey,
@@ -123,7 +124,8 @@ public struct SkydiveStateSnapshot: Sendable, Equatable {
         hasFlaggableRecentTranscription: Bool = false,
         customVocabularyTerms: [String] = [],
         activeWindowContextSummary: String = "",
-        windowContextMaxCharacters: Int = WindowContextBudget.defaultMaxCharacters
+        windowContextMaxCharacters: Int = WindowContextBudget.defaultMaxCharacters,
+        whisperGPUAccelerationEnabled: Bool = false
     ) {
         self.mode = mode
         self.deliveryMode = deliveryMode
@@ -154,6 +156,7 @@ public struct SkydiveStateSnapshot: Sendable, Equatable {
         self.customVocabularyTerms = customVocabularyTerms
         self.activeWindowContextSummary = activeWindowContextSummary
         self.windowContextMaxCharacters = WindowContextBudget.clamp(windowContextMaxCharacters)
+        self.whisperGPUAccelerationEnabled = whisperGPUAccelerationEnabled
     }
 
     /// True whenever Skydive has an active dictation/insertion operation that bare `Escape`
@@ -397,6 +400,7 @@ public final class SkydiveOrchestrator {
         initialDeliveryMode: DictationDeliveryMode = .agentAndDictation,
         initialSpeechRefinementEnabled: Bool = true,
         initialWindowContextMaxCharacters: Int = WindowContextBudget.defaultMaxCharacters,
+        initialWhisperGPUAccelerationEnabled: Bool = false,
         nowProvider: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.backend = backend
@@ -460,7 +464,8 @@ public final class SkydiveOrchestrator {
             activeSpeechBackendName: speechInput.backendName,
             evalDatasetDirectoryPath: resolvedBenchmarksDir.path,
             customVocabularyTerms: initialGlossary,
-            windowContextMaxCharacters: initialWindowContextMaxCharacters
+            windowContextMaxCharacters: initialWindowContextMaxCharacters,
+            whisperGPUAccelerationEnabled: initialWhisperGPUAccelerationEnabled
         )
     }
 
@@ -470,7 +475,11 @@ public final class SkydiveOrchestrator {
     ) -> SkydiveOrchestrator {
         let env = ProcessInfo.processInfo.environment
         let compositeBackend = CompositeStochasticBackend.makeDefaultMacOSStack(environment: env)
-        let aneSpeech = SpeechInputBackendFactory.makeDefault(environment: env)
+        let whisperComputePref = WhisperComputePreference.loadPersisted()
+        let aneSpeech = SpeechInputBackendFactory.makeDefault(
+            environment: env,
+            computePreference: whisperComputePref
+        )
         let speechOut: any SpeechOutputBackend = LocalHTTPNeuralTTSBackend.makeFromEnvironment(env)
         let recorder = InteractionFlightRecorder()
         let benchmarksDir = FlaggedLogPromoter.defaultBenchmarksDirectory(
@@ -506,7 +515,8 @@ public final class SkydiveOrchestrator {
             benchmarksDirectory: benchmarksDir,
             initialDeliveryMode: initialDeliveryMode,
             initialSpeechRefinementEnabled: initialSpeechRefinementEnabled,
-            initialWindowContextMaxCharacters: initialContextChars
+            initialWindowContextMaxCharacters: initialContextChars,
+            initialWhisperGPUAccelerationEnabled: whisperComputePref.isGPUAccelerated
         )
     }
 
@@ -515,6 +525,25 @@ public final class SkydiveOrchestrator {
         state.deliveryMode = newMode
         state.lastOverlayMessage = "Mode: \(newMode.displayName)"
         SkydiveRuntimeLogger.shared.info("orchestrator", "deliveryMode -> \(newMode.rawValue)")
+    }
+
+    public func setWhisperGPUAccelerationEnabled(
+        _ enabled: Bool,
+        persistTo defaults: UserDefaults? = .standard
+    ) {
+        let pref: WhisperComputePreference = enabled ? .gpuAccelerated : .pureANE
+        state.whisperGPUAccelerationEnabled = enabled
+        if let defaults {
+            WhisperComputePreference.persist(pref, to: defaults)
+        }
+        state.lastOverlayMessage = enabled
+            ? "Whisper GPU encoder acceleration enabled (lowest latency)"
+            : "Whisper pure ANE mode enabled (0% GPU)"
+        SkydiveRuntimeLogger.shared.info("orchestrator", "whisperGPUAccelerationEnabled -> \(enabled)")
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await self.reloadDefaultBackends()
+        }
     }
 
     public func setWindowContextMaxCharacters(
@@ -903,7 +932,8 @@ public final class SkydiveOrchestrator {
     }
 
     public func probeStackHealth() async -> (sttLabel: String, llmLabel: String) {
-        let sttStatus = SpeechInputBackendFactory.checkDefaultStatus()
+        let computePref: WhisperComputePreference = state.whisperGPUAccelerationEnabled ? .gpuAccelerated : .pureANE
+        let sttStatus = SpeechInputBackendFactory.checkDefaultStatus(computePreference: computePref)
         let sttLabel = sttStatus.isAvailable ? sttStatus.name : "ANE STT unavailable"
 
         let llmHealth = await backend.checkHealth()
@@ -930,8 +960,12 @@ public final class SkydiveOrchestrator {
             return await probeStackHealth()
         }
 
+        let computePref: WhisperComputePreference = state.whisperGPUAccelerationEnabled ? .gpuAccelerated : .pureANE
         let compositeBackend = CompositeStochasticBackend.makeDefaultMacOSStack(environment: environment)
-        let newSpeech = SpeechInputBackendFactory.makeDefault(environment: environment)
+        let newSpeech = SpeechInputBackendFactory.makeDefault(
+            environment: environment,
+            computePreference: computePref
+        )
         let contextBackend: any StochasticModelBackend
         if let ctxCfg = MetalDecodeBackendConfiguration.forContextSummarizer(environment: environment) {
             contextBackend = MetalDirectDecodeBackend(configuration: ctxCfg)
@@ -952,6 +986,7 @@ public final class SkydiveOrchestrator {
             ocrContextProvider: windowOCRContextProvider,
             maxRawCharacters: state.windowContextMaxCharacters
         )
+        self.backgroundPrewarmTask = nil
         prewarmSpeechBackend()
         let health = await probeStackHealth()
         SkydiveRuntimeLogger.shared.info(

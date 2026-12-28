@@ -1302,15 +1302,15 @@ public extension OfflineCapableSpeechInputBackend {
 }
 
 /// Canonical factory selecting Skydive's highest-performance local speech-to-text backend:
-/// 1. `WhisperCoreMLANEBackend` (`0% GPU`, 99 languages, glossary prompting, triple anti-hallucination guard)
-///    when selected via `SKYDIVE_STT_ENGINE=whisper_ane|whisper_large_v3_turbo_ane|whisper_large_v3_ane`
-///    (or as default when Whisper CoreML ANE artifacts exist and `SKYDIVE_STT_ENGINE` is unset)
-/// 2. `Qwen3-ASR-1.7B Pure ANE` (`0% GPU`, fused NCHW `1x1 conv` `PARTS=2`, `50+ tok/s`, `>=95%` ANE roofline)
-///    or `Qwen3-ASR-1.7B Hybrid` (`SKYDIVE_STT_ENGINE=qwen3_hybrid`)
-/// 3. Native macOS `AppleSpeechAnalyzerBackend` (`0% GPU`) fallback (or when `SKYDIVE_STT_ENGINE=apple`)
+/// 1. `WhisperSpeculativePairBackend` (`large_v2_spec_hangover`: Turbo V2 draft + Large-v3 V2 lossless
+///    verify + parallel VAD-hangover pre-encode, `0% GPU` by default or GPU Encoder + ANE Decoder)
+/// 2. Single `WhisperCoreMLANEBackend` V2 (Large-v3 V2 or Turbo V2 fallback / explicit override)
+/// 3. `Qwen3-ASR-1.7B Pure ANE` (`SKYDIVE_STT_ENGINE=qwen3_ane|qwen3_hybrid`)
+/// 4. Native macOS `AppleSpeechAnalyzerBackend` (`0% GPU`) fallback (or `SKYDIVE_STT_ENGINE=apple`)
 public enum SpeechInputBackendFactory {
     public static func makeDefault(
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        computePreference: WhisperComputePreference = .pureANE
     ) -> any SpeechInputBackend {
         let rawPref = environment["SKYDIVE_STT_ENGINE"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1319,19 +1319,22 @@ public enum SpeechInputBackendFactory {
         if rawPref == "apple" || rawPref == "speechanalyzer" {
             return AppleSpeechAnalyzerBackend()
         }
-        if rawPref.hasPrefix("whisper") {
-            if let whisperCfg = WhisperCoreMLANEConfiguration.fromEnvironment(environment) {
-                return WhisperCoreMLANEBackend(configuration: whisperCfg)
-            }
-        }
         if rawPref.hasPrefix("qwen3") {
             if let qwenCfg = Qwen3ASRConfiguration.fromEnvironment(environment) {
                 return Qwen3ASRHybridBackend(configuration: qwenCfg)
             }
         }
-        // Canonical default: Whisper Large v3 Turbo Pure ANE (0% GPU, 99 languages, zero context leakage)
-        // when staged locally, falling back seamlessly to Qwen3-ASR Pure ANE and Apple SpeechAnalyzer.
-        if let whisperCfg = WhisperCoreMLANEConfiguration.fromEnvironment(environment) {
+        // Canonical default: Whisper Large v3 + Turbo V2 speculative pair (large_v2_spec_hangover)
+        if let pairCfg = WhisperSpeculativePairConfiguration.fromEnvironment(
+            environment,
+            defaultComputePreference: computePreference
+        ) {
+            return WhisperSpeculativePairBackend(configuration: pairCfg)
+        }
+        if let whisperCfg = WhisperCoreMLANEConfiguration.fromEnvironment(
+            environment,
+            defaultComputePreference: computePreference
+        ) {
             return WhisperCoreMLANEBackend(configuration: whisperCfg)
         }
         if let qwenCfg = Qwen3ASRConfiguration.fromEnvironment(environment) {
@@ -1398,7 +1401,8 @@ public enum SpeechInputBackendFactory {
     }
 
     public static func checkDefaultStatus(
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        computePreference: WhisperComputePreference = .pureANE
     ) -> SpeechBackendStatus {
         let rawPref = environment["SKYDIVE_STT_ENGINE"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1407,17 +1411,21 @@ public enum SpeechInputBackendFactory {
         if rawPref == "apple" || rawPref == "speechanalyzer" {
             return AppleSpeechAnalyzerBackend.checkStaticStatus()
         }
-        if rawPref.hasPrefix("whisper"),
-           let whisperStatus = WhisperCoreMLANEBackend.checkStaticStatus(environment: environment)
-        {
-            return whisperStatus
-        }
         if rawPref.hasPrefix("qwen3"),
            let qwenStatus = Qwen3ASRHybridBackend.checkStaticStatus(environment: environment)
         {
             return qwenStatus
         }
-        if let whisperStatus = WhisperCoreMLANEBackend.checkStaticStatus(environment: environment) {
+        if let pairStatus = WhisperSpeculativePairBackend.checkStaticStatus(
+            environment: environment,
+            defaultComputePreference: computePreference
+        ) {
+            return pairStatus
+        }
+        if let whisperStatus = WhisperCoreMLANEBackend.checkStaticStatus(
+            environment: environment,
+            defaultComputePreference: computePreference
+        ) {
             return whisperStatus
         }
         if let qwenStatus = Qwen3ASRHybridBackend.checkStaticStatus(environment: environment) {

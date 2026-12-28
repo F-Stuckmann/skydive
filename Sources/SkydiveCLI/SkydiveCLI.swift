@@ -2367,12 +2367,14 @@ struct SkydiveCLI {
             macqStderr("ERROR: Whisper Large v3 Turbo V2 artifacts missing.")
             exit(1)
         }
+        let computePref = WhisperComputePreference.resolve(environment: ProcessInfo.processInfo.environment)
         let turboCfg = WhisperCoreMLANEConfiguration(
             variant: .largeV3Turbo,
             modelDirectory: turboBase.modelDirectory,
             language: "en",
             maxTokens: turboBase.maxTokens,
-            maxPromptTokens: maxPromptTokens
+            maxPromptTokens: maxPromptTokens,
+            computePreference: computePref
         )
 
         var largeEnv = ProcessInfo.processInfo.environment
@@ -2387,7 +2389,8 @@ struct SkydiveCLI {
             modelDirectory: largeBase.modelDirectory,
             language: "en",
             maxTokens: largeBase.maxTokens,
-            maxPromptTokens: maxPromptTokens
+            maxPromptTokens: maxPromptTokens,
+            computePreference: computePref
         )
 
         macqStderr("[macq:phase] ane")
@@ -3406,12 +3409,16 @@ struct SkydiveCLI {
                     if idx + 1 < rest.count {
                         let raw = rest[idx + 1].lowercased()
                         idx += 1
-                        if raw == "whisper" || raw == DefaultModelID.whisperLargeV3TurboANE.rawValue {
+                        if raw == "whisper-turbo" || raw == DefaultModelID.whisperLargeV3TurboANE.rawValue {
                             selectedModel = .whisperLargeV3TurboANE
+                        } else if raw == "whisper-large" || raw == DefaultModelID.whisperLargeV3ANE.rawValue {
+                            selectedModel = .whisperLargeV3ANE
+                        } else if raw == "whisper" {
+                            selectedModel = nil
                         } else if raw == "llm" || raw == "qwen" || raw == "qwen3" || raw == DefaultModelID.qwen3Instruct1_7BQ4.rawValue {
                             selectedModel = .qwen3Instruct1_7BQ4
                         } else {
-                            fputs("Unknown model '\(raw)'. Expected: whisper | llm\n", stderr)
+                            fputs("Unknown model '\(raw)'. Expected: whisper-turbo | whisper-large | whisper | llm\n", stderr)
                             exit(1)
                         }
                     }
@@ -3441,7 +3448,7 @@ struct SkydiveCLI {
             }
 
         default:
-            fputs("Usage: skydive models <status|download [--default|--model whisper|llm] [--force]>\n", stderr)
+            fputs("Usage: skydive models <status|download [--default|--model whisper-turbo|whisper-large|whisper|llm] [--force]>\n", stderr)
             exit(1)
         }
     }

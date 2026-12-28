@@ -93,7 +93,7 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
         try FileManager.default.createDirectory(at: whisperDir, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: llmDir, withIntermediateDirectories: true)
 
-        for rel in DefaultModelDescriptor.whisperLargeV3TurboANE.requiredRelativeFiles {
+        for rel in DefaultModelDescriptor.whisperLargeV3TurboANE.requiredRelativeFiles + ["AudioEncoder.mlmodelc", "CrossKVProjector_v2.mlmodelc"] {
             let itemURL = whisperDir.appendingPathComponent(rel)
             if rel.hasSuffix(".mlmodelc") {
                 try FileManager.default.createDirectory(at: itemURL, withIntermediateDirectories: true)
@@ -125,7 +125,9 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
         )
         XCTAssertEqual(resolvedTok, llmTok.path)
 
-        let whisperCfg = WhisperCoreMLANEConfiguration.fromEnvironment(env)
+        let whisperCfg = WhisperCoreMLANEConfiguration.fromEnvironment(
+            ["SKYDIVE_MODELS_DIR": modelsDir.path, "SKYDIVE_STT_ENGINE": "whisper_turbo_ane"]
+        )
         XCTAssertEqual(whisperCfg?.modelDirectory, whisperDir.path)
 
         // Bundled helper resolution inside a synthetic .app
@@ -251,7 +253,6 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
 
         let modelsDir = dir.appendingPathComponent("models", isDirectory: true)
         let fakeRepoRoot = dir.appendingPathComponent("no-repo", isDirectory: true)
-        let env = ["SKYDIVE_MODELS_DIR": modelsDir.path, "SKYDIVE_REPO_ROOT": fakeRepoRoot.path]
 
         let layout = Qwen3Q4ModelLayout(hiddenSize: 64, intermediateSize: 64, numLayers: 1, vocabSize: 4, groupSize: 64)
         let sfURL = dir.appendingPathComponent("fixture.safetensors")
@@ -261,11 +262,25 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
 
         let fileA = Data("mel".utf8)
         let fileAHash = SHA256.hash(data: fileA).map { String(format: "%02x", $0) }.joined()
-        let whisperTreeJSON = """
+        let whisperTurboTreeJSON = """
         [
-          {"type":"file","path":"openai_whisper-large-v3-v20240930_turbo_632MB/MelSpectrogram.mlmodelc/model.mil","size":3,"lfs":{"oid":"\(fileAHash)"}},
-          {"type":"file","path":"openai_whisper-large-v3-v20240930_turbo_632MB/AudioEncoder.mlmodelc/model.mil","size":3},
-          {"type":"file","path":"openai_whisper-large-v3-v20240930_turbo_632MB/TextDecoder.mlmodelc/model.mil","size":3}
+          {"type":"file","path":"whisper-large-v3-turbo-ane/MelSpectrogram.mlmodelc/model.mil","size":3,"lfs":{"oid":"\(fileAHash)"}},
+          {"type":"file","path":"whisper-large-v3-turbo-ane/AudioEncoder.mlmodelc/model.mil","size":3},
+          {"type":"file","path":"whisper-large-v3-turbo-ane/CrossKVProjector_v2.mlmodelc/model.mil","size":3},
+          {"type":"file","path":"whisper-large-v3-turbo-ane/TextDecoder_v2.mlmodelc/model.mil","size":3},
+          {"type":"file","path":"whisper-large-v3-turbo-ane/decoder_token_embeddings.bin","size":4},
+          {"type":"file","path":"whisper-large-v3-turbo-ane/decoder_pos_embeddings.bin","size":4},
+          {"type":"file","path":"whisper-large-v3-turbo-ane/v2_config.json","size":2}
+        ]
+        """
+        let whisperLargeTreeJSON = """
+        [
+          {"type":"file","path":"whisper-large-v3-ane/MelSpectrogram.mlmodelc/model.mil","size":3,"lfs":{"oid":"\(fileAHash)"}},
+          {"type":"file","path":"whisper-large-v3-ane/AudioEncoder_v2.mlmodelc/model.mil","size":3},
+          {"type":"file","path":"whisper-large-v3-ane/TextDecoder_v2.mlmodelc/model.mil","size":3},
+          {"type":"file","path":"whisper-large-v3-ane/decoder_token_embeddings.bin","size":4},
+          {"type":"file","path":"whisper-large-v3-ane/decoder_pos_embeddings.bin","size":4},
+          {"type":"file","path":"whisper-large-v3-ane/v2_config.json","size":2}
         ]
         """
         let qwenTreeJSON = """
@@ -274,15 +289,27 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
         ]
         """
 
+        let envWithHF = [
+            "SKYDIVE_MODELS_DIR": modelsDir.path,
+            "SKYDIVE_REPO_ROOT": fakeRepoRoot.path,
+            "SKYDIVE_WHISPER_V2_HF_REPO": "example/skydive-whisper-v2",
+        ]
+
         let transport = MockModelDownloadTransport(
             jsonResponses: [
-                "whisperkit-coreml/tree": (Data(whisperTreeJSON.utf8), 200),
+                "skydive-whisper-v2/tree/main/whisper-large-v3-turbo-ane": (Data(whisperTurboTreeJSON.utf8), 200),
+                "skydive-whisper-v2/tree/main/whisper-large-v3-ane": (Data(whisperLargeTreeJSON.utf8), 200),
                 "Qwen3-1.7B-4bit/tree": (Data(qwenTreeJSON.utf8), 200),
             ],
             fileResponses: [
                 "MelSpectrogram.mlmodelc/model.mil": fileA,
                 "AudioEncoder.mlmodelc/model.mil": Data("enc".utf8),
-                "TextDecoder.mlmodelc/model.mil": Data("dec".utf8),
+                "AudioEncoder_v2.mlmodelc/model.mil": Data("enc2".utf8),
+                "CrossKVProjector_v2.mlmodelc/model.mil": Data("ckv".utf8),
+                "TextDecoder_v2.mlmodelc/model.mil": Data("dec2".utf8),
+                "decoder_token_embeddings.bin": Data([1, 2, 3, 4]),
+                "decoder_pos_embeddings.bin": Data([1, 2, 3, 4]),
+                "v2_config.json": Data("{}".utf8),
                 "whisper-large-v3-turbo/resolve/main/tokenizer.json": Data("{}".utf8),
                 "Qwen3-1.7B-4bit/resolve/main/tokenizer.json": Data("{}".utf8),
                 "Qwen3-1.7B-4bit/resolve/main/model.safetensors": sfData,
@@ -290,7 +317,7 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
             ]
         )
 
-        let manager = SkydiveModelManager(transport: transport, environment: env, llmLayout: layout)
+        let manager = SkydiveModelManager(transport: transport, environment: envWithHF, llmLayout: layout)
         let whisperProgress = ProgressRecorder()
         let whisperStatus = try await manager.downloadModel(.whisperLargeV3TurboANE, force: true) { p in
             whisperProgress.record(p.fractionCompleted)
@@ -298,6 +325,10 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
         XCTAssertTrue(whisperStatus.isInstalled)
         XCTAssertEqual(whisperStatus.resolvedSource, .userModelsStore)
         XCTAssertEqual(whisperProgress.last, 1.0)
+
+        let largeStatus = try await manager.downloadModel(.whisperLargeV3ANE, force: true)
+        XCTAssertTrue(largeStatus.isInstalled)
+        XCTAssertEqual(largeStatus.resolvedSource, .userModelsStore)
 
         let llmStatus = try await manager.downloadModel(.qwen3Instruct1_7BQ4, force: true)
         XCTAssertTrue(llmStatus.isInstalled)
@@ -319,15 +350,15 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
         // Checksum mismatch aborts & leaves no staging dirs behind
         let badTransport = MockModelDownloadTransport(
             jsonResponses: [
-                "whisperkit-coreml/tree": (Data("""
-                [{"type":"file","path":"openai_whisper-large-v3-v20240930_turbo_632MB/MelSpectrogram.mlmodelc/model.mil","size":3,"lfs":{"oid":"0000000000000000000000000000000000000000000000000000000000000000"}}]
+                "skydive-whisper-v2/tree/main/whisper-large-v3-turbo-ane": (Data("""
+                [{"type":"file","path":"whisper-large-v3-turbo-ane/MelSpectrogram.mlmodelc/model.mil","size":3,"lfs":{"oid":"0000000000000000000000000000000000000000000000000000000000000000"}}]
                 """.utf8), 200),
             ],
             fileResponses: [
                 "MelSpectrogram.mlmodelc/model.mil": Data("abc".utf8),
             ]
         )
-        let badManager = SkydiveModelManager(transport: badTransport, environment: env, llmLayout: layout)
+        let badManager = SkydiveModelManager(transport: badTransport, environment: envWithHF, llmLayout: layout)
         do {
             _ = try await badManager.downloadModel(.whisperLargeV3TurboANE, force: true)
             XCTFail("Expected checksum mismatch")
@@ -354,6 +385,20 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
             resolvedSource: .userModelsStore,
             missingFiles: []
         )
+        let missingLarge = ModelArtifactStatus(
+            descriptor: .whisperLargeV3ANE,
+            isInstalled: false,
+            installedDirectoryPath: nil,
+            resolvedSource: .missing,
+            missingFiles: ["TextDecoder_v2.mlmodelc"]
+        )
+        let installedLarge = ModelArtifactStatus(
+            descriptor: .whisperLargeV3ANE,
+            isInstalled: true,
+            installedDirectoryPath: "/models/whisper-large",
+            resolvedSource: .userModelsStore,
+            missingFiles: []
+        )
         let missingLLM = ModelArtifactStatus(
             descriptor: .qwen3Instruct1_7BQ4,
             isInstalled: false,
@@ -370,29 +415,29 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
         )
 
         // All missing, not suppressed
-        XCTAssertTrue(StartupModelPromptPolicy.shouldPresentPrompt(statuses: [missingWhisper, missingLLM], userSuppressed: false))
+        XCTAssertTrue(StartupModelPromptPolicy.shouldPresentPrompt(statuses: [missingWhisper, missingLarge, missingLLM], userSuppressed: false))
         XCTAssertEqual(
-            StartupModelPromptPolicy.defaultSelectedModelIDs(from: [missingWhisper, missingLLM]),
-            [.whisperLargeV3TurboANE, .qwen3Instruct1_7BQ4]
+            StartupModelPromptPolicy.defaultSelectedModelIDs(from: [missingWhisper, missingLarge, missingLLM]),
+            [.whisperLargeV3TurboANE, .whisperLargeV3ANE, .qwen3Instruct1_7BQ4]
         )
         XCTAssertEqual(
-            StartupModelPromptPolicy.estimatedDownloadMB(for: [.whisperLargeV3TurboANE, .qwen3Instruct1_7BQ4, .whisperLargeV3TurboANE]),
-            1600
+            StartupModelPromptPolicy.estimatedDownloadMB(for: [.whisperLargeV3TurboANE, .whisperLargeV3ANE, .qwen3Instruct1_7BQ4, .whisperLargeV3TurboANE]),
+            705 + 1610 + 950
         )
 
         // Partially missing
-        XCTAssertTrue(StartupModelPromptPolicy.shouldPresentPrompt(statuses: [installedWhisper, missingLLM], userSuppressed: false))
+        XCTAssertTrue(StartupModelPromptPolicy.shouldPresentPrompt(statuses: [installedWhisper, installedLarge, missingLLM], userSuppressed: false))
         XCTAssertEqual(
-            StartupModelPromptPolicy.defaultSelectedModelIDs(from: [installedWhisper, missingLLM]),
+            StartupModelPromptPolicy.defaultSelectedModelIDs(from: [installedWhisper, installedLarge, missingLLM]),
             [.qwen3Instruct1_7BQ4]
         )
 
         // All installed
-        XCTAssertFalse(StartupModelPromptPolicy.shouldPresentPrompt(statuses: [installedWhisper, installedLLM], userSuppressed: false))
-        XCTAssertEqual(StartupModelPromptPolicy.defaultSelectedModelIDs(from: [installedWhisper, installedLLM]), [])
+        XCTAssertFalse(StartupModelPromptPolicy.shouldPresentPrompt(statuses: [installedWhisper, installedLarge, installedLLM], userSuppressed: false))
+        XCTAssertEqual(StartupModelPromptPolicy.defaultSelectedModelIDs(from: [installedWhisper, installedLarge, installedLLM]), [])
 
         // Suppressed or empty
-        XCTAssertFalse(StartupModelPromptPolicy.shouldPresentPrompt(statuses: [missingWhisper, missingLLM], userSuppressed: true))
+        XCTAssertFalse(StartupModelPromptPolicy.shouldPresentPrompt(statuses: [missingWhisper, missingLarge, missingLLM], userSuppressed: true))
         XCTAssertFalse(StartupModelPromptPolicy.shouldPresentPrompt(statuses: [], userSuppressed: false))
         XCTAssertEqual(StartupModelPromptPolicy.estimatedDownloadMB(for: []), 0)
 
@@ -400,20 +445,32 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let modelsDir = dir.appendingPathComponent("models", isDirectory: true)
-        let env = ["SKYDIVE_MODELS_DIR": modelsDir.path, "SKYDIVE_REPO_ROOT": dir.appendingPathComponent("no-repo").path]
+        let env = [
+            "SKYDIVE_MODELS_DIR": modelsDir.path,
+            "SKYDIVE_REPO_ROOT": dir.appendingPathComponent("no-repo").path,
+            "SKYDIVE_WHISPER_V2_HF_REPO": "example/skydive-whisper-v2",
+        ]
         let whisperTreeJSON = """
         [
-          {"type":"file","path":"openai_whisper-large-v3-v20240930_turbo_632MB/MelSpectrogram.mlmodelc/model.mil","size":3},
-          {"type":"file","path":"openai_whisper-large-v3-v20240930_turbo_632MB/AudioEncoder.mlmodelc/model.mil","size":3},
-          {"type":"file","path":"openai_whisper-large-v3-v20240930_turbo_632MB/TextDecoder.mlmodelc/model.mil","size":3}
+          {"type":"file","path":"whisper-large-v3-turbo-ane/MelSpectrogram.mlmodelc/model.mil","size":3},
+          {"type":"file","path":"whisper-large-v3-turbo-ane/AudioEncoder.mlmodelc/model.mil","size":3},
+          {"type":"file","path":"whisper-large-v3-turbo-ane/CrossKVProjector_v2.mlmodelc/model.mil","size":3},
+          {"type":"file","path":"whisper-large-v3-turbo-ane/TextDecoder_v2.mlmodelc/model.mil","size":3},
+          {"type":"file","path":"whisper-large-v3-turbo-ane/decoder_token_embeddings.bin","size":4},
+          {"type":"file","path":"whisper-large-v3-turbo-ane/decoder_pos_embeddings.bin","size":4},
+          {"type":"file","path":"whisper-large-v3-turbo-ane/v2_config.json","size":2}
         ]
         """
         let transport = MockModelDownloadTransport(
-            jsonResponses: ["whisperkit-coreml/tree": (Data(whisperTreeJSON.utf8), 200)],
+            jsonResponses: ["skydive-whisper-v2/tree/main/whisper-large-v3-turbo-ane": (Data(whisperTreeJSON.utf8), 200)],
             fileResponses: [
                 "MelSpectrogram.mlmodelc/model.mil": Data("mel".utf8),
                 "AudioEncoder.mlmodelc/model.mil": Data("enc".utf8),
-                "TextDecoder.mlmodelc/model.mil": Data("dec".utf8),
+                "CrossKVProjector_v2.mlmodelc/model.mil": Data("ckv".utf8),
+                "TextDecoder_v2.mlmodelc/model.mil": Data("dec2".utf8),
+                "decoder_token_embeddings.bin": Data([1, 2, 3, 4]),
+                "decoder_pos_embeddings.bin": Data([1, 2, 3, 4]),
+                "v2_config.json": Data("{}".utf8),
                 "whisper-large-v3-turbo/resolve/main/tokenizer.json": Data("{}".utf8),
             ]
         )
@@ -423,11 +480,12 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
         XCTAssertEqual(transport.downloadCallCount, 0)
 
         let statuses = try await manager.downloadModels([.whisperLargeV3TurboANE, .whisperLargeV3TurboANE], force: true)
-        XCTAssertEqual(transport.downloadCallCount, 4) // 3 .mlmodelc files + 1 tokenizer.json (deduplicated!)
+        XCTAssertEqual(transport.downloadCallCount, 8) // 7 V2 files + 1 tokenizer.json (deduplicated!)
         XCTAssertEqual(statuses.first(where: { $0.id == .whisperLargeV3TurboANE })?.resolvedSource, .userModelsStore)
         XCTAssertTrue(statuses.first(where: { $0.id == .whisperLargeV3TurboANE })?.isInstalled == true)
-        // Unselected LLM must NOT have been downloaded into modelsDir (regardless of repo checkout fallback).
+        // Unselected LLM & Large-v3 must NOT have been downloaded into modelsDir.
         XCTAssertFalse(FileManager.default.fileExists(atPath: modelsDir.appendingPathComponent("qwen3-1.7b-4bit").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: modelsDir.appendingPathComponent("whisper-large-v3-ane").path))
     }
 
     // MARK: - 6. SkydiveUpdateManager & DetachedAppSwapScriptBuilder

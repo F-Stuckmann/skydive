@@ -569,7 +569,47 @@ public struct SkydiveMenuBarView: View {
             }
 
             windowContextSizeControl
+            whisperGPUAccelerationControl
         }
+    }
+
+    private var whisperGPUAccelerationControl: some View {
+        let enabled = viewModel.state.whisperGPUAccelerationEnabled
+        return VStack(alignment: .leading, spacing: 2) {
+            Toggle(
+                isOn: Binding(
+                    get: { viewModel.state.whisperGPUAccelerationEnabled },
+                    set: { newValue in
+                        viewModel.orchestrator.setWhisperGPUAccelerationEnabled(newValue)
+                    }
+                )
+            ) {
+                HStack(spacing: 5) {
+                    Text("GPU Acceleration (Whisper Encoder)")
+                        .font(.system(size: 11))
+                    Text(enabled ? "GPU+ANE" : "0% GPU")
+                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(
+                            (enabled ? Color.orange : Color.green).opacity(0.16),
+                            in: Capsule()
+                        )
+                        .foregroundStyle(enabled ? Color.orange : Color.green)
+                }
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+
+            Text(
+                enabled
+                    ? "Hybrid GPU encoder + ANE decoder for lowest latency (~160–200 ms faster)."
+                    : "Pure ANE (0% GPU) encoder + decoder. Tick on for lowest latency."
+            )
+            .font(.system(size: 9.5))
+            .foregroundStyle(.tertiary)
+        }
+        .padding(.top, 2)
     }
 
     private var windowContextSizeControl: some View {

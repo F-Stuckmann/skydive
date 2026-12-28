@@ -46,6 +46,7 @@ public enum SHA256ChecksumVerifier {
 /// Canonical identifiers for Skydive's default downloadable local models.
 public enum DefaultModelID: String, Codable, Sendable, CaseIterable, Identifiable {
     case whisperLargeV3TurboANE = "whisper-large-v3-turbo-ane"
+    case whisperLargeV3ANE = "whisper-large-v3-ane"
     case qwen3Instruct1_7BQ4 = "qwen3-1.7b-4bit"
 
     public var id: String { rawValue }
@@ -78,13 +79,31 @@ public struct DefaultModelDescriptor: Codable, Sendable, Equatable, Identifiable
 
     public static let whisperLargeV3TurboANE = DefaultModelDescriptor(
         id: .whisperLargeV3TurboANE,
-        displayName: "Whisper Large v3 Turbo (Pure ANE)",
-        roleSummary: "Default speech-to-text · 99 languages · 0% GPU",
-        approximateDownloadMB: 650,
+        displayName: "Whisper Large v3 Turbo V2 (Draft · ANE)",
+        roleSummary: "Default fast draft encoder/decoder · speculative pair · 0% GPU",
+        approximateDownloadMB: 705,
         requiredRelativeFiles: [
             "MelSpectrogram.mlmodelc",
-            "AudioEncoder.mlmodelc",
-            "TextDecoder.mlmodelc",
+            "TextDecoder_v2.mlmodelc",
+            "decoder_token_embeddings.bin",
+            "decoder_pos_embeddings.bin",
+            "v2_config.json",
+            "tokenizer.json",
+        ]
+    )
+
+    public static let whisperLargeV3ANE = DefaultModelDescriptor(
+        id: .whisperLargeV3ANE,
+        displayName: "Whisper Large v3 Full V2 (Verifier · ANE)",
+        roleSummary: "Default lossless 32L verifier · 99 languages · 0% GPU",
+        approximateDownloadMB: 1610,
+        requiredRelativeFiles: [
+            "MelSpectrogram.mlmodelc",
+            "AudioEncoder_v2.mlmodelc",
+            "TextDecoder_v2.mlmodelc",
+            "decoder_token_embeddings.bin",
+            "decoder_pos_embeddings.bin",
+            "v2_config.json",
             "tokenizer.json",
         ]
     )
@@ -102,6 +121,7 @@ public struct DefaultModelDescriptor: Codable, Sendable, Equatable, Identifiable
 
     public static let allDefaults: [DefaultModelDescriptor] = [
         .whisperLargeV3TurboANE,
+        .whisperLargeV3ANE,
         .qwen3Instruct1_7BQ4,
     ]
 }
@@ -329,8 +349,9 @@ public struct HuggingFaceTreeEntry: Sendable, Equatable {
 
 /// Canonical manager for inspecting, downloading, verifying, and packing Skydive's default local models.
 public struct SkydiveModelManager: Sendable {
-    public static let whisperCoreMLRepo = "argmaxinc/whisperkit-coreml"
-    public static let whisperCoreMLSubdir = "openai_whisper-large-v3-v20240930_turbo_632MB"
+    public static let whisperV2ReleaseTag = "models-v2"
+    public static let whisperTurboV2ArchiveName = "whisper-large-v3-turbo-ane-v2.tar.gz"
+    public static let whisperLargeV3V2ArchiveName = "whisper-large-v3-ane-v2.tar.gz"
     public static let whisperTokenizerRepo = "openai/whisper-large-v3-turbo"
     public static let qwen3InstructRepo = "mlx-community/Qwen3-1.7B-4bit"
 
@@ -367,23 +388,19 @@ public struct SkydiveModelManager: Sendable {
     public func status(for descriptor: DefaultModelDescriptor) -> ModelArtifactStatus {
         switch descriptor.id {
         case .whisperLargeV3TurboANE:
-            let resolved = SkydiveArtifactPaths.resolveModelArtifactWithSource(
-                modelRelativeSubpath: "whisper-large-v3-turbo-ane",
-                legacyRelativePath: "experiments/models/whisper-large-v3-turbo-ane",
-                environment: environment,
-                bundle: bundle
-            )
-            let dirURL = URL(fileURLWithPath: resolved.path)
-            let missing = descriptor.requiredRelativeFiles.filter { rel in
-                !FileManager.default.fileExists(atPath: dirURL.appendingPathComponent(rel).path)
-            }
-            let installed = resolved.source != .missing && missing.isEmpty
-            return ModelArtifactStatus(
+            return whisperV2Status(
                 descriptor: descriptor,
-                isInstalled: installed,
-                installedDirectoryPath: resolved.source == .missing ? nil : resolved.path,
-                resolvedSource: installed ? resolved.source : .missing,
-                missingFiles: missing
+                variant: .largeV3Turbo,
+                modelRelativeSubpath: "whisper-large-v3-turbo-ane",
+                legacyRelativePath: "experiments/models/whisper-large-v3-turbo-ane"
+            )
+
+        case .whisperLargeV3ANE:
+            return whisperV2Status(
+                descriptor: descriptor,
+                variant: .largeV3,
+                modelRelativeSubpath: "whisper-large-v3-ane",
+                legacyRelativePath: "experiments/models/whisper-large-v3-ane"
             )
 
         case .qwen3Instruct1_7BQ4:
@@ -478,7 +495,24 @@ public struct SkydiveModelManager: Sendable {
         do {
             switch id {
             case .whisperLargeV3TurboANE:
-                try await downloadWhisperLargeV3TurboANE(
+                try await downloadWhisperV2Bundle(
+                    modelID: .whisperLargeV3TurboANE,
+                    displayName: descriptor.displayName,
+                    envOverrideKey: "SKYDIVE_WHISPER_TURBO_V2_URL",
+                    hfSubdir: "whisper-large-v3-turbo-ane",
+                    defaultArchiveName: Self.whisperTurboV2ArchiveName,
+                    stagingDir: stagingDir,
+                    targetDir: modelsDirectory.appendingPathComponent(id.rawValue, isDirectory: true),
+                    headers: headers,
+                    onProgress: onProgress
+                )
+            case .whisperLargeV3ANE:
+                try await downloadWhisperV2Bundle(
+                    modelID: .whisperLargeV3ANE,
+                    displayName: descriptor.displayName,
+                    envOverrideKey: "SKYDIVE_WHISPER_LARGE_V3_V2_URL",
+                    hfSubdir: "whisper-large-v3-ane",
+                    defaultArchiveName: Self.whisperLargeV3V2ArchiveName,
                     stagingDir: stagingDir,
                     targetDir: modelsDirectory.appendingPathComponent(id.rawValue, isDirectory: true),
                     headers: headers,
@@ -513,98 +547,251 @@ public struct SkydiveModelManager: Sendable {
         return updated
     }
 
-    // MARK: - Whisper Large v3 Turbo CoreML ANE
+    // MARK: - Whisper CoreML V2 Bundles (Turbo Draft + Large-v3 Verifier)
 
-    private func downloadWhisperLargeV3TurboANE(
+    private func whisperV2Status(
+        descriptor: DefaultModelDescriptor,
+        variant: WhisperCoreMLANEVariant,
+        modelRelativeSubpath: String,
+        legacyRelativePath: String
+    ) -> ModelArtifactStatus {
+        let resolved = SkydiveArtifactPaths.resolveModelArtifactWithSource(
+            modelRelativeSubpath: modelRelativeSubpath,
+            legacyRelativePath: legacyRelativePath,
+            environment: environment,
+            bundle: bundle
+        )
+        let dirURL = URL(fileURLWithPath: resolved.path)
+        let fm = FileManager.default
+        var missing = descriptor.requiredRelativeFiles.filter { rel in
+            !fm.fileExists(atPath: dirURL.appendingPathComponent(rel).path)
+        }
+        let cfg = WhisperCoreMLANEConfiguration(
+            variant: variant,
+            modelDirectory: resolved.path,
+            allowLegacyV1: false
+        )
+        if !cfg.hasV2ComputeBoundArtifacts {
+            let hasFusedEnc = fm.fileExists(atPath: cfg.encoderV2ModelURL.path)
+            if !hasFusedEnc && !cfg.hasFastSplitEncoderCrossKV {
+                if !missing.contains("AudioEncoder_v2.mlmodelc") {
+                    missing.append("AudioEncoder_v2.mlmodelc")
+                }
+            }
+        }
+        let installed = resolved.source != .missing && cfg.hasV2ComputeBoundArtifacts && missing.isEmpty
+        return ModelArtifactStatus(
+            descriptor: descriptor,
+            isInstalled: installed,
+            installedDirectoryPath: resolved.source == .missing ? nil : resolved.path,
+            resolvedSource: installed ? resolved.source : .missing,
+            missingFiles: missing
+        )
+    }
+
+    private func downloadWhisperV2Bundle(
+        modelID: DefaultModelID,
+        displayName: String,
+        envOverrideKey: String,
+        hfSubdir: String,
+        defaultArchiveName: String,
         stagingDir: URL,
         targetDir: URL,
         headers: [String: String],
         onProgress: @escaping @Sendable (ModelDownloadProgress) -> Void
     ) async throws {
+        // 1. Optional direct Hugging Face V2 repo override (`SKYDIVE_WHISPER_V2_HF_REPO`).
+        if let hfRepo = environment["SKYDIVE_WHISPER_V2_HF_REPO"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !hfRepo.isEmpty
+        {
+            onProgress(ModelDownloadProgress(
+                modelID: modelID,
+                phase: .listing,
+                fractionCompleted: 0.02,
+                message: "Listing \(displayName) files..."
+            ))
+            let treeURL = URL(string: "https://huggingface.co/api/models/\(hfRepo)/tree/main/\(hfSubdir)?recursive=true")!
+            let (treeData, treeStatus) = try await transport.fetchData(from: treeURL, headers: headers)
+            guard (200...299).contains(treeStatus) else {
+                throw ModelDownloadError.httpError(statusCode: treeStatus, url: treeURL.absoluteString)
+            }
+            let entries = try Self.parseHuggingFaceTree(data: treeData)
+            guard !entries.isEmpty else {
+                throw ModelDownloadError.invalidManifest("No files found in \(hfRepo)/\(hfSubdir)")
+            }
+
+            let prefix = hfSubdir + "/"
+            let totalExpectedBytes = max(1, entries.reduce(Int64(0)) { $0 + max(0, $1.size) })
+            var completedBytes: Int64 = 0
+
+            for entry in entries {
+                if Task.isCancelled { throw ModelDownloadError.cancelled }
+                guard entry.path.hasPrefix(prefix) else { continue }
+                let relativePath = String(entry.path.dropFirst(prefix.count))
+                try Self.validateRelativePath(relativePath)
+
+                let dstURL = stagingDir.appendingPathComponent(relativePath)
+                let encodedPath = Self.encodeURLPath(entry.path)
+                let fileURL = URL(string: "https://huggingface.co/\(hfRepo)/resolve/main/\(encodedPath)")!
+
+                let baseCompleted = completedBytes
+                try await transport.downloadFile(from: fileURL, to: dstURL, headers: headers) { fileBytes, _ in
+                    let overall = min(0.92, Double(baseCompleted + fileBytes) / Double(totalExpectedBytes) * 0.90)
+                    onProgress(ModelDownloadProgress(
+                        modelID: modelID,
+                        phase: .downloading,
+                        fractionCompleted: overall,
+                        bytesDownloaded: baseCompleted + fileBytes,
+                        totalBytes: totalExpectedBytes,
+                        message: "Downloading \(URL(fileURLWithPath: relativePath).lastPathComponent)..."
+                    ))
+                }
+
+                try verifyNonEmptyAndChecksum(
+                    fileURL: dstURL,
+                    relativePath: relativePath,
+                    expectedSHA256: entry.lfsSHA256,
+                    modelID: modelID,
+                    fraction: min(0.92, Double(baseCompleted + max(0, entry.size)) / Double(totalExpectedBytes) * 0.90),
+                    onProgress: onProgress
+                )
+                completedBytes += max(0, entry.size)
+            }
+
+            let tokDst = stagingDir.appendingPathComponent("tokenizer.json")
+            if !FileManager.default.fileExists(atPath: tokDst.path) {
+                let tokURL = URL(string: "https://huggingface.co/\(Self.whisperTokenizerRepo)/resolve/main/tokenizer.json")!
+                try await transport.downloadFile(from: tokURL, to: tokDst, headers: headers) { _, _ in
+                    onProgress(ModelDownloadProgress(
+                        modelID: modelID,
+                        phase: .downloading,
+                        fractionCompleted: 0.95,
+                        message: "Downloading Whisper tokenizer.json..."
+                    ))
+                }
+                try verifyNonEmptyAndChecksum(
+                    fileURL: tokDst,
+                    relativePath: "tokenizer.json",
+                    expectedSHA256: nil,
+                    modelID: modelID,
+                    fraction: 0.96,
+                    onProgress: onProgress
+                )
+            }
+
+            onProgress(ModelDownloadProgress(
+                modelID: modelID,
+                phase: .installing,
+                fractionCompleted: 0.98,
+                message: "Installing \(displayName)..."
+            ))
+            try Self.atomicReplaceDirectory(stagingDir: stagingDir, targetDir: targetDir)
+            return
+        }
+
+        // 2. Direct archive URL override or default GitHub Release asset (`models-v2`).
+        let repo = SkydiveBuildInfo.current(bundle: bundle, environment: environment).gitHubRepository
+        let archiveURLString: String
+        if let rawOverride = environment[envOverrideKey]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawOverride.isEmpty
+        {
+            archiveURLString = rawOverride
+        } else {
+            archiveURLString = "https://github.com/\(repo)/releases/download/\(Self.whisperV2ReleaseTag)/\(defaultArchiveName)"
+        }
+        guard let archiveURL = URL(string: archiveURLString) else {
+            throw ModelDownloadError.invalidManifest("Invalid Whisper V2 archive URL: \(archiveURLString)")
+        }
+
+        let tmpArchive = modelsDirectory.appendingPathComponent(".archive-\(UUID().uuidString)-\(archiveURL.lastPathComponent)")
+        defer { try? FileManager.default.removeItem(at: tmpArchive) }
+
         onProgress(ModelDownloadProgress(
-            modelID: .whisperLargeV3TurboANE,
-            phase: .listing,
-            fractionCompleted: 0.02,
-            message: "Listing Whisper Large v3 Turbo ANE files..."
+            modelID: modelID,
+            phase: .downloading,
+            fractionCompleted: 0.04,
+            message: "Downloading \(displayName)..."
         ))
-
-        let treeURL = URL(string: "https://huggingface.co/api/models/\(Self.whisperCoreMLRepo)/tree/main/\(Self.whisperCoreMLSubdir)?recursive=true")!
-        let (treeData, treeStatus) = try await transport.fetchData(from: treeURL, headers: headers)
-        guard (200...299).contains(treeStatus) else {
-            throw ModelDownloadError.httpError(statusCode: treeStatus, url: treeURL.absoluteString)
+        try await transport.downloadFile(from: archiveURL, to: tmpArchive, headers: headers) { done, total in
+            let ratio = total.map { $0 > 0 ? min(1.0, Double(done) / Double($0)) : 0 } ?? 0
+            onProgress(ModelDownloadProgress(
+                modelID: modelID,
+                phase: .downloading,
+                fractionCompleted: 0.04 + ratio * 0.80,
+                bytesDownloaded: done,
+                totalBytes: total,
+                message: "Downloading \(displayName)..."
+            ))
         }
-        let entries = try Self.parseHuggingFaceTree(data: treeData)
-        guard !entries.isEmpty else {
-            throw ModelDownloadError.invalidManifest("No files found in \(Self.whisperCoreMLRepo)/\(Self.whisperCoreMLSubdir)")
-        }
-
-        let prefix = Self.whisperCoreMLSubdir + "/"
-        let totalExpectedBytes = max(1, entries.reduce(Int64(0)) { $0 + max(0, $1.size) })
-        var completedBytes: Int64 = 0
-
-        for entry in entries {
-            if Task.isCancelled { throw ModelDownloadError.cancelled }
-            guard entry.path.hasPrefix(prefix) else { continue }
-            let relativePath = String(entry.path.dropFirst(prefix.count))
-            try Self.validateRelativePath(relativePath)
-
-            let dstURL = stagingDir.appendingPathComponent(relativePath)
-            let encodedPath = Self.encodeURLPath(entry.path)
-            let fileURL = URL(string: "https://huggingface.co/\(Self.whisperCoreMLRepo)/resolve/main/\(encodedPath)")!
-
-            let baseCompleted = completedBytes
-            try await transport.downloadFile(from: fileURL, to: dstURL, headers: headers) { fileBytes, _ in
-                let overall = min(0.92, Double(baseCompleted + fileBytes) / Double(totalExpectedBytes) * 0.90)
-                onProgress(ModelDownloadProgress(
-                    modelID: .whisperLargeV3TurboANE,
-                    phase: .downloading,
-                    fractionCompleted: overall,
-                    bytesDownloaded: baseCompleted + fileBytes,
-                    totalBytes: totalExpectedBytes,
-                    message: "Downloading \(URL(fileURLWithPath: relativePath).lastPathComponent)..."
-                ))
-            }
-
-            try verifyNonEmptyAndChecksum(
-                fileURL: dstURL,
-                relativePath: relativePath,
-                expectedSHA256: entry.lfsSHA256,
-                modelID: .whisperLargeV3TurboANE,
-                fraction: min(0.92, Double(baseCompleted + max(0, entry.size)) / Double(totalExpectedBytes) * 0.90),
-                onProgress: onProgress
-            )
-            completedBytes += max(0, entry.size)
-        }
-
-        // Download multilingual tokenizer.json
-        let tokDst = stagingDir.appendingPathComponent("tokenizer.json")
-        if !FileManager.default.fileExists(atPath: tokDst.path) {
-            let tokURL = URL(string: "https://huggingface.co/\(Self.whisperTokenizerRepo)/resolve/main/tokenizer.json")!
-            try await transport.downloadFile(from: tokURL, to: tokDst, headers: headers) { _, _ in
-                onProgress(ModelDownloadProgress(
-                    modelID: .whisperLargeV3TurboANE,
-                    phase: .downloading,
-                    fractionCompleted: 0.95,
-                    message: "Downloading Whisper tokenizer.json..."
-                ))
-            }
-            try verifyNonEmptyAndChecksum(
-                fileURL: tokDst,
-                relativePath: "tokenizer.json",
-                expectedSHA256: nil,
-                modelID: .whisperLargeV3TurboANE,
-                fraction: 0.96,
-                onProgress: onProgress
-            )
-        }
+        try verifyNonEmptyAndChecksum(
+            fileURL: tmpArchive,
+            relativePath: archiveURL.lastPathComponent,
+            expectedSHA256: nil,
+            modelID: modelID,
+            fraction: 0.86,
+            onProgress: onProgress
+        )
 
         onProgress(ModelDownloadProgress(
-            modelID: .whisperLargeV3TurboANE,
+            modelID: modelID,
+            phase: .packing,
+            fractionCompleted: 0.88,
+            message: "Extracting \(displayName)..."
+        ))
+        try Self.extractArchiveSafely(archiveURL: tmpArchive, into: stagingDir)
+
+        onProgress(ModelDownloadProgress(
+            modelID: modelID,
             phase: .installing,
             fractionCompleted: 0.98,
-            message: "Installing Whisper Large v3 Turbo ANE..."
+            message: "Installing \(displayName)..."
         ))
         try Self.atomicReplaceDirectory(stagingDir: stagingDir, targetDir: targetDir)
+    }
+
+    public static func extractArchiveSafely(archiveURL: URL, into destinationDir: URL) throws {
+        let lower = archiveURL.lastPathComponent.lowercased()
+        let isTar = lower.hasSuffix(".tar.gz") || lower.hasSuffix(".tgz") || lower.hasSuffix(".tar")
+        let toolPath = isTar ? "/usr/bin/tar" : "/usr/bin/unzip"
+
+        // List entries first and validate against path traversal.
+        let listProc = Process()
+        listProc.executableURL = URL(fileURLWithPath: toolPath)
+        listProc.arguments = isTar ? ["-tf", archiveURL.path] : ["-Z1", archiveURL.path]
+        let listPipe = Pipe()
+        listProc.standardOutput = listPipe
+        listProc.standardError = Pipe()
+        try listProc.run()
+        let listData = listPipe.fileHandleForReading.readDataToEndOfFile()
+        listProc.waitUntilExit()
+        guard listProc.terminationStatus == 0 else {
+            throw ModelDownloadError.invalidManifest("Unable to inspect archive \(archiveURL.lastPathComponent)")
+        }
+        let listing = String(decoding: listData, as: UTF8.self)
+        for rawEntry in listing.split(whereSeparator: \.isNewline) {
+            let trimmed = rawEntry.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || trimmed == "." || trimmed == "./" { continue }
+            var normalized = trimmed
+            if normalized.hasPrefix("./") { normalized.removeFirst(2) }
+            while normalized.hasSuffix("/") { normalized.removeLast() }
+            if normalized.isEmpty { continue }
+            try validateRelativePath(normalized)
+        }
+
+        let extractProc = Process()
+        extractProc.executableURL = URL(fileURLWithPath: toolPath)
+        extractProc.arguments = isTar
+            ? ["-xf", archiveURL.path, "-C", destinationDir.path]
+            : ["-oq", archiveURL.path, "-d", destinationDir.path]
+        let errPipe = Pipe()
+        extractProc.standardError = errPipe
+        try extractProc.run()
+        extractProc.waitUntilExit()
+        guard extractProc.terminationStatus == 0 else {
+            let msg = String(decoding: errPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            throw ModelDownloadError.invalidManifest("Failed to extract \(archiveURL.lastPathComponent): \(msg)")
+        }
     }
 
     // MARK: - Qwen3-1.7B-4bit Metal+ANE
