@@ -322,6 +322,13 @@ struct SkydiveCLI {
             return
         }
 
+        if suite == "whisper-ab" || suite == "whisper_ab" {
+            let dir = benchmarksDir ?? FlaggedLogPromoter.defaultBenchmarksDirectory()
+            let jsonOut = outputJSONPath ?? dir.appendingPathComponent("results/whisper_ab_turbo_vs_large.json")
+            await runWhisperABBenchmark(benchmarksDir: dir, outputJSONPath: jsonOut, emitJSONToStdout: outputJSON)
+            return
+        }
+
         let backend = CompositeStochasticBackend.makeDefaultMacOSStack()
         let speechCases: [SpeechRefinementEvalCase]
         let controlCases: [ControlDecisionEvalCase]
@@ -1974,6 +1981,308 @@ struct SkydiveCLI {
                 print("  prose: \(c.asrInitialContext)")
                 print("  terms: \(c.keyTerms.joined(separator: ", "))")
             }
+        }
+    }
+
+    private static func runWhisperABBenchmark(
+        benchmarksDir: URL,
+        outputJSONPath: URL,
+        emitJSONToStdout: Bool
+    ) async {
+        struct ABClipResult: Codable, Sendable {
+            let id: String
+            let cohort: String
+            let audioDurationSeconds: Double
+            let promptTokensSent: Int
+            let generatedTokens: Int
+            let wer: Double?
+            let matchedTerms: Int
+            let totalTerms: Int
+            let leakedTerms: [String]
+            let suppressed: Bool
+            let melMs: Double
+            let encoderMs: Double
+            let decodeMs: Double
+            let totalMs: Double
+        }
+
+        struct ABArmSummary: Codable, Sendable {
+            let armName: String
+            let variant: String
+            let targetPromptTokens: Int
+            let actualMeanPromptTokens: Double
+            let clipsEvaluated: Int
+            let speechClipsEvaluated: Int
+            let overallSpeechWER: Double
+            let today6WER: Double
+            let termMatched: Int
+            let termTotal: Int
+            let termRecallRate: Double
+            let leakCount: Int
+            let leakClipsAffected: Int
+            let meanMelMs: Double
+            let meanEncoderMs: Double
+            let meanDecodeMs: Double
+            let meanTotalMs: Double
+            let p50TotalMs: Double
+            let p95TotalMs: Double
+            let decodeTokPerSec: Double
+            let rtf: Double
+            let e2eContinuous750Ms: Double
+            let e2eTuned400Ms: Double
+            let e2eManualStopMs: Double
+            let clips: [ABClipResult]
+        }
+
+        struct WhisperABReport: Codable, Sendable {
+            let generatedAt: String
+            let vadHangoverCurrentMs: Double
+            let pasteHotPathEstimateMs: Double
+            let turboMaxPromptTokensUnlocked: Int
+            let largeV3MaxPromptTokens: Int
+            let arms: [ABArmSummary]
+        }
+
+        func macqStderr(_ line: String) {
+            fputs(line + "\n", stderr)
+            fflush(stderr)
+        }
+
+        let (allClips, wavDataByID) = loadSharedWhisperContextClips(benchmarksDir: benchmarksDir)
+        let todayPlus2Leaks = allClips.filter { $0.cohort == "today6" } + Array(allClips.filter { $0.cohort == "leak6" }.prefix(2))
+
+        // Build rich natural in-domain prose extending each clip's rawWindowText so 120t / 160t / 224t
+        // buckets exercise full multi-chunk V2 (Turbo) and full 224t V1 (Large-v3) prompt lengths.
+        let extendedDomainPadding = """
+        During instruction scheduling on the socratic-DAG architecture, virtual register nodes V1 and V4 exchange state through the shared bank node using sum aggregation without normalization afterwards so the graph tracks the live register count cleanly. \
+        On fix 2, signed LogSumExp (sLSE) operates on the sum-log-scale to prevent gradient overflow while evaluating whether assumption 2 holds when the latency region is masked during supervised pretraining. \
+        We compare recurrent RDG bank-state updates and the Top-16 afterstate reranker against the clean Transformer baseline across roofline FLOP-per-byte ridge points on Google Colab T4, A100, and kaktus GPU workers scheduled by macq. \
+        In Skydive, Whisper Large v3 Turbo and Large v3 run on Apple Neural Engine with live streaming dictation, CoreML MLState KV caching, plausibility-gated BPE trie biasing, and prompt-echo guard fallback.
+        """
+
+        func makePromptText(for clip: SharedWhisperContextClip, targetTokens: Int, tokenizer: WhisperBPETokenizer?) -> (text: String?, tokenCount: Int) {
+            guard targetTokens > 0 else { return (nil, 0) }
+            let combined = (clip.rawWindowText + " " + extendedDomainPadding)
+                .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let tokenizer else {
+                let words = combined.split(separator: " ").prefix(max(1, targetTokens * 3 / 4)).joined(separator: " ")
+                return (words, targetTokens)
+            }
+            let ids = tokenizer.encode(combined)
+            let take = min(ids.count, targetTokens)
+            let sliced = Array(ids.prefix(take))
+            let text = tokenizer.decode(sliced).trimmingCharacters(in: .whitespacesAndNewlines)
+            let verifiedCount = tokenizer.encode(text).count
+            return (text.isEmpty ? nil : text, verifiedCount)
+        }
+
+        let vadHangoverMs = HysteresisVAD.makeContinuousDictationVAD().hangoverSeconds * 1000.0
+        let pasteEstimateMs = 20.0
+
+        func runArms(
+            variant: WhisperCoreMLANEVariant,
+            maxPromptConfig: Int,
+            armSpecs: [(name: String, targetTokens: Int, clips: [SharedWhisperContextClip])]
+        ) async -> [ABArmSummary] {
+            var env = ProcessInfo.processInfo.environment
+            env["SKYDIVE_STT_ENGINE"] = variant.rawValue
+            env["SKYDIVE_STT_LANGUAGE"] = "en"
+            guard let baseCfg = WhisperCoreMLANEConfiguration.fromEnvironment(env), baseCfg.hasRequiredArtifacts else {
+                macqStderr("WARN: skipping \(variant.rawValue) — artifacts missing")
+                return []
+            }
+            let cfg = WhisperCoreMLANEConfiguration(
+                variant: variant,
+                modelDirectory: baseCfg.modelDirectory,
+                language: "en",
+                maxTokens: baseCfg.maxTokens,
+                maxPromptTokens: maxPromptConfig
+            )
+            let tokenizer = try? WhisperBPETokenizer(
+                tokenizerURL: cfg.tokenizerURL,
+                generationConfigURL: FileManager.default.fileExists(atPath: cfg.generationConfigURL.path) ? cfg.generationConfigURL : nil
+            )
+            let backend = WhisperCoreMLANEBackend(configuration: cfg)
+            try? await backend.warmUp()
+            if let firstWAV = allClips.first.flatMap({ wavDataByID[$0.id] }) {
+                _ = try? await backend.transcribe(wavData: firstWAV, decodingOptions: .default)
+            }
+
+            let totalSteps = armSpecs.reduce(0) { $0 + $1.clips.count }
+            var doneSteps = 0
+            var summaries: [ABArmSummary] = []
+
+            for spec in armSpecs {
+                var results: [ABClipResult] = []
+                for clip in spec.clips {
+                    guard let wavData = wavDataByID[clip.id] else { continue }
+                    let (promptText, promptTokCount) = makePromptText(for: clip, targetTokens: spec.targetTokens, tokenizer: tokenizer)
+                    let opts = WhisperDecodingOptions(
+                        beamSize: 1,
+                        initialPromptText: promptText,
+                        enablePromptEchoGuard: true,
+                        maxPromptTokensOverride: spec.targetTokens
+                    )
+                    do {
+                        let res = try await backend.transcribe(wavData: wavData, decodingOptions: opts)
+                        let pred = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        var wer: Double? = nil
+                        var matched = 0
+                        var total = 0
+                        var leaked: [String] = []
+                        if clip.cohort != "leak6" {
+                            wer = EvalMetricsMath.wordErrorRate(predicted: pred, expected: clip.expectedTranscript)
+                            let tr = EvalMetricsMath.termRecall(predicted: pred, targetTerms: clip.targetTerms)
+                            matched = tr.matched
+                            total = tr.total
+                        } else if !pred.isEmpty {
+                            let normPred = " " + TranscriptConsensusAnalyzer.normalizeForComparison(pred, mode: .normalizedWords) + " "
+                            for term in clip.leakCheckTerms {
+                                let normTerm = TranscriptConsensusAnalyzer.normalizeForComparison(term, mode: .normalizedWords)
+                                if !normTerm.isEmpty && normPred.contains(" \(normTerm) ") {
+                                    leaked.append(term)
+                                }
+                            }
+                        }
+                        results.append(ABClipResult(
+                            id: clip.id,
+                            cohort: clip.cohort,
+                            audioDurationSeconds: res.audioDurationSeconds,
+                            promptTokensSent: promptTokCount,
+                            generatedTokens: res.generatedTokenCount,
+                            wer: wer,
+                            matchedTerms: matched,
+                            totalTerms: total,
+                            leakedTerms: leaked,
+                            suppressed: res.suppressedAsSilenceOrHallucination,
+                            melMs: res.melMs,
+                            encoderMs: res.encoderMs,
+                            decodeMs: res.decodeMs,
+                            totalMs: res.totalMs
+                        ))
+                    } catch {
+                        macqStderr("WARN: [\(spec.name)] \(clip.id) failed: \(error.localizedDescription)")
+                    }
+                    doneSteps += 1
+                    macqStderr("[macq:progress] \(doneSteps)/\(totalSteps) msg=\(spec.name) \(clip.id.suffix(6))")
+                }
+
+                let speech = results.filter { $0.cohort != "leak6" }
+                let today = results.filter { $0.cohort == "today6" }
+                let leaks = results.filter { $0.cohort == "leak6" }
+                func mean(_ xs: [Double]) -> Double { xs.isEmpty ? 0.0 : xs.reduce(0, +) / Double(xs.count) }
+                let werAll = mean(speech.compactMap(\.wer))
+                let werToday = mean(today.compactMap(\.wer))
+                let tm = speech.reduce(0) { $0 + $1.matchedTerms }
+                let tt = speech.reduce(0) { $0 + $1.totalTerms }
+                let lc = leaks.reduce(0) { $0 + $1.leakedTerms.count }
+                let la = leaks.filter { !$0.leakedTerms.isEmpty }.count
+                let totalGenToks = speech.reduce(0) { $0 + $1.generatedTokens }
+                let totalDecSec = speech.reduce(0.0) { $0 + $1.decodeMs } / 1000.0
+                let meanDurMs = mean(speech.map { $0.audioDurationSeconds * 1000.0 })
+                let meanTotMs = mean(speech.map(\.totalMs))
+                let p50TotMs = EvalMetricsMath.percentile(speech.map(\.totalMs), p: 0.50)
+                let p95TotMs = EvalMetricsMath.percentile(speech.map(\.totalMs), p: 0.95)
+                let meanPromptToks = mean(results.map { Double($0.promptTokensSent) })
+
+                summaries.append(ABArmSummary(
+                    armName: spec.name,
+                    variant: variant.rawValue,
+                    targetPromptTokens: spec.targetTokens,
+                    actualMeanPromptTokens: meanPromptToks,
+                    clipsEvaluated: results.count,
+                    speechClipsEvaluated: speech.count,
+                    overallSpeechWER: werAll,
+                    today6WER: werToday,
+                    termMatched: tm,
+                    termTotal: tt,
+                    termRecallRate: tt == 0 ? 1.0 : Double(tm) / Double(tt),
+                    leakCount: lc,
+                    leakClipsAffected: la,
+                    meanMelMs: mean(speech.map(\.melMs)),
+                    meanEncoderMs: mean(speech.map(\.encoderMs)),
+                    meanDecodeMs: mean(speech.map(\.decodeMs)),
+                    meanTotalMs: meanTotMs,
+                    p50TotalMs: p50TotMs,
+                    p95TotalMs: p95TotMs,
+                    decodeTokPerSec: totalDecSec > 0 ? Double(totalGenToks) / totalDecSec : 0.0,
+                    rtf: meanDurMs > 0 ? meanTotMs / meanDurMs : 0.0,
+                    e2eContinuous750Ms: p50TotMs + vadHangoverMs + pasteEstimateMs,
+                    e2eTuned400Ms: p50TotMs + 400.0 + pasteEstimateMs,
+                    e2eManualStopMs: p50TotMs + pasteEstimateMs,
+                    clips: results
+                ))
+            }
+            return summaries
+        }
+
+        macqStderr("[macq:phase] ane")
+        let turboArms = await runArms(
+            variant: .largeV3Turbo,
+            maxPromptConfig: 160,
+            armSpecs: [
+                ("turbo_0t", 0, allClips),
+                ("turbo_32t", 32, allClips),
+                ("turbo_62t", 62, allClips),
+                ("turbo_120t", 120, allClips),
+                ("turbo_160t", 160, allClips),
+            ]
+        )
+
+        let largeArms = await runArms(
+            variant: .largeV3,
+            maxPromptConfig: 224,
+            armSpecs: [
+                ("large_v3_0t", 0, allClips),
+                ("large_v3_62t", 62, allClips),
+                ("large_v3_120t", 120, todayPlus2Leaks),
+                ("large_v3_160t", 160, todayPlus2Leaks),
+                ("large_v3_224t", 224, todayPlus2Leaks),
+            ]
+        )
+
+        let allArms = turboArms + largeArms
+        let report = WhisperABReport(
+            generatedAt: ISO8601DateFormatter().string(from: Date()),
+            vadHangoverCurrentMs: vadHangoverMs,
+            pasteHotPathEstimateMs: pasteEstimateMs,
+            turboMaxPromptTokensUnlocked: 160,
+            largeV3MaxPromptTokens: 224,
+            arms: allArms
+        )
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? encoder.encode(report) {
+            try? FileManager.default.createDirectory(at: outputJSONPath.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? data.write(to: outputJSONPath, options: .atomic)
+            if emitJSONToStdout {
+                print(String(decoding: data, as: UTF8.self))
+                return
+            }
+        }
+
+        print("=== Whisper Large v3 Turbo (V2 MLState) vs Large v3 (V1) A/B Benchmark ===")
+        print(String(format: "VAD Hangover (current): %.0f ms | Paste hot-path est.: %.0f ms", vadHangoverMs, pasteEstimateMs))
+        print("Saved JSON            : \(outputJSONPath.path)\n")
+        print("Arm             | N  | pTok | WER All | Today-6 | TermRec     | Leaks | Mel | Enc | Dec  | tok/s | p50 ms | p95 ms | E2E-750 | E2E-Man")
+        print("----------------+----+------+---------+---------+-------------+-------+-----+-----+------+-------+--------+--------+---------+--------")
+        for a in allArms {
+            print(String(
+                format: "%-15@ | %2d | %4.0f | %6.1f%% | %6.1f%% | %2d/%2d (%3.0f%%) | %d/%d   | %3.0f | %3.0f | %4.0f | %5.1f | %6.0f | %6.0f | %7.0f | %7.0f",
+                a.armName as NSString,
+                a.clipsEvaluated,
+                a.actualMeanPromptTokens,
+                a.overallSpeechWER * 100,
+                a.today6WER * 100,
+                a.termMatched, a.termTotal, a.termRecallRate * 100,
+                a.leakCount, a.leakClipsAffected,
+                a.meanMelMs, a.meanEncoderMs, a.meanDecodeMs,
+                a.decodeTokPerSec,
+                a.p50TotalMs, a.p95TotalMs,
+                a.e2eContinuous750Ms, a.e2eManualStopMs
+            ))
         }
     }
 

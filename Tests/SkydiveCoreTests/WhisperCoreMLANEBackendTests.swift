@@ -33,7 +33,7 @@ final class WhisperCoreMLANEBackendTests: XCTestCase {
             maxPromptTokens: 999
         )
         XCTAssertEqual(clamped.maxTokens, 16)
-        XCTAssertEqual(clamped.maxPromptTokens, 160)
+        XCTAssertEqual(clamped.maxPromptTokens, 224)
         XCTAssertFalse(clamped.hasRequiredArtifacts)
 
         // SpeechInputBackendFactory honors explicit Apple override
@@ -777,5 +777,70 @@ final class WhisperCoreMLANEBackendTests: XCTestCase {
         XCTAssertEqual(captured[3], .default)
         XCTAssertNil(captured[3].initialPromptText)
         XCTAssertTrue(captured[3].trieBiasTerms.isEmpty)
+    }
+
+    func testWhisperV2PrefillChunkPlannerAndMaxPromptTokensEdgeCases() {
+        // Empty / invalid inputs
+        XCTAssertTrue(WhisperV2PrefillChunkPlanner.planChunks(prefixLength: 0, prefillT: 64).isEmpty)
+        XCTAssertTrue(WhisperV2PrefillChunkPlanner.planChunks(prefixLength: -5, prefillT: 64).isEmpty)
+        XCTAssertTrue(WhisperV2PrefillChunkPlanner.planChunks(prefixLength: 10, prefillT: 0).isEmpty)
+
+        // Single token (context-free <|sot|>) right-aligned into slot 63
+        XCTAssertEqual(
+            WhisperV2PrefillChunkPlanner.planChunks(prefixLength: 1, prefillT: 64),
+            [WhisperV2PrefillChunkPlanner.PrefillChunk(startIndex: 0, count: 1, padCount: 63)]
+        )
+
+        // Exact single full chunk (62 prompt + startofprev + sot = 64)
+        XCTAssertEqual(
+            WhisperV2PrefillChunkPlanner.planChunks(prefixLength: 64, prefillT: 64),
+            [WhisperV2PrefillChunkPlanner.PrefillChunk(startIndex: 0, count: 64, padCount: 0)]
+        )
+
+        // Spillover by 1 token (65 = 64 + 1 right-aligned)
+        XCTAssertEqual(
+            WhisperV2PrefillChunkPlanner.planChunks(prefixLength: 65, prefillT: 64),
+            [
+                WhisperV2PrefillChunkPlanner.PrefillChunk(startIndex: 0, count: 64, padCount: 0),
+                WhisperV2PrefillChunkPlanner.PrefillChunk(startIndex: 64, count: 1, padCount: 63),
+            ]
+        )
+
+        // Exact 2 full chunks (128 = 64 + 64)
+        XCTAssertEqual(
+            WhisperV2PrefillChunkPlanner.planChunks(prefixLength: 128, prefillT: 64),
+            [
+                WhisperV2PrefillChunkPlanner.PrefillChunk(startIndex: 0, count: 64, padCount: 0),
+                WhisperV2PrefillChunkPlanner.PrefillChunk(startIndex: 64, count: 64, padCount: 0),
+            ]
+        )
+
+        // Max V2 Turbo prompt (160 prompt + startofprev + sot = 162 = 64 + 64 + 34)
+        let maxV2 = WhisperV2PrefillChunkPlanner.planChunks(prefixLength: 162, prefillT: 64)
+        XCTAssertEqual(
+            maxV2,
+            [
+                WhisperV2PrefillChunkPlanner.PrefillChunk(startIndex: 0, count: 64, padCount: 0),
+                WhisperV2PrefillChunkPlanner.PrefillChunk(startIndex: 64, count: 64, padCount: 0),
+                WhisperV2PrefillChunkPlanner.PrefillChunk(startIndex: 128, count: 34, padCount: 30),
+            ]
+        )
+        XCTAssertEqual(maxV2.reduce(0) { $0 + $1.count }, 162)
+
+        // Configuration maxPromptTokens clamping (0...224, default 62)
+        let negCfg = WhisperCoreMLANEConfiguration(modelDirectory: "/tmp/m", maxPromptTokens: -10)
+        let defCfg = WhisperCoreMLANEConfiguration(modelDirectory: "/tmp/m")
+        let fullCfg = WhisperCoreMLANEConfiguration(modelDirectory: "/tmp/m", maxPromptTokens: 224)
+        let highCfg = WhisperCoreMLANEConfiguration(modelDirectory: "/tmp/m", maxPromptTokens: 500)
+        XCTAssertEqual(negCfg.maxPromptTokens, 0)
+        XCTAssertEqual(defCfg.maxPromptTokens, 62)
+        XCTAssertEqual(fullCfg.maxPromptTokens, 224)
+        XCTAssertEqual(highCfg.maxPromptTokens, 224)
+
+        // Per-call override clamping (nil or 0...224)
+        XCTAssertNil(WhisperDecodingOptions.default.maxPromptTokensOverride)
+        XCTAssertEqual(WhisperDecodingOptions(maxPromptTokensOverride: -5).maxPromptTokensOverride, 0)
+        XCTAssertEqual(WhisperDecodingOptions(maxPromptTokensOverride: 160).maxPromptTokensOverride, 160)
+        XCTAssertEqual(WhisperDecodingOptions(maxPromptTokensOverride: 999).maxPromptTokensOverride, 224)
     }
 }

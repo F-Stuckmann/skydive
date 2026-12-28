@@ -56,7 +56,7 @@ public struct WhisperCoreMLANEConfiguration: Sendable, Equatable {
         self.modelDirectory = modelDirectory
         self.language = language
         self.maxTokens = max(16, maxTokens)
-        self.maxPromptTokens = max(0, min(160, maxPromptTokens))
+        self.maxPromptTokens = max(0, min(224, maxPromptTokens))
         self.noSpeechThreshold = noSpeechThreshold
         self.logProbThreshold = logProbThreshold
         self.compressionRatioThreshold = compressionRatioThreshold
@@ -175,6 +175,8 @@ public struct WhisperDecodingOptions: Codable, Sendable, Equatable {
     /// When `true` and a `<|startofprev|>` prompt was used, automatically re-decode context-free if the
     /// output echoes the prompt text or term list.
     public let enablePromptEchoGuard: Bool
+    /// Optional per-call override for `<|startofprev|>` prompt token budget (clamped `0...224`).
+    public let maxPromptTokensOverride: Int?
 
     public init(
         beamSize: Int = 1,
@@ -187,7 +189,8 @@ public struct WhisperDecodingOptions: Codable, Sendable, Equatable {
         trieContinuationPlausibilityMargin: Float = 5.0,
         promptTerms: [String] = [],
         initialPromptText: String? = nil,
-        enablePromptEchoGuard: Bool = true
+        enablePromptEchoGuard: Bool = true,
+        maxPromptTokensOverride: Int? = nil
     ) {
         self.beamSize = max(1, min(6, beamSize))
         self.confidenceBeamThreshold = confidenceBeamThreshold
@@ -200,6 +203,38 @@ public struct WhisperDecodingOptions: Codable, Sendable, Equatable {
         self.promptTerms = promptTerms
         self.initialPromptText = initialPromptText
         self.enablePromptEchoGuard = enablePromptEchoGuard
+        self.maxPromptTokensOverride = maxPromptTokensOverride.map { max(0, min(224, $0)) }
+    }
+}
+
+/// Pure, deterministic chunk planner splitting arbitrary Whisper `<|startofprev|>` + `<|sot|>` prefixes
+/// across fixed `T=prefillT` CoreML `MLState` prefill passes, right-aligning the final chunk so `<|sot|>`
+/// always lands in slot `prefillT - 1`.
+public enum WhisperV2PrefillChunkPlanner {
+    public struct PrefillChunk: Sendable, Equatable {
+        public let startIndex: Int
+        public let count: Int
+        public let padCount: Int
+
+        public init(startIndex: Int, count: Int, padCount: Int) {
+            self.startIndex = startIndex
+            self.count = count
+            self.padCount = padCount
+        }
+    }
+
+    public static func planChunks(prefixLength: Int, prefillT: Int) -> [PrefillChunk] {
+        guard prefixLength > 0, prefillT > 0 else { return [] }
+        var chunks: [PrefillChunk] = []
+        var offset = 0
+        while offset < prefixLength {
+            let remaining = prefixLength - offset
+            let count = min(prefillT, remaining)
+            let padCount = (offset + count == prefixLength) ? (prefillT - count) : 0
+            chunks.append(PrefillChunk(startIndex: offset, count: count, padCount: padCount))
+            offset += count
+        }
+        return chunks
     }
 }
 
@@ -1495,10 +1530,14 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
         }
 
         let activeTrie: WhisperHotwordBiasTrie? = (trie?.isEmpty == false) ? trie : nil
+        let effectivePromptCap = min(
+            decodingOptions.maxPromptTokensOverride ?? configuration.maxPromptTokens,
+            max(0, Self.maxDecSeq - 96)
+        )
         let resolvedPrompt = WhisperBeamScoring.resolvePromptTextAndIDs(
             options: decodingOptions,
             tokenizer: tokenizer,
-            maxTokens: min(configuration.maxPromptTokens, Self.prefillT - 2)
+            maxTokens: effectivePromptCap
         )
 
         func runDecoderPass(activeBeamSize: Int, promptTokenIDs: [Int]) throws -> DecodedPassOutput {
@@ -1507,7 +1546,7 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                 : ([WhisperBPETokenizer.startOfPrevTokenID] + promptTokenIDs + [WhisperBPETokenizer.sotTokenID])
             let tDec0 = CFAbsoluteTimeGetCurrent()
             let prefixLen = prefixTokens.count
-            let padCount = Self.prefillT - prefixLen
+            let chunks = WhisperV2PrefillChunkPlanner.planChunks(prefixLength: prefixLen, prefillT: Self.prefillT)
 
             let zeroVal = Float16(0.0)
             let oneVal = Float16(1.0)
@@ -1521,34 +1560,41 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
             let sWriteK = preWrite.strides[2].intValue
             let sWriteT = preWrite.strides[3].intValue
 
-            memset(preEmbeds.dataPointer, 0, preEmbeds.count * MemoryLayout<Float16>.stride)
-            memset(preWrite.dataPointer, 0, preWrite.count * MemoryLayout<Float16>.stride)
+            var finalSOTLogits: MLMultiArray?
+            for chunk in chunks {
+                memset(preEmbeds.dataPointer, 0, preEmbeds.count * MemoryLayout<Float16>.stride)
+                memset(preWrite.dataPointer, 0, preWrite.count * MemoryLayout<Float16>.stride)
 
-            for i in 0..<Self.prefillT {
-                let rowMask = preMaskPtr.advanced(by: i * sMaskT)
-                if i < padCount {
-                    rowMask[0] = zeroVal
-                    for k in 1..<Self.maxDecSeq { rowMask[k] = negInf }
-                } else {
-                    let kPos = i - padCount
-                    writeTokenPosEmbed(tokenID: prefixTokens[kPos], position: kPos, into: preEmbPtr.advanced(by: i * sEmbT))
-                    for k in 0...kPos { rowMask[k] = zeroVal }
-                    for k in (kPos + 1)..<Self.maxDecSeq { rowMask[k] = negInf }
-                    preWritePtr[kPos * sWriteK + i * sWriteT] = oneVal
+                for i in 0..<Self.prefillT {
+                    let rowMask = preMaskPtr.advanced(by: i * sMaskT)
+                    if i < chunk.padCount {
+                        rowMask[0] = zeroVal
+                        for k in 1..<Self.maxDecSeq { rowMask[k] = negInf }
+                    } else {
+                        let kPos = chunk.startIndex + (i - chunk.padCount)
+                        writeTokenPosEmbed(tokenID: prefixTokens[kPos], position: kPos, into: preEmbPtr.advanced(by: i * sEmbT))
+                        for k in 0...kPos { rowMask[k] = zeroVal }
+                        for k in (kPos + 1)..<Self.maxDecSeq { rowMask[k] = negInf }
+                        preWritePtr[kPos * sWriteK + i * sWriteT] = oneVal
+                    }
                 }
-            }
 
-            let preOut = try prefillModel.prediction(
-                from: MLDictionaryFeatureProvider(dictionary: [
-                    "input_embeds": MLFeatureValue(multiArray: preEmbeds),
-                    "cross_k": MLFeatureValue(multiArray: crossK),
-                    "cross_v": MLFeatureValue(multiArray: crossV),
-                    "attention_mask": MLFeatureValue(multiArray: preMask),
-                    "write_mask": MLFeatureValue(multiArray: preWrite),
-                ]),
-                using: state
-            )
-            guard let sotLogits = preOut.featureValue(for: "logits")?.multiArrayValue else {
+                let preOut = try prefillModel.prediction(
+                    from: MLDictionaryFeatureProvider(dictionary: [
+                        "input_embeds": MLFeatureValue(multiArray: preEmbeds),
+                        "cross_k": MLFeatureValue(multiArray: crossK),
+                        "cross_v": MLFeatureValue(multiArray: crossV),
+                        "attention_mask": MLFeatureValue(multiArray: preMask),
+                        "write_mask": MLFeatureValue(multiArray: preWrite),
+                    ]),
+                    using: state
+                )
+                guard let logitsChunk = preOut.featureValue(for: "logits")?.multiArrayValue else {
+                    throw WhisperCoreMLANEError.inferenceFailed("TextDecoder_v2 prefill missing logits")
+                }
+                finalSOTLogits = logitsChunk
+            }
+            guard let sotLogits = finalSOTLogits else {
                 throw WhisperCoreMLANEError.inferenceFailed("TextDecoder_v2 prefill missing logits")
             }
 
@@ -2287,10 +2333,14 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
         let encMs = (CFAbsoluteTimeGetCurrent() - tEnc0) * 1000.0
 
         let activeTrie: WhisperHotwordBiasTrie? = (trie?.isEmpty == false) ? trie : nil
+        let effectiveV1PromptCap = min(
+            decodingOptions.maxPromptTokensOverride ?? configuration.maxPromptTokens,
+            max(0, kvMaxLen - 32)
+        )
         let resolvedPrompt = WhisperBeamScoring.resolvePromptTextAndIDs(
             options: decodingOptions,
             tokenizer: tokenizer,
-            maxTokens: min(configuration.maxPromptTokens, max(0, kvMaxLen - 32))
+            maxTokens: effectiveV1PromptCap
         )
 
         func runDecoderPass(activeBeamSize: Int, promptTokenIDs: [Int]) throws -> DecodedPassOutput {
