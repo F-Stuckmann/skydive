@@ -670,4 +670,61 @@ final class ANESpeechInputTests: XCTestCase {
         XCTAssertEqual(continuousCompleted.count, 1)
         XCTAssertEqual(vad3.lastCompletionReason, .maxDuration)
     }
+
+    func testHysteresisVADReleasesOnHighJitterRealMicRoomNoiseAfterLowInitialFloor() {
+        let rate = 16_000.0
+        func broadbandFrame(sampleCount: Int, targetRMS: Double, seed: UInt64) -> [Float] {
+            var state = seed
+            var raw: [Float] = []
+            raw.reserveCapacity(sampleCount)
+            var sumSq: Double = 0
+            for _ in 0..<sampleCount {
+                var acc: Double = 0
+                for _ in 0..<3 {
+                    state = state &* 6364136223846793005 &+ 1442695040888963407
+                    let u = Double((state >> 33) & 0x7FFF_FFFF) / Double(0x7FFF_FFFF)
+                    acc += (u * 2.0 - 1.0)
+                }
+                let s = acc / 3.0
+                raw.append(Float(s))
+                sumSq += s * s
+            }
+            let rms = sqrt(sumSq / Double(max(1, sampleCount)))
+            let scale = Float(targetRMS / max(rms, 1e-9))
+            return raw.map { $0 * scale }
+        }
+
+        // Reproduce exact runtime.log line 3309 scenario:
+        // 1. 0.2s quiet 0.0003 RMS on mic open -> floor drops to ~0.0003.
+        // 2. 1.5s speech (0.06 RMS).
+        // 3. 2.5s high-jitter broadband room noise fluctuating 0.005..0.019 RMS (max/min > 3.5x)
+        //    plus isolated 0.016 sub-onset spikes.
+        var vad = HysteresisVAD.makeContinuousDictationVAD(maxUtteranceSeconds: 28.0)
+        var wave: [Float] = []
+        wave.append(contentsOf: broadbandFrame(sampleCount: Int(rate * 0.2), targetRMS: 0.0003, seed: 1))
+        let speechCount = Int(rate * 1.5)
+        wave.append(contentsOf: (0..<speechCount).map { i in Float(0.06 * sqrt(2.0) * sin(Double(i) * 0.09)) })
+
+        let frameSamples = Int(rate * 0.020) // 20 ms
+        let frameCount = Int(2.5 / 0.020)
+        var jitterState: UInt64 = 0xCAFE_BABE
+        for idx in 0..<frameCount {
+            jitterState = jitterState &* 6364136223846793005 &+ 1442695040888963407
+            let u = Double((jitterState >> 33) & 0x7FFF_FFFF) / Double(0x7FFF_FFFF)
+            // Fluctuate wildly between 0.005 and 0.019 RMS, with occasional isolated 0.016 spikes.
+            let targetRMS: Double = (idx % 12 == 5) ? 0.016 : (0.005 + u * 0.014)
+            wave.append(contentsOf: broadbandFrame(sampleCount: frameSamples, targetRMS: targetRMS, seed: UInt64(1000 + idx)))
+        }
+
+        let actions = vad.processFrames(monoSamples: wave, sampleRate: rate)
+        let completed = actions.compactMap { action -> [Float]? in
+            if case .utteranceComplete(let seg) = action { return seg }
+            return nil
+        }
+        XCTAssertFalse(completed.isEmpty, "VAD must release on high-jitter broadband room noise after low initial floor")
+        XCTAssertEqual(vad.lastCompletionReason, .hangover)
+        XCTAssertLessThan(Double(completed[0].count) / rate, 4.5)
+        XCTAssertGreaterThan(vad.currentNoiseFloorEstimate, 0.008)
+        XCTAssertFalse(vad.isCurrentlySpeaking)
+    }
 }

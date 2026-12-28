@@ -49,6 +49,7 @@ public struct HysteresisVAD: Sendable {
     private var noiseFloorWarmupFrames: Int = 0
     private var activeSpeechPeakRMS: Float = 0
     private var utterancePeakRMS: Float = 0
+    private var consecutiveSubOnsetResumeFrames: Int = 0
     private var recentFrameRMS: [Float] = []
     private var recentFrameCrestFactors: [Float] = []
     private var preEncodeEmittedForCurrentSilence: Bool = false
@@ -315,63 +316,69 @@ public struct HysteresisVAD: Sendable {
 
         if adaptiveNoiseFloor {
             let maxFloor = maxAdaptiveNoiseFloor
-            let trailCount = max(8, Int((0.30 / max(frameDuration, 0.01)).rounded()))
+            let trailCount = max(10, Int((0.40 / max(frameDuration, 0.01)).rounded()))
             if accumulatedDuration >= 0.50 && recentFrameRMS.count >= trailCount {
-                let trail = recentFrameRMS.suffix(trailCount)
-                var trailMin: Float = .greatestFiniteMagnitude
-                var trailMax: Float = 0
-                var trailSum: Float = 0
-                for v in trail {
-                    if v < trailMin { trailMin = v }
-                    if v > trailMax { trailMax = v }
-                    trailSum += v
-                }
-                let trailMean = trailSum / Float(trail.count)
-                // Path A: Scale-invariant post-speech trailing noise plateau above frozen floor.
-                if utterancePeakRMS >= max(onsetThreshold * 2.5, trailMean * 1.8),
-                   trailMean <= utterancePeakRMS * 0.45,
-                   trailMax <= max(trailMin * 1.45, trailMean * 1.25),
-                   trailMean <= maxFloor,
-                   trailMean > estimatedNoiseFloor
+                let sortedTrail = recentFrameRMS.suffix(trailCount).sorted()
+                let trailP50 = sortedTrail[sortedTrail.count / 2]
+                let trailP80 = sortedTrail[min(sortedTrail.count - 1, Int(Double(sortedTrail.count - 1) * 0.80))]
+                // Path A: Percentile post-speech drop (immune to 20 ms broadband jitter & stray clicks).
+                if utterancePeakRMS >= max(onsetThreshold * 2.5, trailP50 * 2.0),
+                   trailP80 <= utterancePeakRMS * 0.35,
+                   trailP80 <= maxFloor
                 {
-                    estimatedNoiseFloor = max(
-                        estimatedNoiseFloor,
-                        min(maxFloor, estimatedNoiseFloor * 0.3 + trailMean * 0.7)
-                    )
-                    if silenceDuration == 0 && rms < currentEffectiveReleaseThreshold {
-                        silenceDuration = min(
-                            hangoverSeconds * 0.4,
-                            Double(trailCount) * frameDuration * 0.5
+                    let targetFloor = min(maxFloor, trailP80 * 0.90)
+                    if targetFloor > estimatedNoiseFloor {
+                        estimatedNoiseFloor = max(
+                            estimatedNoiseFloor,
+                            estimatedNoiseFloor * 0.25 + targetFloor * 0.75
                         )
+                        if silenceDuration == 0 && rms < currentEffectiveReleaseThreshold {
+                            silenceDuration = min(
+                                hangoverSeconds * 0.45,
+                                Double(trailCount) * frameDuration * 0.5
+                            )
+                        }
                     }
                 }
             }
 
-            // Path B: Scale-invariant stationary broadband ambient hum false-trigger on mic open.
+            // Path B: Stationary jittery broadband ambient room noise without speech.
             let humCount = max(20, Int((1.5 / max(frameDuration, 0.01)).rounded()))
             if accumulatedDuration >= 1.5 && recentFrameRMS.count >= humCount && recentFrameCrestFactors.count >= humCount {
                 let sorted = recentFrameRMS.suffix(humCount).sorted()
                 let p10 = sorted[max(0, Int(Double(sorted.count - 1) * 0.10))]
+                let p75 = sorted[min(sorted.count - 1, Int(Double(sorted.count - 1) * 0.75))]
                 let p90 = sorted[min(sorted.count - 1, Int(Double(sorted.count - 1) * 0.90))]
                 let crestSlice = recentFrameCrestFactors.suffix(humCount)
                 let meanCrest = crestSlice.reduce(Float(0), +) / Float(crestSlice.count)
-                // Flat envelope + broadband crest factor (>= 1.75 distinguishes real room/fan/HVAC
-                // noise at any mic gain from pure single-frequency tones with crest ~sqrt(2)=1.414).
-                if p90 <= maxFloor,
-                   p90 <= max(p10 * 1.35, 0.0008),
-                   p10 > estimatedNoiseFloor * 1.25,
+                if p75 <= maxFloor,
+                   p90 <= max(p10 * 2.6, 0.0008),
+                   p75 > estimatedNoiseFloor * 1.25,
                    meanCrest >= 1.75
                 {
-                    estimatedNoiseFloor = max(estimatedNoiseFloor, min(maxFloor, p10))
+                    let targetFloor = min(maxFloor, p75 * 0.90)
+                    estimatedNoiseFloor = max(estimatedNoiseFloor, targetFloor)
                 }
             }
         }
 
         let dynamicEffRelease = currentEffectiveReleaseThreshold
+        let dynamicEffOnset = currentEffectiveOnsetThreshold
         if rms >= dynamicEffRelease {
-            silenceDuration = 0
-            preEncodeEmittedForCurrentSilence = false
+            if silenceDuration == 0 || rms >= dynamicEffOnset || analysisFrameSeconds == nil {
+                silenceDuration = 0
+                preEncodeEmittedForCurrentSilence = false
+                consecutiveSubOnsetResumeFrames = 0
+            } else {
+                consecutiveSubOnsetResumeFrames += 1
+                if consecutiveSubOnsetResumeFrames >= 2 {
+                    silenceDuration = 0
+                    preEncodeEmittedForCurrentSilence = false
+                    consecutiveSubOnsetResumeFrames = 0
+                }
+            }
         } else {
+            consecutiveSubOnsetResumeFrames = 0
             silenceDuration += frameDuration
         }
 
@@ -430,6 +437,7 @@ public struct HysteresisVAD: Sendable {
         accumulatedDuration = 0
         activeSpeechPeakRMS = 0
         utterancePeakRMS = 0
+        consecutiveSubOnsetResumeFrames = 0
         preEncodeEmittedForCurrentSilence = false
         preRollFrames.removeAll(keepingCapacity: false)
         preRollSamples.removeAll(keepingCapacity: false)
@@ -446,6 +454,7 @@ public struct HysteresisVAD: Sendable {
         accumulatedDuration = 0
         activeSpeechPeakRMS = 0
         utterancePeakRMS = 0
+        consecutiveSubOnsetResumeFrames = 0
         preEncodeEmittedForCurrentSilence = false
         preRollFrames.removeAll(keepingCapacity: false)
         preRollSamples.removeAll(keepingCapacity: false)

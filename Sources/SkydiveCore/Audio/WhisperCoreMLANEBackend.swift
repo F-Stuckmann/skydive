@@ -2103,9 +2103,9 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                 )
             }
 
-            // Lossless parallel speculative verification fast-path (e.g. Turbo 4L draft -> Large-v3 32L verify T=8)
+            // Lossless parallel speculative verification fast-path (e.g. Turbo 4L draft -> Large-v3 32L verify T=16)
+            // Runs identically with or without an active hotword bias trie.
             if activeBeamSize <= 1,
-               activeTrie == nil,
                !draftSpeechTokens.isEmpty,
                let verModel = verifyModel,
                let vEmbeds = verifyEmbeds,
@@ -2122,6 +2122,7 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                 let sVWriteT = vWrite.strides[3].intValue
 
                 var generatedIDs: [Int] = []
+                var specTrieNodes: [Int] = []
                 var sumLogProb: Double = 0
                 var firstTokLP: Float = 0
                 var minTokLP: Float = 0
@@ -2184,6 +2185,7 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                     targetPreds.reserveCapacity(batchLen)
                     targetLogProbs.reserveCapacity(batchLen)
                     let isVeryFirstUtteranceStep = generatedIDs.isEmpty
+                    var batchTrieNodes = specTrieNodes
                     for i in 0..<batchLen {
                         convertLogits(vLogits, rowIndex: i, into: &logitsScratch)
                         WhisperBeamScoring.maskLogits(
@@ -2193,7 +2195,22 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                             vocabSize: Self.vocabSize
                         )
                         let (_, rawLSE) = WhisperBeamScoring.computeMaxAndLogSumExp(logitsScratch)
-                        let (predTok, _) = WhisperCoreMLANEEngine.argmaxWithLogProb(logitsScratch)
+                        let predTok: Int
+                        if let trieRef = activeTrie {
+                            biasedLogitsScratch = logitsScratch
+                            _ = trieRef.applyBias(
+                                to: &biasedLogitsScratch,
+                                activeNodes: batchTrieNodes,
+                                rootBias: decodingOptions.trieRootBias,
+                                continuationBias: decodingOptions.trieContinuationBias,
+                                rootMargin: decodingOptions.trieRootPlausibilityMargin,
+                                continuationMargin: decodingOptions.trieContinuationPlausibilityMargin
+                            )
+                            (predTok, _) = WhisperCoreMLANEEngine.argmaxWithLogProb(biasedLogitsScratch)
+                            batchTrieNodes = trieRef.advance(activeNodes: batchTrieNodes, with: predTok)
+                        } else {
+                            (predTok, _) = WhisperCoreMLANEEngine.argmaxWithLogProb(logitsScratch)
+                        }
                         let lp = predTok < Self.vocabSize && logitsScratch[predTok].isFinite
                             ? (logitsScratch[predTok] - rawLSE)
                             : -10.0
@@ -2220,6 +2237,11 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                         }
                         generatedIDs.append(tok)
                         sumLogProb += Double(lp)
+                    }
+                    if let trieRef = activeTrie {
+                        for tok in eval.acceptedTokens {
+                            specTrieNodes = trieRef.advance(activeNodes: specTrieNodes, with: tok)
+                        }
                     }
 
                     curPos += 1 + eval.matchedDraftCount
