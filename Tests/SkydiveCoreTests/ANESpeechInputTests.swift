@@ -727,4 +727,190 @@ final class ANESpeechInputTests: XCTestCase {
         XCTAssertGreaterThan(vad.currentNoiseFloorEstimate, 0.008)
         XCTAssertFalse(vad.isCurrentlySpeaking)
     }
+
+    func testHysteresisVADPathADoesNotPoisonFloorOnSpeechOnsetOrMidSentencePause() {
+        let rate = 16_000.0
+        func sine(durationSec: Double, rms: Double, freqPhase: Double = 0.09) -> [Float] {
+            let count = Int((rate * durationSec).rounded())
+            let amp = rms * sqrt(2.0)
+            return (0..<count).map { i in Float(amp * sin(Double(i) * freqPhase)) }
+        }
+        func broadband(durationSec: Double, targetRMS: Double, seed: UInt64) -> [Float] {
+            let count = Int((rate * durationSec).rounded())
+            var state = seed
+            var raw: [Float] = []
+            raw.reserveCapacity(count)
+            var sumSq: Double = 0
+            for _ in 0..<count {
+                var acc: Double = 0
+                for _ in 0..<3 {
+                    state = state &* 6364136223846793005 &+ 1442695040888963407
+                    let u = Double((state >> 33) & 0x7FFF_FFFF) / Double(0x7FFF_FFFF)
+                    acc += (u * 2.0 - 1.0)
+                }
+                let s = acc / 3.0
+                raw.append(Float(s))
+                sumSq += s * s
+            }
+            let rms = sqrt(sumSq / Double(max(1, count)))
+            let scale = Float(targetRMS / max(rms, 1e-9))
+            return raw.map { $0 * scale }
+        }
+
+        // 1. Pre-roll + immediate loud onset must NOT trigger Path A 20 ms after onset.
+        var onsetVAD = HysteresisVAD.makeContinuousDictationVAD(maxUtteranceSeconds: 28.0)
+        var onsetWave: [Float] = []
+        onsetWave.append(contentsOf: broadband(durationSec: 0.50, targetRMS: 0.0015, seed: 11))
+        onsetWave.append(contentsOf: sine(durationSec: 0.08, rms: 0.035))
+        onsetWave.append(contentsOf: sine(durationSec: 0.08, rms: 0.120))
+        _ = onsetVAD.processFrames(monoSamples: onsetWave, sampleRate: rate)
+        XCTAssertTrue(onsetVAD.isCurrentlySpeaking)
+        XCTAssertLessThan(
+            onsetVAD.currentNoiseFloorEstimate,
+            0.004,
+            "Pre-roll silence must not trigger Path A right after speech onset"
+        )
+
+        // 2. Exact 20261228T204510Z dynamics: loud syllable + 0.68s quiet pause + softer resumed word.
+        var pauseVAD = HysteresisVAD.makeContinuousDictationVAD(maxUtteranceSeconds: 28.0)
+        var pauseWave: [Float] = []
+        pauseWave.append(contentsOf: broadband(durationSec: 0.50, targetRMS: 0.0012, seed: 21))
+        pauseWave.append(contentsOf: sine(durationSec: 0.15, rms: 0.120))
+        pauseWave.append(contentsOf: sine(durationSec: 0.40, rms: 0.045))
+        pauseWave.append(contentsOf: broadband(durationSec: 0.68, targetRMS: 0.0007, seed: 22))
+        pauseWave.append(contentsOf: sine(durationSec: 0.80, rms: 0.035))
+        pauseWave.append(contentsOf: broadband(durationSec: 1.00, targetRMS: 0.0007, seed: 23))
+
+        let pauseActions = pauseVAD.processFrames(monoSamples: pauseWave, sampleRate: rate)
+        let pauseStarts = pauseActions.filter { $0 == .speechStarted }.count
+        let pauseCompleted = pauseActions.compactMap { action -> [Float]? in
+            if case .utteranceComplete(let seg) = action { return seg }
+            return nil
+        }
+        XCTAssertEqual(pauseStarts, 1)
+        XCTAssertEqual(pauseCompleted.count, 1, "0.68s pause followed by softer speech must stay ONE utterance")
+        XCTAssertEqual(pauseVAD.lastCompletionReason, .hangover)
+        XCTAssertGreaterThanOrEqual(Double(pauseCompleted[0].count) / rate, 2.0)
+        XCTAssertLessThan(pauseVAD.currentNoiseFloorEstimate, 0.005)
+
+        // 3. Loud syllable followed by softer sustained speech (tonal and syllable-modulated broadband).
+        var tonalVAD = HysteresisVAD.makeContinuousDictationVAD(maxUtteranceSeconds: 28.0)
+        var tonalWave: [Float] = []
+        tonalWave.append(contentsOf: broadband(durationSec: 0.50, targetRMS: 0.001, seed: 31))
+        tonalWave.append(contentsOf: sine(durationSec: 0.40, rms: 0.150))
+        tonalWave.append(contentsOf: sine(durationSec: 1.20, rms: 0.030))
+        tonalWave.append(contentsOf: broadband(durationSec: 1.00, targetRMS: 0.001, seed: 32))
+
+        let tonalActions = tonalVAD.processFrames(monoSamples: tonalWave, sampleRate: rate)
+        let tonalCompleted = tonalActions.compactMap { action -> [Float]? in
+            if case .utteranceComplete(let seg) = action { return seg }
+            return nil
+        }
+        XCTAssertEqual(tonalCompleted.count, 1, "Softer sustained tonal speech after loud peak must not split")
+        XCTAssertGreaterThanOrEqual(Double(tonalCompleted[0].count) / rate, 1.9)
+        XCTAssertLessThan(tonalVAD.currentNoiseFloorEstimate, 0.005)
+
+        var modVAD = HysteresisVAD.makeContinuousDictationVAD(maxUtteranceSeconds: 28.0)
+        var modWave: [Float] = []
+        modWave.append(contentsOf: broadband(durationSec: 0.50, targetRMS: 0.001, seed: 41))
+        modWave.append(contentsOf: sine(durationSec: 0.40, rms: 0.150))
+        for k in 0..<30 { // 1.2s of syllable-modulated broadband speech (0.012..0.040 RMS)
+            modWave.append(contentsOf: broadband(durationSec: 0.040, targetRMS: (k % 3 == 0) ? 0.012 : 0.040, seed: UInt64(400 + k)))
+        }
+        modWave.append(contentsOf: broadband(durationSec: 1.00, targetRMS: 0.001, seed: 42))
+
+        let modActions = modVAD.processFrames(monoSamples: modWave, sampleRate: rate)
+        let modCompleted = modActions.compactMap { action -> [Float]? in
+            if case .utteranceComplete(let seg) = action { return seg }
+            return nil
+        }
+        XCTAssertEqual(modCompleted.count, 1, "Softer syllable-modulated speech after loud peak must not split")
+        XCTAssertGreaterThanOrEqual(Double(modCompleted[0].count) / rate, 1.9)
+        XCTAssertLessThan(modVAD.currentNoiseFloorEstimate, 0.005)
+
+        // 4. Dynamic-range continuous speech over elevated 0.015 room noise (mirroring 200958Z/201005Z).
+        var noisyVAD = HysteresisVAD.makeContinuousDictationVAD(maxUtteranceSeconds: 28.0)
+        var noisyWave: [Float] = []
+        noisyWave.append(contentsOf: broadband(durationSec: 0.50, targetRMS: 0.015, seed: 51))
+        for k in 0..<14 { // 3.5s alternating loud (0.12-0.15) and softer (0.035-0.055) syllables over 0.015 noise
+            let speechRMS = (k % 2 == 0) ? (0.12 + Double(k % 4) * 0.01) : (0.035 + Double(k % 3) * 0.01)
+            let speech = sine(durationSec: 0.25, rms: speechRMS, freqPhase: 0.09 + Double(k % 3) * 0.01)
+            let noise = broadband(durationSec: 0.25, targetRMS: 0.015, seed: UInt64(600 + k))
+            noisyWave.append(contentsOf: zip(speech, noise).map { $0 + $1 })
+        }
+        noisyWave.append(contentsOf: broadband(durationSec: 1.50, targetRMS: 0.015, seed: 52))
+
+        let noisyActions = noisyVAD.processFrames(monoSamples: noisyWave, sampleRate: rate)
+        let noisyCompleted = noisyActions.compactMap { action -> [Float]? in
+            if case .utteranceComplete(let seg) = action { return seg }
+            return nil
+        }
+        XCTAssertEqual(noisyCompleted.count, 1, "Dynamic speech over 0.015 room noise must remain a single utterance")
+        XCTAssertEqual(noisyVAD.lastCompletionReason, .hangover)
+        XCTAssertGreaterThanOrEqual(Double(noisyCompleted[0].count) / rate, 3.5)
+        XCTAssertFalse(noisyVAD.isCurrentlySpeaking)
+    }
+
+    func testHysteresisVADObserveNonSpeechSegmentIgnoresTransientBurstsAndCalibratesStationaryNoise() {
+        let rate = 16_000.0
+        func broadband(durationSec: Double, targetRMS: Double, seed: UInt64) -> [Float] {
+            let count = Int((rate * durationSec).rounded())
+            var state = seed
+            var raw: [Float] = []
+            raw.reserveCapacity(count)
+            var sumSq: Double = 0
+            for _ in 0..<count {
+                var acc: Double = 0
+                for _ in 0..<3 {
+                    state = state &* 6364136223846793005 &+ 1442695040888963407
+                    let u = Double((state >> 33) & 0x7FFF_FFFF) / Double(0x7FFF_FFFF)
+                    acc += (u * 2.0 - 1.0)
+                }
+                let s = acc / 3.0
+                raw.append(Float(s))
+                sumSq += s * s
+            }
+            let rms = sqrt(sumSq / Double(max(1, count)))
+            let scale = Float(targetRMS / max(rms, 1e-9))
+            return raw.map { $0 * scale }
+        }
+
+        var vad = HysteresisVAD.makeContinuousDictationVAD(maxUtteranceSeconds: 28.0)
+        let initialFloor = vad.currentNoiseFloorEstimate
+
+        // Empty input & invalid sample rates are safe no-ops.
+        vad.observeNonSpeechSegment(samples: [], sampleRate: rate)
+        vad.observeNonSpeechSegment(samples: broadband(durationSec: 0.4, targetRMS: 0.05, seed: 1), sampleRate: 0)
+        vad.observeNonSpeechSegment(samples: broadband(durationSec: 0.4, targetRMS: 0.05, seed: 2), sampleRate: -16_000)
+        vad.observeNonSpeechSegment(samples: broadband(durationSec: 0.4, targetRMS: 0.05, seed: 3), sampleRate: .nan)
+        vad.observeNonSpeechSegment(samples: broadband(durationSec: 0.4, targetRMS: 0.05, seed: 4), sampleRate: .infinity)
+        XCTAssertEqual(vad.currentNoiseFloorEstimate, initialFloor)
+
+        // Short (<100 ms) loud click burst is ignored.
+        vad.observeNonSpeechSegment(samples: broadband(durationSec: 0.08, targetRMS: 0.15, seed: 5), sampleRate: rate)
+        XCTAssertEqual(vad.currentNoiseFloorEstimate, initialFloor)
+
+        // Non-stationary loud burst (cough / suppressed syllable over quiet silence) is ignored.
+        var burst: [Float] = []
+        burst.append(contentsOf: broadband(durationSec: 0.30, targetRMS: 0.001, seed: 6))
+        burst.append(contentsOf: broadband(durationSec: 0.30, targetRMS: 0.100, seed: 7))
+        burst.append(contentsOf: broadband(durationSec: 0.30, targetRMS: 0.001, seed: 8))
+        vad.observeNonSpeechSegment(samples: burst, sampleRate: rate)
+        XCTAssertEqual(
+            vad.currentNoiseFloorEstimate,
+            initialFloor,
+            "Non-stationary cough/speech burst must not raise the ambient noise floor"
+        )
+
+        // Stationary broadband room noise calibrates the floor monotonically upward toward ~0.020.
+        let stationaryNoise = broadband(durationSec: 0.60, targetRMS: 0.020, seed: 9)
+        var prevFloor = initialFloor
+        for _ in 0..<8 {
+            vad.observeNonSpeechSegment(samples: stationaryNoise, sampleRate: rate)
+            XCTAssertGreaterThanOrEqual(vad.currentNoiseFloorEstimate, prevFloor)
+            prevFloor = vad.currentNoiseFloorEstimate
+        }
+        XCTAssertGreaterThan(vad.currentNoiseFloorEstimate, 0.015)
+        XCTAssertLessThan(vad.currentNoiseFloorEstimate, 0.025)
+    }
 }

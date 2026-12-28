@@ -1488,7 +1488,7 @@ public actor Qwen3ASRHybridBackend: OfflineCapableSpeechInputBackend {
                     frameRMSFloor: speechGate.frameRMSFloor,
                     minPeak: speechGate.minPeak
                 ) else {
-                    vad.observeAmbientNoise(rms: HysteresisVAD.computeRMS(completed))
+                    vad.observeNonSpeechSegment(samples: completed, sampleRate: sampleRate)
                     continue
                 }
                 // Clear live ring buffer once a VAD segment is queued so stopListening() never double-transcribes it.

@@ -4300,7 +4300,7 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
                         sessionRejectedSegments += 1
                         let durSec = Double(completed.count) / sampleRate
                         let segRMS = HysteresisVAD.computeRMS(completed)
-                        vad.observeAmbientNoise(rms: segRMS)
+                        vad.observeNonSpeechSegment(samples: completed, sampleRate: sampleRate)
                         SkydiveRuntimeLogger.shared.info(
                             "stt.whisper",
                             String(
@@ -4382,7 +4382,10 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
             let cleaned = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if let reason = result.suppressionReason {
                 if !reason.contains("repetition_loop") && !reason.contains("compression_ratio") {
-                    vad.observeAmbientNoise(rms: segRMS)
+                    vad.observeNonSpeechSegment(
+                        samples: job.samples,
+                        sampleRate: VoiceProcessingAudioCapture.targetSampleRate
+                    )
                 }
                 SkydiveRuntimeLogger.shared.info(
                     "stt.whisper",

@@ -41,6 +41,7 @@ public struct HysteresisVAD: Sendable {
     private var isSpeaking: Bool = false
     private var silenceDuration: Double = 0
     private var accumulatedDuration: Double = 0
+    private var activeSpeechDuration: Double = 0
     private var preRollFrames: [[Float]] = []
     private var preRollSamples: [Float] = []
     private var pendingSubFrameSamples: [Float] = []
@@ -108,6 +109,41 @@ public struct HysteresisVAD: Sendable {
         let clamped = min(rms, maxAdaptiveNoiseFloor)
         let alpha: Float = 0.45
         estimatedNoiseFloor = max(estimatedNoiseFloor, estimatedNoiseFloor * (1.0 - alpha) + clamped * alpha)
+    }
+
+    /// Calibrates the adaptive noise floor from a rejected or Whisper-suppressed audio segment
+    /// only when its 20 ms frame RMS envelope is genuinely stationary ambient noise, preventing
+    /// transient clicks, coughs, or short suppressed speech bursts from poisoning the floor.
+    public mutating func observeNonSpeechSegment(samples: [Float], sampleRate: Double) {
+        guard adaptiveNoiseFloor, !samples.isEmpty, sampleRate.isFinite, sampleRate > 0 else { return }
+        let frameSamples = max(1, Int((sampleRate * 0.020).rounded()))
+        let frameCount = samples.count / frameSamples
+        guard frameCount >= 5 else { return } // Ignore <100 ms transient clicks
+        var frameRMS: [Float] = []
+        frameRMS.reserveCapacity(frameCount)
+        var offset = 0
+        for _ in 0..<frameCount {
+            var sumSq: Float = 0
+            for i in offset..<(offset + frameSamples) {
+                let s = samples[i]
+                sumSq += s * s
+            }
+            let rms = sqrt(sumSq / Float(frameSamples))
+            if rms.isFinite {
+                frameRMS.append(rms)
+            }
+            offset += frameSamples
+        }
+        guard frameRMS.count >= 5 else { return }
+        frameRMS.sort()
+        let lastIdx = frameRMS.count - 1
+        let p10 = frameRMS[max(0, Int(Double(lastIdx) * 0.10))]
+        let p50 = frameRMS[frameRMS.count / 2]
+        let p80 = frameRMS[min(lastIdx, Int(Double(lastIdx) * 0.80))]
+        // Reject non-stationary bursts (clicks, coughs, short speech over quiet silence).
+        guard p80 <= max(p10 * 3.5, 0.002) else { return }
+        let stationaryRMS = min(p50, max(p10 * 2.0, 0.001))
+        observeAmbientNoise(rms: stationaryRMS)
     }
 
     /// Canonical VAD configuration tuned for continuous dictation across both on-axis and
@@ -256,6 +292,7 @@ public struct HysteresisVAD: Sendable {
                     }
                     speechBuffer.append(contentsOf: monoSamples)
                     accumulatedDuration = Double(speechBuffer.count) / sampleRate
+                    activeSpeechDuration = frameDuration
                     return .speechStarted
                 } else {
                     if useTimePreRoll {
@@ -311,30 +348,48 @@ public struct HysteresisVAD: Sendable {
         // Currently in active speech
         speechBuffer.append(contentsOf: monoSamples)
         accumulatedDuration += frameDuration
+        activeSpeechDuration += frameDuration
         activeSpeechPeakRMS = max(rms, activeSpeechPeakRMS * 0.985)
         utterancePeakRMS = max(utterancePeakRMS, rms)
 
         if adaptiveNoiseFloor {
             let maxFloor = maxAdaptiveNoiseFloor
-            let trailCount = max(10, Int((0.40 / max(frameDuration, 0.01)).rounded()))
-            if accumulatedDuration >= 0.50 && recentFrameRMS.count >= trailCount {
+            let trailCount = max(16, Int((0.80 / max(frameDuration, 0.01)).rounded()))
+            let minActiveTrailDuration = Double(trailCount) * frameDuration
+            if activeSpeechDuration + 1e-6 >= minActiveTrailDuration,
+               recentFrameRMS.count >= trailCount,
+               recentFrameCrestFactors.count >= trailCount
+            {
                 let sortedTrail = recentFrameRMS.suffix(trailCount).sorted()
+                let countMinusOne = sortedTrail.count - 1
+                let trailP10 = sortedTrail[max(0, Int(Double(countMinusOne) * 0.10))]
                 let trailP50 = sortedTrail[sortedTrail.count / 2]
-                let trailP80 = sortedTrail[min(sortedTrail.count - 1, Int(Double(sortedTrail.count - 1) * 0.80))]
-                // Path A: Percentile post-speech drop (immune to 20 ms broadband jitter & stray clicks).
-                if utterancePeakRMS >= max(onsetThreshold * 2.5, trailP50 * 2.0),
-                   trailP80 <= utterancePeakRMS * 0.35,
-                   trailP80 <= maxFloor
+                let trailP70 = sortedTrail[min(countMinusOne, Int(Double(countMinusOne) * 0.70))]
+                let trailP80 = sortedTrail[min(countMinusOne, Int(Double(countMinusOne) * 0.80))]
+                let trailP90 = sortedTrail[min(countMinusOne, Int(Double(countMinusOne) * 0.90))]
+                let trailCrestSlice = recentFrameCrestFactors.suffix(trailCount)
+                let trailMeanCrest = trailCrestSlice.reduce(Float(0), +) / Float(trailCrestSlice.count)
+                // Path A: Stationary broadband post-speech noise plateau holding VAD above release.
+                // Requires elevated lower envelope (not quiet pause), tight quantile spread (not speech-to-silence
+                // transition or dynamic speech), broadband crest factor (not sustained vowel/tone), and drop from peak.
+                if trailP10 >= max(releaseThreshold, estimatedNoiseFloor * 0.50),
+                   trailP80 >= currentEffectiveReleaseThreshold,
+                   utterancePeakRMS >= max(onsetThreshold * 2.5, trailP50 * 2.0),
+                   trailP90 <= utterancePeakRMS * 0.35,
+                   trailP80 <= max(trailP10 * 3.0, 0.001),
+                   trailP90 <= max(trailP10 * 3.5, 0.0015),
+                   trailMeanCrest >= 1.75,
+                   trailP70 <= maxFloor
                 {
-                    let targetFloor = min(maxFloor, trailP80 * 0.90)
+                    let targetFloor = min(maxFloor, min(trailP70 * 0.95, trailP10 * 2.2))
                     if targetFloor > estimatedNoiseFloor {
                         estimatedNoiseFloor = max(
                             estimatedNoiseFloor,
-                            estimatedNoiseFloor * 0.25 + targetFloor * 0.75
+                            estimatedNoiseFloor * 0.70 + targetFloor * 0.30
                         )
                         if silenceDuration == 0 && rms < currentEffectiveReleaseThreshold {
                             silenceDuration = min(
-                                hangoverSeconds * 0.45,
+                                hangoverSeconds * 0.50,
                                 Double(trailCount) * frameDuration * 0.5
                             )
                         }
@@ -344,20 +399,27 @@ public struct HysteresisVAD: Sendable {
 
             // Path B: Stationary jittery broadband ambient room noise without speech.
             let humCount = max(20, Int((1.5 / max(frameDuration, 0.01)).rounded()))
-            if accumulatedDuration >= 1.5 && recentFrameRMS.count >= humCount && recentFrameCrestFactors.count >= humCount {
+            let minActiveHumDuration = Double(humCount) * frameDuration
+            if activeSpeechDuration + 1e-6 >= minActiveHumDuration,
+               recentFrameRMS.count >= humCount,
+               recentFrameCrestFactors.count >= humCount
+            {
                 let sorted = recentFrameRMS.suffix(humCount).sorted()
                 let p10 = sorted[max(0, Int(Double(sorted.count - 1) * 0.10))]
                 let p75 = sorted[min(sorted.count - 1, Int(Double(sorted.count - 1) * 0.75))]
                 let p90 = sorted[min(sorted.count - 1, Int(Double(sorted.count - 1) * 0.90))]
                 let crestSlice = recentFrameCrestFactors.suffix(humCount)
                 let meanCrest = crestSlice.reduce(Float(0), +) / Float(crestSlice.count)
-                if p75 <= maxFloor,
+                if p10 >= max(releaseThreshold, estimatedNoiseFloor * 0.50),
+                   p75 <= maxFloor,
                    p90 <= max(p10 * 2.6, 0.0008),
                    p75 > estimatedNoiseFloor * 1.25,
                    meanCrest >= 1.75
                 {
-                    let targetFloor = min(maxFloor, p75 * 0.90)
-                    estimatedNoiseFloor = max(estimatedNoiseFloor, targetFloor)
+                    let targetFloor = min(maxFloor, min(p75 * 0.90, p10 * 1.8))
+                    if targetFloor > estimatedNoiseFloor {
+                        estimatedNoiseFloor = max(estimatedNoiseFloor, targetFloor)
+                    }
                 }
             }
         }
@@ -435,6 +497,7 @@ public struct HysteresisVAD: Sendable {
         isSpeaking = false
         silenceDuration = 0
         accumulatedDuration = 0
+        activeSpeechDuration = 0
         activeSpeechPeakRMS = 0
         utterancePeakRMS = 0
         consecutiveSubOnsetResumeFrames = 0
@@ -452,6 +515,7 @@ public struct HysteresisVAD: Sendable {
         isSpeaking = false
         silenceDuration = 0
         accumulatedDuration = 0
+        activeSpeechDuration = 0
         activeSpeechPeakRMS = 0
         utterancePeakRMS = 0
         consecutiveSubOnsetResumeFrames = 0
