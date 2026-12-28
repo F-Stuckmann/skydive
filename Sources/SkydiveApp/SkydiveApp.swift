@@ -37,7 +37,13 @@ struct SkydiveMacApp: App {
                     )
                 },
                 onResetAllHotkeys: { appDelegate.resetAllHotkeysToDefaults() },
-                onRefreshKeyboards: { appDelegate.refreshAttachedKeyboards() }
+                onRefreshKeyboards: { appDelegate.refreshAttachedKeyboards() },
+                onCheckForUpdates: { appDelegate.checkForUpdates(silent: false) },
+                onInstallUpdate: { appDelegate.installLatestUpdateFromGitHub() },
+                onCancelUpdate: { appDelegate.cancelActiveUpdate() },
+                onDownloadDefaultModels: { force in appDelegate.downloadDefaultModels(force: force) },
+                onCancelModelDownload: { appDelegate.cancelModelDownload() },
+                onOpenModelsFolder: { appDelegate.openModelsFolder() }
             )
         } label: {
             SkydiveMenuBarLabel(viewModel: appDelegate.viewModel)
@@ -108,6 +114,10 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
     private var curatorWindowController: FlaggedDatasetCuratorWindowController?
     private var permissionPollTimer: Timer?
     private var wakeObserver: NSObjectProtocol?
+    private let updateManager = SkydiveUpdateManager()
+    private let modelManager = SkydiveModelManager()
+    private var activeUpdateTask: Task<Void, Never>?
+    private var activeModelDownloadTask: Task<Void, Never>?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -206,6 +216,198 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         viewModel.refresh()
+        viewModel.modelStatuses = modelManager.statusSnapshot()
+        checkForUpdates(silent: true)
+    }
+
+    // MARK: - GitHub Self-Update & Default Model Downloads
+
+    func checkForUpdates(silent: Bool) {
+        guard !viewModel.isCheckingOrUpdating else { return }
+        if !silent {
+            viewModel.isCheckingOrUpdating = true
+            viewModel.updateProgress = UpdateProgressSnapshot(
+                phase: .checking,
+                fractionCompleted: 0.1,
+                message: "Checking GitHub for updates..."
+            )
+        }
+        activeUpdateTask?.cancel()
+        activeUpdateTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let result = try await self.updateManager.checkForUpdates(source: .auto)
+                await MainActor.run {
+                    self.viewModel.isCheckingOrUpdating = false
+                    self.viewModel.availableUpdate = result
+                    switch result.strategy {
+                    case .githubReleaseArchive(let release, _, _):
+                        self.viewModel.updateProgress = UpdateProgressSnapshot(
+                            phase: .updateAvailable,
+                            fractionCompleted: 0,
+                            message: "Update available: \(release.tagName)"
+                        )
+                    case .gitPullAndRebuild(_, let branch, let behind, let commit):
+                        let suffix = commit.isEmpty ? "" : " (\(commit))"
+                        self.viewModel.updateProgress = UpdateProgressSnapshot(
+                            phase: .updateAvailable,
+                            fractionCompleted: 0,
+                            message: "\(behind) commit(s) behind \(branch)\(suffix)"
+                        )
+                    case .upToDate(_, _, let detail):
+                        if !silent {
+                            self.viewModel.updateProgress = UpdateProgressSnapshot(
+                                phase: .upToDate,
+                                fractionCompleted: 1.0,
+                                message: detail
+                            )
+                        } else if let warning = result.warningMessage, !warning.isEmpty {
+                            self.viewModel.updateProgress = .idle
+                        } else {
+                            self.viewModel.updateProgress = UpdateProgressSnapshot(
+                                phase: .upToDate,
+                                fractionCompleted: 1.0,
+                                message: detail
+                            )
+                        }
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    self.viewModel.isCheckingOrUpdating = false
+                    if !silent {
+                        self.viewModel.updateProgress = UpdateProgressSnapshot(
+                            phase: .failed,
+                            fractionCompleted: 0,
+                            message: error.localizedDescription
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    func installLatestUpdateFromGitHub() {
+        guard !viewModel.isCheckingOrUpdating else { return }
+        viewModel.isCheckingOrUpdating = true
+        viewModel.updateProgress = UpdateProgressSnapshot(
+            phase: .checking,
+            fractionCompleted: 0.05,
+            message: "Checking GitHub for latest version..."
+        )
+        activeUpdateTask?.cancel()
+        activeUpdateTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let checked: UpdateCheckResult
+                if let cached = self.viewModel.availableUpdate, cached.hasUpdate {
+                    checked = cached
+                } else {
+                    let autoResult = try await self.updateManager.checkForUpdates(source: .auto)
+                    if autoResult.hasUpdate {
+                        checked = autoResult
+                    } else {
+                        checked = try await self.updateManager.checkForUpdates(source: .auto, forceReinstall: true)
+                    }
+                }
+
+                await MainActor.run {
+                    self.viewModel.availableUpdate = checked
+                }
+
+                let outcome = try await self.updateManager.performUpdate(plan: checked) { [weak self] snapshot in
+                    Task { @MainActor [weak self] in
+                        self?.viewModel.updateProgress = snapshot
+                    }
+                }
+
+                await MainActor.run {
+                    switch outcome {
+                    case .relaunchScheduled:
+                        SkydiveRuntimeLogger.shared.info("updater", "update staged; terminating for relaunch")
+                        NSApplication.shared.terminate(nil)
+                    case .alreadyUpToDate(let detail):
+                        self.viewModel.isCheckingOrUpdating = false
+                        self.viewModel.updateProgress = UpdateProgressSnapshot(
+                            phase: .upToDate,
+                            fractionCompleted: 1.0,
+                            message: detail
+                        )
+                    }
+                }
+            } catch is CancellationError {
+                await MainActor.run {
+                    self.viewModel.isCheckingOrUpdating = false
+                    self.viewModel.updateProgress = .idle
+                }
+            } catch {
+                await MainActor.run {
+                    self.viewModel.isCheckingOrUpdating = false
+                    self.viewModel.updateProgress = UpdateProgressSnapshot(
+                        phase: .failed,
+                        fractionCompleted: 0,
+                        message: error.localizedDescription
+                    )
+                }
+            }
+        }
+    }
+
+    func cancelActiveUpdate() {
+        activeUpdateTask?.cancel()
+        activeUpdateTask = nil
+        viewModel.isCheckingOrUpdating = false
+        viewModel.updateProgress = .idle
+    }
+
+    func downloadDefaultModels(force: Bool = false) {
+        guard !viewModel.isDownloadingModels else { return }
+        viewModel.isDownloadingModels = true
+        viewModel.modelDownloadError = nil
+        activeModelDownloadTask?.cancel()
+        activeModelDownloadTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let updated = try await self.modelManager.downloadDefaultModels(force: force) { [weak self] progress in
+                    Task { @MainActor [weak self] in
+                        self?.viewModel.activeModelDownload = progress
+                    }
+                }
+                await MainActor.run {
+                    self.viewModel.modelStatuses = updated
+                    self.viewModel.isDownloadingModels = false
+                    self.viewModel.activeModelDownload = nil
+                }
+                _ = await self.viewModel.orchestrator.reloadDefaultBackends()
+            } catch is CancellationError {
+                await MainActor.run {
+                    self.viewModel.isDownloadingModels = false
+                    self.viewModel.activeModelDownload = nil
+                    self.viewModel.modelStatuses = self.modelManager.statusSnapshot()
+                }
+            } catch {
+                await MainActor.run {
+                    self.viewModel.isDownloadingModels = false
+                    self.viewModel.activeModelDownload = nil
+                    self.viewModel.modelDownloadError = error.localizedDescription
+                    self.viewModel.modelStatuses = self.modelManager.statusSnapshot()
+                }
+            }
+        }
+    }
+
+    func cancelModelDownload() {
+        activeModelDownloadTask?.cancel()
+        activeModelDownloadTask = nil
+        viewModel.isDownloadingModels = false
+        viewModel.activeModelDownload = nil
+        viewModel.modelStatuses = modelManager.statusSnapshot()
+    }
+
+    func openModelsFolder() {
+        let dir = modelManager.modelsDirectory
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(dir)
     }
 
     func applicationWillTerminate(_ notification: Notification) {

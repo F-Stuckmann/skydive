@@ -306,12 +306,12 @@ public final class SkydiveOrchestrator {
     public var onStateChange: (@MainActor (SkydiveStateSnapshot) -> Void)?
     public var onWindowHighlight: (@MainActor (CodableRect, String) -> Void)?
 
-    private let backend: any StochasticModelBackend
-    private let executionHarness: any ExecutionHarnessProtocol
-    private let directDictationHarness: any ExecutionHarnessProtocol
+    private var backend: any StochasticModelBackend
+    private var executionHarness: any ExecutionHarnessProtocol
+    private var directDictationHarness: any ExecutionHarnessProtocol
     private let integrityGate: any ActuatorIntegrityChecking
-    private let reader: StochasticContentReader
-    private let speechInput: any SpeechInputBackend
+    private var reader: StochasticContentReader
+    private var speechInput: any SpeechInputBackend
     private let speechOutput: any SpeechOutputBackend
     private let cursorInspector: any CursorInspector
     private let textInjector: any TextInjector
@@ -333,7 +333,7 @@ public final class SkydiveOrchestrator {
     private var lastTurnInjectionError: String?
     private var rollingContinuityBuffer = RollingDictationContinuityBuffer()
     private let windowOCRContextProvider: CachedWindowOCRContextProvider
-    private let windowContextSummarizer: WindowContextSummarizer?
+    private var windowContextSummarizer: WindowContextSummarizer?
     private var windowContextSummaryTask: Task<Void, Never>?
     private var cachedUserGlossary: [String] = []
     private var backgroundContextRefreshTask: Task<Void, Never>?
@@ -889,6 +889,45 @@ public final class SkydiveOrchestrator {
         state.activeSpeechBackendName = sttLabel
         state.activeBackendName = llmLabel
         return (sttLabel, llmLabel)
+    }
+
+    /// Re-probes and swaps default STT/LLM/context backends after new models are downloaded on disk.
+    /// Safely no-ops the swap when a dictation/processing session is currently active.
+    public func reloadDefaultBackends(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) async -> (sttLabel: String, llmLabel: String) {
+        guard !state.isListening && !state.isProcessing else {
+            return await probeStackHealth()
+        }
+
+        let compositeBackend = CompositeStochasticBackend.makeDefaultMacOSStack(environment: environment)
+        let newSpeech = SpeechInputBackendFactory.makeDefault(environment: environment)
+        let contextBackend: any StochasticModelBackend
+        if let ctxCfg = MetalDecodeBackendConfiguration.forContextSummarizer(environment: environment) {
+            contextBackend = MetalDirectDecodeBackend(configuration: ctxCfg)
+        } else {
+            contextBackend = compositeBackend
+        }
+
+        self.backend = compositeBackend
+        self.speechInput = newSpeech
+        self.executionHarness = SkydiveExecutionHarness(backend: compositeBackend)
+        self.directDictationHarness = SkydiveExecutionHarness(
+            backend: compositeBackend,
+            budget: .realtimeDictation
+        )
+        self.reader = StochasticContentReader(backend: compositeBackend)
+        self.windowContextSummarizer = WindowContextSummarizer(
+            backend: contextBackend,
+            ocrContextProvider: windowOCRContextProvider
+        )
+        prewarmSpeechBackend()
+        let health = await probeStackHealth()
+        SkydiveRuntimeLogger.shared.info(
+            "orchestrator",
+            "reloaded default backends stt=\"\(health.sttLabel)\" llm=\"\(health.llmLabel)\""
+        )
+        return health
     }
 
     // MARK: - FSM Event Dispatch & Effect Interpreter

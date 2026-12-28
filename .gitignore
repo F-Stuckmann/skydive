@@ -4,6 +4,7 @@
 *.xcworkspace
 .DS_Store
 DerivedData/
+dist/
 experiments/
 finetune-data/
 __pycache__/

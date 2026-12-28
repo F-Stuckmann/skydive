@@ -1,0 +1,661 @@
+import CryptoKit
+import Foundation
+import XCTest
+@testable import SkydiveCore
+
+final class DistributionUpdateAndModelDownloadTests: XCTestCase {
+    // MARK: - 1. SemanticVersion
+
+    func testSemanticVersionParsingAndPrecedence() {
+        XCTAssertEqual(SemanticVersion.parse("v0.2.0")?.description, "0.2.0")
+        XCTAssertEqual(SemanticVersion.parse("0.2.0")?.major, 0)
+        XCTAssertEqual(SemanticVersion.parse("1.10.2")?.minor, 10)
+        XCTAssertEqual(SemanticVersion.parse("V2.0.0")?.major, 2)
+
+        let alpha = SemanticVersion.parse("1.0.0-alpha.1")!
+        let beta = SemanticVersion.parse("1.0.0-beta.1")!
+        let beta2 = SemanticVersion.parse("1.0.0-beta.2")!
+        let beta10 = SemanticVersion.parse("1.0.0-beta.10")!
+        let stable = SemanticVersion.parse("1.0.0")!
+        let stableWithBuild = SemanticVersion.parse("1.0.0+build.55")!
+        let patch = SemanticVersion.parse("1.0.1")!
+
+        XCTAssertLessThan(alpha, beta)
+        XCTAssertLessThan(beta, beta2)
+        XCTAssertLessThan(beta2, beta10)
+        XCTAssertLessThan(beta10, stable)
+        XCTAssertEqual(stable, stableWithBuild)
+        XCTAssertFalse(stable < stableWithBuild)
+        XCTAssertLessThan(stable, patch)
+        XCTAssertLessThan(SemanticVersion.parse("0.9.9")!, SemanticVersion.parse("0.10.0")!)
+
+        // Invalid inputs
+        for bad in ["", "   ", "v", "abc", "1.2", "1.2.3.4", "-1.0.0", "1.-2.3", "1.2.x", "1.2.3-", "1.2.3+"] {
+            XCTAssertNil(SemanticVersion.parse(bad), "Expected nil for invalid SemVer '\(bad)'")
+        }
+    }
+
+    // MARK: - 2. SHA256ChecksumVerifier
+
+    func testSHA256VerifierAndSumsParsing() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let emptyURL = dir.appendingPathComponent("empty.bin")
+        try Data().write(to: emptyURL)
+        XCTAssertEqual(
+            try SHA256ChecksumVerifier.sha256Hex(fileURL: emptyURL),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        )
+
+        let abcURL = dir.appendingPathComponent("abc.bin")
+        try Data("abc".utf8).write(to: abcURL)
+        XCTAssertEqual(
+            try SHA256ChecksumVerifier.sha256Hex(fileURL: abcURL),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        )
+
+        // Multi-chunk (> 1 MB) deterministic file hash check against in-memory CryptoKit
+        let largeData = Data(repeating: 0x5A, count: 1_500_000)
+        let largeURL = dir.appendingPathComponent("large.bin")
+        try largeData.write(to: largeURL)
+        let expectedLarge = SHA256.hash(data: largeData).map { String(format: "%02x", $0) }.joined()
+        XCTAssertEqual(try SHA256ChecksumVerifier.sha256Hex(fileURL: largeURL), expectedLarge)
+
+        // Missing file throws
+        XCTAssertThrowsError(try SHA256ChecksumVerifier.sha256Hex(fileURL: dir.appendingPathComponent("missing.bin")))
+
+        // SHA256SUMS.txt parsing edge cases
+        let sumsText = """
+        # Release checksums
+        
+        ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  Skydive-v0.2.0-macos-arm64.zip
+        e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 *install.sh
+        BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD  ./Skydive-v0.2.0-macos-arm64.dmg
+        notahash  ignored.bin
+        """
+        let parsed = SHA256ChecksumVerifier.parseSHA256Sums(sumsText)
+        XCTAssertEqual(parsed["Skydive-v0.2.0-macos-arm64.zip"], "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        XCTAssertEqual(parsed["install.sh"], "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        XCTAssertEqual(parsed["Skydive-v0.2.0-macos-arm64.dmg"], "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        XCTAssertNil(parsed["ignored.bin"])
+    }
+
+    // MARK: - 3. SkydiveArtifactPaths & Backend Resolution
+
+    func testArtifactPathsOverrideAndFallback() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let modelsDir = dir.appendingPathComponent("models", isDirectory: true)
+        let whisperDir = modelsDir.appendingPathComponent("whisper-large-v3-turbo-ane", isDirectory: true)
+        let llmDir = modelsDir.appendingPathComponent("qwen3-1.7b-4bit", isDirectory: true)
+        try FileManager.default.createDirectory(at: whisperDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: llmDir, withIntermediateDirectories: true)
+
+        for rel in DefaultModelDescriptor.whisperLargeV3TurboANE.requiredRelativeFiles {
+            let itemURL = whisperDir.appendingPathComponent(rel)
+            if rel.hasSuffix(".mlmodelc") {
+                try FileManager.default.createDirectory(at: itemURL, withIntermediateDirectories: true)
+            } else {
+                try Data("{}".utf8).write(to: itemURL)
+            }
+        }
+        let llmWeights = llmDir.appendingPathComponent("qwen3_base_instruct_q4_g64.bin")
+        let llmTok = llmDir.appendingPathComponent("tokenizer.json")
+        try Data([1, 2, 3, 4]).write(to: llmWeights)
+        try Data("{}".utf8).write(to: llmTok)
+
+        let env = ["SKYDIVE_MODELS_DIR": modelsDir.path]
+        let resolvedWhisper = SkydiveArtifactPaths.resolveLegacyPath(
+            "experiments/models/whisper-large-v3-turbo-ane",
+            environment: env
+        )
+        XCTAssertEqual(resolvedWhisper, whisperDir.path)
+
+        let resolvedWeights = SkydiveArtifactPaths.resolveLegacyPath(
+            ".build/qwen3_base_instruct_q4_g64.bin",
+            environment: env
+        )
+        XCTAssertEqual(resolvedWeights, llmWeights.path)
+
+        let resolvedTok = SkydiveArtifactPaths.resolveLegacyPath(
+            "experiments/models/qwen3-1.7b-4bit/tokenizer.json",
+            environment: env
+        )
+        XCTAssertEqual(resolvedTok, llmTok.path)
+
+        let whisperCfg = WhisperCoreMLANEConfiguration.fromEnvironment(env)
+        XCTAssertEqual(whisperCfg?.modelDirectory, whisperDir.path)
+
+        // Bundled helper resolution inside a synthetic .app
+        let fakeApp = dir.appendingPathComponent("Skydive.app", isDirectory: true)
+        let helpersDir = fakeApp.appendingPathComponent("Contents/Helpers", isDirectory: true)
+        let macosDir = fakeApp.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        try FileManager.default.createDirectory(at: helpersDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: macosDir, withIntermediateDirectories: true)
+        let plist = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.test.skydive</string></dict></plist>
+        """
+        try plist.write(to: fakeApp.appendingPathComponent("Contents/Info.plist"), atomically: true, encoding: .utf8)
+        let helperBin = helpersDir.appendingPathComponent("qwen3_metal_single_encoder")
+        try Data("#!/bin/sh\n".utf8).write(to: helperBin)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helperBin.path)
+
+        if let fakeBundle = Bundle(url: fakeApp) {
+            let resolved = SkydiveArtifactPaths.resolveBinaryWithSource(
+                named: "qwen3_metal_single_encoder",
+                legacyRelativePath: ".build/qwen3_metal_single_encoder",
+                environment: env,
+                bundle: fakeBundle
+            )
+            XCTAssertEqual(resolved.path, helperBin.path)
+            XCTAssertEqual(resolved.source, .appBundle)
+        }
+    }
+
+    // MARK: - 4. Qwen3SafetensorsToQ4Packer
+
+    func testQwen3SafetensorsPackerRoundTripAndErrorEdgeCases() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let layout = Qwen3Q4ModelLayout(
+            hiddenSize: 64,
+            intermediateSize: 64,
+            numLayers: 1,
+            vocabSize: 4,
+            groupSize: 64
+        )
+
+        // Synthetic safetensors with tied lm_head
+        let tiedSrc = dir.appendingPathComponent("tied.safetensors")
+        try writeSyntheticQwen3Safetensors(to: tiedSrc, layout: layout, includeExplicitLMHead: false)
+        let tiedDst = dir.appendingPathComponent("tied.bin")
+        let packerProgress = ProgressRecorder()
+        try Qwen3SafetensorsToQ4Packer.pack(sourceURL: tiedSrc, destinationURL: tiedDst, layout: layout) { p in
+            packerProgress.record(p)
+        }
+
+        let packed = try Data(contentsOf: tiedDst)
+        XCTAssertEqual(packed.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 0, as: UInt32.self).littleEndian }, Qwen3SafetensorsToQ4Packer.magicQ4)
+        XCTAssertEqual(packed.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self).littleEndian }, 1)
+        XCTAssertEqual(packed.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 8, as: UInt32.self).littleEndian }, 64)
+        XCTAssertEqual(packed.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 12, as: UInt32.self).littleEndian }, 64)
+        XCTAssertEqual(packed.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 16, as: UInt32.self).littleEndian }, 1)
+        XCTAssertEqual(packed.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 20, as: UInt32.self).littleEndian }, 4)
+        XCTAssertEqual(packed.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 24, as: UInt32.self).littleEndian }, 64)
+        XCTAssertEqual(packerProgress.last, 1.0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tiedDst.appendingPathExtension("tmp").path))
+
+        // Verify first embedding row dequantization (scale=1.0, bias=0.0, nibbles 0..15 repeating)
+        let embFirstFP16 = packed.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 32, as: UInt16.self).littleEndian }
+        let embSecondFP16 = packed.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 34, as: UInt16.self).littleEndian }
+        XCTAssertEqual(Float16(bitPattern: embFirstFP16), Float16(0.0))
+        XCTAssertEqual(Float16(bitPattern: embSecondFP16), Float16(1.0))
+
+        // Verify exact half-byte interleaved Q4 nibble packing on synthetic 32-element sequence 0..15, 0..15
+        var u32Words: [UInt32] = [0, 0, 0, 0]
+        for i in 0..<32 {
+            let wordIdx = i / 8
+            let nibIdx = i % 8
+            let val = UInt32(i % 16)
+            u32Words[wordIdx] |= (val << UInt32(nibIdx * 4))
+        }
+        var u32Data = Data()
+        for w in u32Words {
+            var le = w.littleEndian
+            withUnsafeBytes(of: &le) { u32Data.append(contentsOf: $0) }
+        }
+        var outNib = [UInt8](repeating: 0, count: 16)
+        u32Data.withUnsafeBytes { raw in
+            Qwen3SafetensorsToQ4Packer.repackRowQ4(u32Bytes: raw, byteOffset: 0, k: 32, into: &outNib, outOffset: 0)
+        }
+        for j in 0..<16 {
+            let expected = UInt8(j) | (UInt8(j) << 4)
+            XCTAssertEqual(outNib[j], expected, "Mismatch at interleaved byte \(j)")
+        }
+
+        // Explicit lm_head produces identical size
+        let explicitSrc = dir.appendingPathComponent("explicit.safetensors")
+        try writeSyntheticQwen3Safetensors(to: explicitSrc, layout: layout, includeExplicitLMHead: true)
+        let explicitDst = dir.appendingPathComponent("explicit.bin")
+        try Qwen3SafetensorsToQ4Packer.pack(sourceURL: explicitSrc, destinationURL: explicitDst, layout: layout)
+        XCTAssertEqual(try Data(contentsOf: explicitDst).count, packed.count)
+
+        // Error edge cases
+        let truncated = dir.appendingPathComponent("truncated.safetensors")
+        try Data([1, 2, 3]).write(to: truncated)
+        XCTAssertThrowsError(try Qwen3SafetensorsToQ4Packer.pack(sourceURL: truncated, destinationURL: dir.appendingPathComponent("out1.bin"), layout: layout))
+
+        let badJSON = dir.appendingPathComponent("badjson.safetensors")
+        var badJSONData = Data()
+        let len: UInt64 = 5
+        var lenLE = len.littleEndian
+        withUnsafeBytes(of: &lenLE) { badJSONData.append(contentsOf: $0) }
+        badJSONData.append(Data("{bad}".utf8))
+        try badJSONData.write(to: badJSON)
+        XCTAssertThrowsError(try Qwen3SafetensorsToQ4Packer.pack(sourceURL: badJSON, destinationURL: dir.appendingPathComponent("out2.bin"), layout: layout))
+
+        let badGroup = Qwen3Q4ModelLayout(hiddenSize: 64, intermediateSize: 64, numLayers: 1, vocabSize: 4, groupSize: 48)
+        XCTAssertThrowsError(try Qwen3SafetensorsToQ4Packer.pack(sourceURL: tiedSrc, destinationURL: dir.appendingPathComponent("out3.bin"), layout: badGroup))
+    }
+
+    // MARK: - 5. SkydiveModelManager
+
+    func testModelManagerDownloadVerifyPackAndFailureCleanup() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let modelsDir = dir.appendingPathComponent("models", isDirectory: true)
+        let fakeRepoRoot = dir.appendingPathComponent("no-repo", isDirectory: true)
+        let env = ["SKYDIVE_MODELS_DIR": modelsDir.path, "SKYDIVE_REPO_ROOT": fakeRepoRoot.path]
+
+        let layout = Qwen3Q4ModelLayout(hiddenSize: 64, intermediateSize: 64, numLayers: 1, vocabSize: 4, groupSize: 64)
+        let sfURL = dir.appendingPathComponent("fixture.safetensors")
+        try writeSyntheticQwen3Safetensors(to: sfURL, layout: layout, includeExplicitLMHead: false)
+        let sfData = try Data(contentsOf: sfURL)
+        let sfHash = SHA256.hash(data: sfData).map { String(format: "%02x", $0) }.joined()
+
+        let fileA = Data("mel".utf8)
+        let fileAHash = SHA256.hash(data: fileA).map { String(format: "%02x", $0) }.joined()
+        let whisperTreeJSON = """
+        [
+          {"type":"file","path":"openai_whisper-large-v3-v20240930_turbo_632MB/MelSpectrogram.mlmodelc/model.mil","size":3,"lfs":{"oid":"\(fileAHash)"}},
+          {"type":"file","path":"openai_whisper-large-v3-v20240930_turbo_632MB/AudioEncoder.mlmodelc/model.mil","size":3},
+          {"type":"file","path":"openai_whisper-large-v3-v20240930_turbo_632MB/TextDecoder.mlmodelc/model.mil","size":3}
+        ]
+        """
+        let qwenTreeJSON = """
+        [
+          {"type":"file","path":"model.safetensors","size":\(sfData.count),"lfs":{"oid":"\(sfHash)"}}
+        ]
+        """
+
+        let transport = MockModelDownloadTransport(
+            jsonResponses: [
+                "whisperkit-coreml/tree": (Data(whisperTreeJSON.utf8), 200),
+                "Qwen3-1.7B-4bit/tree": (Data(qwenTreeJSON.utf8), 200),
+            ],
+            fileResponses: [
+                "MelSpectrogram.mlmodelc/model.mil": fileA,
+                "AudioEncoder.mlmodelc/model.mil": Data("enc".utf8),
+                "TextDecoder.mlmodelc/model.mil": Data("dec".utf8),
+                "whisper-large-v3-turbo/resolve/main/tokenizer.json": Data("{}".utf8),
+                "Qwen3-1.7B-4bit/resolve/main/tokenizer.json": Data("{}".utf8),
+                "Qwen3-1.7B-4bit/resolve/main/model.safetensors": sfData,
+                "Qwen3-1.7B-4bit/resolve/main/config.json": Data("{}".utf8),
+            ]
+        )
+
+        let manager = SkydiveModelManager(transport: transport, environment: env, llmLayout: layout)
+        let whisperProgress = ProgressRecorder()
+        let whisperStatus = try await manager.downloadModel(.whisperLargeV3TurboANE, force: true) { p in
+            whisperProgress.record(p.fractionCompleted)
+        }
+        XCTAssertTrue(whisperStatus.isInstalled)
+        XCTAssertEqual(whisperStatus.resolvedSource, .userModelsStore)
+        XCTAssertEqual(whisperProgress.last, 1.0)
+
+        let llmStatus = try await manager.downloadModel(.qwen3Instruct1_7BQ4, force: true)
+        XCTAssertTrue(llmStatus.isInstalled)
+        XCTAssertEqual(llmStatus.resolvedSource, .userModelsStore)
+        let installedLLMDir = modelsDir.appendingPathComponent("qwen3-1.7b-4bit")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: installedLLMDir.appendingPathComponent("qwen3_base_instruct_q4_g64.bin").path))
+        // Raw safetensors must be removed after packing
+        XCTAssertFalse(FileManager.default.fileExists(atPath: installedLLMDir.appendingPathComponent("model.safetensors").path))
+
+        // Already installed skip when force == false
+        let callsBefore = transport.downloadCallCount
+        _ = try await manager.downloadModel(.whisperLargeV3TurboANE, force: false)
+        XCTAssertEqual(transport.downloadCallCount, callsBefore)
+
+        // Path traversal rejected
+        XCTAssertThrowsError(try SkydiveModelManager.validateRelativePath("../escape"))
+        XCTAssertThrowsError(try SkydiveModelManager.validateRelativePath("/abs/path"))
+
+        // Checksum mismatch aborts & leaves no staging dirs behind
+        let badTransport = MockModelDownloadTransport(
+            jsonResponses: [
+                "whisperkit-coreml/tree": (Data("""
+                [{"type":"file","path":"openai_whisper-large-v3-v20240930_turbo_632MB/MelSpectrogram.mlmodelc/model.mil","size":3,"lfs":{"oid":"0000000000000000000000000000000000000000000000000000000000000000"}}]
+                """.utf8), 200),
+            ],
+            fileResponses: [
+                "MelSpectrogram.mlmodelc/model.mil": Data("abc".utf8),
+            ]
+        )
+        let badManager = SkydiveModelManager(transport: badTransport, environment: env, llmLayout: layout)
+        do {
+            _ = try await badManager.downloadModel(.whisperLargeV3TurboANE, force: true)
+            XCTFail("Expected checksum mismatch")
+        } catch let err as ModelDownloadError {
+            if case .checksumMismatch = err {} else { XCTFail("Wrong error: \(err)") }
+        }
+        let leftoverStaging = (try? FileManager.default.contentsOfDirectory(atPath: modelsDir.path))?
+            .filter { $0.hasPrefix(".staging-") } ?? []
+        XCTAssertTrue(leftoverStaging.isEmpty, "Staging directory leaked: \(leftoverStaging)")
+    }
+
+    // MARK: - 6. SkydiveUpdateManager & DetachedAppSwapScriptBuilder
+
+    func testUpdateManagerStrategiesAndSwapScriptBuilder() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let zipAsset = GitHubReleaseAsset(
+            name: "Skydive-v0.3.0-macos-arm64.zip",
+            browserDownloadURL: URL(string: "https://example.com/Skydive-v0.3.0-macos-arm64.zip")!,
+            size: 100,
+            contentType: "application/zip"
+        )
+        let sumsAsset = GitHubReleaseAsset(
+            name: "SHA256SUMS.txt",
+            browserDownloadURL: URL(string: "https://example.com/SHA256SUMS.txt")!,
+            size: 100,
+            contentType: "text/plain"
+        )
+        let releaseV3 = GitHubReleaseInfo(
+            tagName: "v0.3.0",
+            name: "Skydive v0.3.0",
+            body: "Release notes",
+            htmlURL: URL(string: "https://github.com/F-Stuckmann/skydive/releases/tag/v0.3.0")!,
+            publishedAt: "2026-12-28T00:00:00Z",
+            isDraft: false,
+            isPrerelease: false,
+            assets: [zipAsset, sumsAsset]
+        )
+
+        // 1. Newer GitHub Release selects .githubReleaseArchive
+        let ghTransport = MockGitHubTransport(latestRelease: releaseV3, fileData: [:], dataByURL: [:])
+        let shell = MockShellRunner()
+        let updater = SkydiveUpdateManager(
+            buildInfo: SkydiveBuildInfo(version: "0.2.0", buildNumber: "2", repoRootPath: nil),
+            transport: ghTransport,
+            shell: shell
+        )
+        let check1 = try await updater.checkForUpdates(source: .auto)
+        if case .githubReleaseArchive(let rel, let asset, let sums) = check1.strategy {
+            XCTAssertEqual(rel.tagName, "v0.3.0")
+            XCTAssertEqual(asset.name, zipAsset.name)
+            XCTAssertEqual(sums?.name, sumsAsset.name)
+        } else {
+            XCTFail("Expected .githubReleaseArchive, got \(check1.strategy)")
+        }
+
+        // 2. HTTP 404 (no releases) + clean local git repo behind origin -> .gitPullAndRebuild
+        let fakeRepo = dir.appendingPathComponent("repo", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeRepo.appendingPathComponent(".git"), withIntermediateDirectories: true)
+        let gitShell = MockShellRunner(outputs: [
+            "fetch": ShellCommandResult(exitCode: 0, stdout: ""),
+            "status": ShellCommandResult(exitCode: 0, stdout: ""),
+            "rev-parse --abbrev-ref": ShellCommandResult(exitCode: 0, stdout: "master\n"),
+            "rev-list": ShellCommandResult(exitCode: 0, stdout: "0\t3\n"),
+            "rev-parse --short": ShellCommandResult(exitCode: 0, stdout: "abc1234\n"),
+        ])
+        let gitUpdater = SkydiveUpdateManager(
+            buildInfo: SkydiveBuildInfo(version: "0.2.0", buildNumber: "2", repoRootPath: fakeRepo.path),
+            transport: MockGitHubTransport(latestRelease: nil, fileData: [:], dataByURL: [:]),
+            shell: gitShell
+        )
+        let check2 = try await gitUpdater.checkForUpdates(source: .auto)
+        if case .gitPullAndRebuild(let root, let branch, let behind, let commit) = check2.strategy {
+            XCTAssertEqual(root, fakeRepo.path)
+            XCTAssertEqual(branch, "master")
+            XCTAssertEqual(behind, 3)
+            XCTAssertEqual(commit, "abc1234")
+        } else {
+            XCTFail("Expected .gitPullAndRebuild, got \(check2.strategy)")
+        }
+
+        // 3. Dirty working tree refuses pull cleanly
+        let dirtyShell = MockShellRunner(outputs: [
+            "fetch": ShellCommandResult(exitCode: 0, stdout: ""),
+            "status": ShellCommandResult(exitCode: 0, stdout: " M README.md\n"),
+            "rev-parse --abbrev-ref": ShellCommandResult(exitCode: 0, stdout: "master\n"),
+            "rev-list": ShellCommandResult(exitCode: 0, stdout: "0\t2\n"),
+            "rev-parse --short": ShellCommandResult(exitCode: 0, stdout: "def5678\n"),
+        ])
+        let dirtyUpdater = SkydiveUpdateManager(
+            buildInfo: SkydiveBuildInfo(version: "0.2.0", buildNumber: "2", repoRootPath: fakeRepo.path),
+            transport: MockGitHubTransport(latestRelease: nil, fileData: [:], dataByURL: [:]),
+            shell: dirtyShell
+        )
+        let check3 = try await dirtyUpdater.checkForUpdates(source: .auto)
+        XCTAssertFalse(check3.hasUpdate)
+        XCTAssertNotNil(check3.warningMessage)
+
+        // 4. Release download rejects SHA-256 mismatch
+        let badSums = "0000000000000000000000000000000000000000000000000000000000000000  Skydive-v0.3.0-macos-arm64.zip\n"
+        let mismatchUpdater = SkydiveUpdateManager(
+            buildInfo: SkydiveBuildInfo(version: "0.2.0", buildNumber: "2"),
+            transport: MockGitHubTransport(
+                latestRelease: releaseV3,
+                fileData: [zipAsset.browserDownloadURL: Data("fake-zip".utf8)],
+                dataByURL: [sumsAsset.browserDownloadURL: (Data(badSums.utf8), 200)]
+            ),
+            shell: MockShellRunner()
+        )
+        do {
+            _ = try await mismatchUpdater.performUpdate(
+                plan: check1,
+                targetAppURL: dir.appendingPathComponent("Skydive.app"),
+                launchDetachedSwap: false
+            )
+            XCTFail("Expected checksum mismatch")
+        } catch let err as SkydiveUpdateError {
+            if case .checksumMismatch = err {} else { XCTFail("Wrong error: \(err)") }
+        }
+
+        // 5. DetachedAppSwapScriptBuilder quoting & path safety
+        XCTAssertThrowsError(try DetachedAppSwapScriptBuilder.buildSwapAndRelaunchScript(stagedAppPath: nil, targetAppPath: "/", parentPID: 123))
+        XCTAssertThrowsError(try DetachedAppSwapScriptBuilder.buildSwapAndRelaunchScript(stagedAppPath: nil, targetAppPath: "/Applications", parentPID: 123))
+        XCTAssertThrowsError(try DetachedAppSwapScriptBuilder.buildSwapAndRelaunchScript(stagedAppPath: nil, targetAppPath: "/tmp/notanapp", parentPID: 123))
+
+        let script = try DetachedAppSwapScriptBuilder.buildSwapAndRelaunchScript(
+            stagedAppPath: "/tmp/it's staged/Skydive.app",
+            targetAppPath: "/Users/me/My Apps/Skydive.app",
+            parentPID: 4242
+        )
+        XCTAssertTrue(script.contains("'/Users/me/My Apps/Skydive.app'"))
+        XCTAssertTrue(script.contains("'/tmp/it'\\''s staged/Skydive.app'"))
+        XCTAssertTrue(script.contains("PARENT_PID=4242"))
+        XCTAssertTrue(script.contains("BACKUP_APP="))
+        XCTAssertTrue(script.contains("launchctl kickstart"))
+    }
+
+    // MARK: - Helpers & Mocks
+
+    private func makeTempDir() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("skydive-dist-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func writeSyntheticQwen3Safetensors(
+        to url: URL,
+        layout: Qwen3Q4ModelLayout,
+        includeExplicitLMHead: Bool
+    ) throws {
+        var headerDict: [String: Any] = [:]
+        var dataBlob = Data()
+
+        func appendTensor(name: String, dtype: String, shape: [Int], bytes: Data) {
+            let start = dataBlob.count
+            dataBlob.append(bytes)
+            let end = dataBlob.count
+            headerDict[name] = ["dtype": dtype, "shape": shape, "data_offsets": [start, end]]
+        }
+
+        func makeQ4Tensors(prefix: String, rows: Int, k: Int) {
+            let wordsPerRow = k / 8
+            var wData = Data(capacity: rows * wordsPerRow * 4)
+            for _ in 0..<rows {
+                for w in 0..<wordsPerRow {
+                    var word: UInt32 = 0
+                    for nib in 0..<8 {
+                        let val = UInt32((w * 8 + nib) % 16)
+                        word |= (val << UInt32(nib * 4))
+                    }
+                    var le = word.littleEndian
+                    withUnsafeBytes(of: &le) { wData.append(contentsOf: $0) }
+                }
+            }
+            let groups = k / layout.groupSize
+            let bf16One: UInt16 = 0x3F80
+            let bf16Zero: UInt16 = 0x0000
+            var sData = Data(capacity: rows * groups * 2)
+            var bData = Data(capacity: rows * groups * 2)
+            for _ in 0..<(rows * groups) {
+                var sLE = bf16One.littleEndian
+                var bLE = bf16Zero.littleEndian
+                withUnsafeBytes(of: &sLE) { sData.append(contentsOf: $0) }
+                withUnsafeBytes(of: &bLE) { bData.append(contentsOf: $0) }
+            }
+            appendTensor(name: "\(prefix).weight", dtype: "U32", shape: [rows, wordsPerRow], bytes: wData)
+            appendTensor(name: "\(prefix).scales", dtype: "BF16", shape: [rows, groups], bytes: sData)
+            appendTensor(name: "\(prefix).biases", dtype: "BF16", shape: [rows, groups], bytes: bData)
+        }
+
+        func makeNorm(name: String, size: Int) {
+            let bf16One: UInt16 = 0x3F80
+            var d = Data(capacity: size * 2)
+            for _ in 0..<size {
+                var le = bf16One.littleEndian
+                withUnsafeBytes(of: &le) { d.append(contentsOf: $0) }
+            }
+            appendTensor(name: name, dtype: "BF16", shape: [size], bytes: d)
+        }
+
+        makeQ4Tensors(prefix: "model.embed_tokens", rows: layout.vocabSize, k: layout.hiddenSize)
+        makeNorm(name: "model.norm.weight", size: layout.hiddenSize)
+
+        for i in 0..<layout.numLayers {
+            let p = "model.layers.\(i)"
+            makeNorm(name: "\(p).input_layernorm.weight", size: layout.hiddenSize)
+            makeNorm(name: "\(p).post_attention_layernorm.weight", size: layout.hiddenSize)
+            makeNorm(name: "\(p).self_attn.q_norm.weight", size: layout.hiddenSize)
+            makeNorm(name: "\(p).self_attn.k_norm.weight", size: layout.hiddenSize)
+            makeQ4Tensors(prefix: "\(p).self_attn.q_proj", rows: layout.hiddenSize, k: layout.hiddenSize)
+            makeQ4Tensors(prefix: "\(p).self_attn.k_proj", rows: layout.hiddenSize, k: layout.hiddenSize)
+            makeQ4Tensors(prefix: "\(p).self_attn.v_proj", rows: layout.hiddenSize, k: layout.hiddenSize)
+            makeQ4Tensors(prefix: "\(p).self_attn.o_proj", rows: layout.hiddenSize, k: layout.hiddenSize)
+            makeQ4Tensors(prefix: "\(p).mlp.gate_proj", rows: layout.intermediateSize, k: layout.hiddenSize)
+            makeQ4Tensors(prefix: "\(p).mlp.up_proj", rows: layout.intermediateSize, k: layout.hiddenSize)
+            makeQ4Tensors(prefix: "\(p).mlp.down_proj", rows: layout.hiddenSize, k: layout.intermediateSize)
+        }
+
+        if includeExplicitLMHead {
+            makeQ4Tensors(prefix: "lm_head", rows: layout.vocabSize, k: layout.hiddenSize)
+        }
+
+        let headerJSON = try JSONSerialization.data(withJSONObject: headerDict, options: [.sortedKeys])
+        var fileData = Data()
+        var headerLenLE = UInt64(headerJSON.count).littleEndian
+        withUnsafeBytes(of: &headerLenLE) { fileData.append(contentsOf: $0) }
+        fileData.append(headerJSON)
+        fileData.append(dataBlob)
+        try fileData.write(to: url)
+    }
+}
+
+private final class ProgressRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [Double] = []
+    var last: Double? {
+        lock.lock()
+        defer { lock.unlock() }
+        return values.last
+    }
+    func record(_ v: Double) {
+        lock.lock()
+        values.append(v)
+        lock.unlock()
+    }
+}
+
+private final class MockModelDownloadTransport: ModelDownloadTransport, @unchecked Sendable {
+    let jsonResponses: [String: (Data, Int)]
+    let fileResponses: [String: Data]
+    private let lock = NSLock()
+    private var _downloadCallCount = 0
+
+    var downloadCallCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _downloadCallCount
+    }
+
+    init(jsonResponses: [String: (Data, Int)], fileResponses: [String: Data]) {
+        self.jsonResponses = jsonResponses
+        self.fileResponses = fileResponses
+    }
+
+    func fetchData(from url: URL, headers: [String: String]) async throws -> (Data, Int) {
+        for (key, value) in jsonResponses where url.absoluteString.contains(key) {
+            return value
+        }
+        return (Data(), 404)
+    }
+
+    func downloadFile(
+        from url: URL,
+        to destination: URL,
+        headers: [String: String],
+        onProgress: @escaping @Sendable (Int64, Int64?) -> Void
+    ) async throws {
+        lock.withLock { _downloadCallCount += 1 }
+        guard let (_, data) = fileResponses.first(where: { url.absoluteString.contains($0.key) }) else {
+            throw ModelDownloadError.httpError(statusCode: 404, url: url.absoluteString)
+        }
+        try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: destination)
+        onProgress(Int64(data.count), Int64(data.count))
+    }
+}
+
+private struct MockGitHubTransport: GitHubReleaseTransport {
+    let latestRelease: GitHubReleaseInfo?
+    let fileData: [URL: Data]
+    let dataByURL: [URL: (Data, Int)]
+
+    func fetchLatestRelease(repository: String, headers: [String: String]) async throws -> GitHubReleaseInfo? {
+        latestRelease
+    }
+
+    func fetchData(from url: URL, headers: [String: String]) async throws -> (Data, Int) {
+        dataByURL[url] ?? (Data(), 404)
+    }
+
+    func downloadFile(
+        from url: URL,
+        to destination: URL,
+        headers: [String: String],
+        onProgress: @escaping @Sendable (Int64, Int64?) -> Void
+    ) async throws {
+        guard let data = fileData[url] else {
+            throw SkydiveUpdateError.httpError(statusCode: 404, url: url.absoluteString)
+        }
+        try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: destination)
+        onProgress(Int64(data.count), Int64(data.count))
+    }
+}
+
+private struct MockShellRunner: UpdateShellCommandRunning {
+    var outputs: [String: ShellCommandResult] = [:]
+
+    func run(executable: String, arguments: [String], currentDirectory: URL?) async throws -> ShellCommandResult {
+        let joined = arguments.joined(separator: " ")
+        for (key, res) in outputs.sorted(by: { $0.key.count > $1.key.count }) {
+            if joined.contains(key) {
+                return res
+            }
+        }
+        return ShellCommandResult(exitCode: 0, stdout: "")
+    }
+
+    func spawnDetachedBashScript(scriptPath: URL) throws {}
+}

@@ -20,6 +20,12 @@ public struct SkydiveMenuBarView: View {
     let onUpdateHotkeyOptions: (Bool?, Bool?) -> Void
     let onResetAllHotkeys: () -> Void
     let onRefreshKeyboards: () -> Void
+    let onCheckForUpdates: () -> Void
+    let onInstallUpdate: () -> Void
+    let onCancelUpdate: () -> Void
+    let onDownloadDefaultModels: (Bool) -> Void
+    let onCancelModelDownload: () -> Void
+    let onOpenModelsFolder: () -> Void
 
     @State private var expectedTranscriptDraft: String = ""
     @State private var dismissedFlagBannerID: String?
@@ -27,6 +33,7 @@ public struct SkydiveMenuBarView: View {
     @State private var newVocabularyDraft: String = ""
     @State private var vocabularyFeedback: String?
     @State private var showHotkeySettings: Bool = false
+    @State private var showUpdatesAndModels: Bool = false
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -46,6 +53,8 @@ public struct SkydiveMenuBarView: View {
             customVocabularySection
             Divider()
             hotkeySettingsSection
+            Divider()
+            updatesAndModelsSection
             Divider()
             healthAndPermissionsSection
             Divider()
@@ -103,6 +112,18 @@ public struct SkydiveMenuBarView: View {
                 HStack(spacing: 6) {
                     Text("Skydive")
                         .font(.system(size: 14, weight: .bold))
+                    Text(viewModel.appVersionString)
+                        .font(.system(size: 9, weight: .medium, design: .monospaced))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.primary.opacity(0.08), in: Capsule())
+                        .foregroundStyle(.secondary)
+                    if viewModel.hasAvailableUpdate {
+                        Circle()
+                            .fill(Color.accentColor)
+                            .frame(width: 6, height: 6)
+                            .help("Update available on GitHub")
+                    }
                     Text(statusBadgeText)
                         .font(.system(size: 10, weight: .semibold))
                         .padding(.horizontal, 6)
@@ -978,6 +999,214 @@ public struct SkydiveMenuBarView: View {
         .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
     }
 
+    private var updatesAndModelsSection: some View {
+        let shouldExpand = showUpdatesAndModels
+            || viewModel.hasMissingDefaultModels
+            || viewModel.hasAvailableUpdate
+            || viewModel.isCheckingOrUpdating
+            || viewModel.isDownloadingModels
+        let missingCount = viewModel.modelStatuses.filter { !$0.isInstalled }.count
+
+        return VStack(alignment: .leading, spacing: 8) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    showUpdatesAndModels.toggle()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: viewModel.hasAvailableUpdate ? "arrow.down.circle.fill" : "shippingbox")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(viewModel.hasAvailableUpdate || missingCount > 0 ? Color.accentColor : Color.secondary)
+                    Text("Updates & Default Models")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    if viewModel.hasAvailableUpdate {
+                        Text("Update Ready")
+                            .font(.system(size: 9, weight: .semibold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.accentColor.opacity(0.16), in: Capsule())
+                            .foregroundStyle(Color.accentColor)
+                    } else if missingCount > 0 {
+                        Text("\(missingCount) missing")
+                            .font(.system(size: 9, weight: .semibold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.orange.opacity(0.16), in: Capsule())
+                            .foregroundStyle(Color.orange)
+                    } else {
+                        Text(viewModel.appVersionString)
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                    Image(systemName: shouldExpand ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if shouldExpand {
+                VStack(alignment: .leading, spacing: 8) {
+                    // GitHub Update Row
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 6) {
+                            Text("GitHub App Update")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("Check") {
+                                onCheckForUpdates()
+                            }
+                            .buttonStyle(.borderless)
+                            .font(.system(size: 10, weight: .medium))
+                            .disabled(viewModel.isCheckingOrUpdating)
+                        }
+
+                        if viewModel.isCheckingOrUpdating {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    ProgressView(value: max(0.05, viewModel.updateProgress.fractionCompleted))
+                                        .controlSize(.small)
+                                    Button("Cancel") {
+                                        onCancelUpdate()
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(.secondary)
+                                }
+                                Text(viewModel.updateProgress.message)
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                            }
+                        } else {
+                            HStack(spacing: 6) {
+                                Text(viewModel.updateProgress.message)
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(viewModel.updateProgress.phase == .failed ? Color.red : Color.secondary)
+                                    .lineLimit(2)
+                                Spacer(minLength: 4)
+                                Button {
+                                    onInstallUpdate()
+                                } label: {
+                                    Label(updateActionButtonTitle, systemImage: "arrow.down.circle")
+                                        .font(.system(size: 10, weight: .semibold))
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.mini)
+                                .tint(viewModel.hasAvailableUpdate ? .accentColor : .secondary)
+                            }
+                        }
+                    }
+
+                    Divider()
+
+                    // Default Models Rows
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack {
+                            Text("Default Local Models")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("Open Folder") {
+                                onOpenModelsFolder()
+                            }
+                            .buttonStyle(.borderless)
+                            .font(.system(size: 10, weight: .medium))
+                        }
+
+                        ForEach(viewModel.modelStatuses) { item in
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(item.isInstalled ? Color.green : Color.orange)
+                                    .frame(width: 6, height: 6)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(item.descriptor.displayName)
+                                        .font(.system(size: 10, weight: .medium))
+                                        .lineLimit(1)
+                                    Text(item.isInstalled ? "Installed" : "Missing · ~\(item.descriptor.approximateDownloadMB) MB")
+                                        .font(.system(size: 9))
+                                        .foregroundStyle(.tertiary)
+                                }
+                                Spacer()
+                                if item.isInstalled {
+                                    Text("Ready")
+                                        .font(.system(size: 9, weight: .semibold))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+
+                        if viewModel.isDownloadingModels, let prog = viewModel.activeModelDownload {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    ProgressView(value: prog.fractionCompleted)
+                                        .controlSize(.small)
+                                    Button("Cancel") {
+                                        onCancelModelDownload()
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(.secondary)
+                                }
+                                Text("\(prog.message) (\(Int(prog.fractionCompleted * 100))%)")
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                            }
+                        } else {
+                            if let err = viewModel.modelDownloadError, !err.isEmpty {
+                                Text(err)
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(.red)
+                                    .lineLimit(2)
+                            }
+                            HStack {
+                                Spacer()
+                                if missingCount > 0 {
+                                    Button {
+                                        onDownloadDefaultModels(false)
+                                    } label: {
+                                        Label("Download Default Models (~1.6 GB)", systemImage: "arrow.down.to.line")
+                                            .font(.system(size: 10, weight: .semibold))
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.mini)
+                                } else {
+                                    Button {
+                                        onDownloadDefaultModels(true)
+                                    } label: {
+                                        Label("Re-download Defaults", systemImage: "arrow.down.to.line")
+                                            .font(.system(size: 10, weight: .semibold))
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(8)
+                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+            }
+        }
+    }
+
+    private var updateActionButtonTitle: String {
+        guard let update = viewModel.availableUpdate else { return "Update from GitHub" }
+        switch update.strategy {
+        case .githubReleaseArchive(let rel, _, _):
+            return "Install \(rel.tagName)"
+        case .gitPullAndRebuild:
+            return "Pull & Reinstall"
+        case .upToDate:
+            return "Reinstall Latest"
+        }
+    }
+
     private var healthAndPermissionsSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Status & Permissions")
@@ -1102,6 +1331,25 @@ public struct SkydiveMenuBarView: View {
             )
 
             Spacer()
+
+            Button {
+                onInstallUpdate()
+            } label: {
+                if viewModel.isCheckingOrUpdating {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else {
+                    Label(
+                        viewModel.hasAvailableUpdate ? "Update!" : "Update",
+                        systemImage: viewModel.hasAvailableUpdate ? "arrow.down.circle.fill" : "arrow.down.circle"
+                    )
+                }
+            }
+            .buttonStyle(.bordered)
+            .tint(viewModel.hasAvailableUpdate ? .accentColor : nil)
+            .controlSize(.small)
+            .disabled(viewModel.isCheckingOrUpdating)
+            .help("Pull latest version from GitHub and reinstall Skydive")
 
             Button("Quit") {
                 NSApplication.shared.terminate(nil)

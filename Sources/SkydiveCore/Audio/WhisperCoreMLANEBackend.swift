@@ -134,8 +134,8 @@ public struct WhisperCoreMLANEConfiguration: Sendable, Equatable {
             return cfg.hasRequiredArtifacts ? cfg : nil
         }
 
-        let turboPath = Qwen3ASRConfiguration.resolveDefaultPath(WhisperCoreMLANEVariant.largeV3Turbo.defaultRelativeDirectory)
-        let largePath = Qwen3ASRConfiguration.resolveDefaultPath(WhisperCoreMLANEVariant.largeV3.defaultRelativeDirectory)
+        let turboPath = Qwen3ASRConfiguration.resolveDefaultPath(WhisperCoreMLANEVariant.largeV3Turbo.defaultRelativeDirectory, environment: env)
+        let largePath = Qwen3ASRConfiguration.resolveDefaultPath(WhisperCoreMLANEVariant.largeV3.defaultRelativeDirectory, environment: env)
 
         let turboCfg = WhisperCoreMLANEConfiguration(variant: .largeV3Turbo, modelDirectory: turboPath, language: language)
         let largeCfg = WhisperCoreMLANEConfiguration(variant: .largeV3, modelDirectory: largePath, language: language)

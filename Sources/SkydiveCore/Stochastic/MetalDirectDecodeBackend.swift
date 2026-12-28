@@ -58,28 +58,18 @@ public struct MetalDecodeBackendConfiguration: Sendable, Equatable {
         self.timeoutSeconds = max(0.05, timeoutSeconds)
     }
 
-    public static func resolveDefaultPath(_ relativePath: String) -> String {
-        let fm = FileManager.default
-        if fm.fileExists(atPath: relativePath) {
-            return relativePath
-        }
-        let repoRoot = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent() // Stochastic
-            .deletingLastPathComponent() // SkydiveCore
-            .deletingLastPathComponent() // Sources
-            .deletingLastPathComponent() // repo root
-        let candidate = repoRoot.appendingPathComponent(relativePath).path
-        if fm.fileExists(atPath: candidate) {
-            return candidate
-        }
-        return relativePath
+    public static func resolveDefaultPath(
+        _ relativePath: String,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> String {
+        SkydiveArtifactPaths.resolveLegacyPath(relativePath, environment: environment)
     }
 
     public static func forContextSummarizer(
         environment env: [String: String] = ProcessInfo.processInfo.environment
     ) -> MetalDecodeBackendConfiguration? {
         let rawBin = env["SKYDIVE_METAL_DECODE_BIN"]?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let binPath = (rawBin?.isEmpty == false) ? rawBin! : resolveDefaultPath(defaultRelativeBinaryPath)
+        let binPath = (rawBin?.isEmpty == false) ? rawBin! : resolveDefaultPath(defaultRelativeBinaryPath, environment: env)
         guard FileManager.default.isExecutableFile(atPath: binPath) else { return nil }
 
         let rawWeights = env["SKYDIVE_CONTEXT_LLM_WEIGHTS"]?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -87,19 +77,19 @@ public struct MetalDecodeBackendConfiguration: Sendable, Equatable {
         if let rawWeights, !rawWeights.isEmpty {
             weightsPath = rawWeights
         } else {
-            weightsPath = resolveDefaultPath(defaultRelativeBaseInstructQ4WeightsPath)
+            weightsPath = resolveDefaultPath(defaultRelativeBaseInstructQ4WeightsPath, environment: env)
         }
         guard FileManager.default.fileExists(atPath: weightsPath) else { return nil }
 
         let rawTok = env["SKYDIVE_CONTEXT_LLM_TOKENIZER"]?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let baseTok = resolveDefaultPath("experiments/models/qwen3-1.7b-4bit/tokenizer.json")
+        let baseTok = resolveDefaultPath("experiments/models/qwen3-1.7b-4bit/tokenizer.json", environment: env)
         let tokPath: String
         if let rawTok, !rawTok.isEmpty {
             tokPath = rawTok
         } else if FileManager.default.fileExists(atPath: baseTok) {
             tokPath = baseTok
         } else {
-            tokPath = resolveDefaultPath(defaultRelativeTokenizerPath)
+            tokPath = resolveDefaultPath(defaultRelativeTokenizerPath, environment: env)
         }
         guard FileManager.default.fileExists(atPath: tokPath) else { return nil }
 
@@ -120,20 +110,37 @@ public struct MetalDecodeBackendConfiguration: Sendable, Equatable {
         let rawPrefer = env["SKYDIVE_PREFER_METAL_DECODE"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let explicitPrefer = rawPrefer == "1" || rawPrefer == "true"
 
-        let binPath = (rawBin?.isEmpty == false) ? rawBin! : resolveDefaultPath(defaultRelativeBinaryPath)
+        let binPath = (rawBin?.isEmpty == false) ? rawBin! : resolveDefaultPath(defaultRelativeBinaryPath, environment: env)
         let quantPref = env["SKYDIVE_METAL_DECODE_QUANT"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let defaultWeightsPath: String = {
             if quantPref == "w8" || quantPref == "int8" {
-                return resolveDefaultPath(defaultRelativeWeightsPath)
+                return resolveDefaultPath(defaultRelativeWeightsPath, environment: env)
             }
-            let q4Candidate = resolveDefaultPath(defaultRelativeQ4WeightsPath)
+            let q4Candidate = resolveDefaultPath(defaultRelativeQ4WeightsPath, environment: env)
             if quantPref == "q4" || quantPref == "q4_g64" || FileManager.default.fileExists(atPath: q4Candidate) {
                 return q4Candidate
             }
-            return resolveDefaultPath(defaultRelativeWeightsPath)
+            let baseInstructCandidate = resolveDefaultPath(defaultRelativeBaseInstructQ4WeightsPath, environment: env)
+            if FileManager.default.fileExists(atPath: baseInstructCandidate) {
+                return baseInstructCandidate
+            }
+            return resolveDefaultPath(defaultRelativeWeightsPath, environment: env)
         }()
         let weightsPath = (rawWeights?.isEmpty == false) ? rawWeights! : defaultWeightsPath
-        let tokenizerPath = (rawTokenizer?.isEmpty == false) ? rawTokenizer! : resolveDefaultPath(defaultRelativeTokenizerPath)
+        let tokenizerPath: String = {
+            if let rawTokenizer, !rawTokenizer.isEmpty {
+                return rawTokenizer
+            }
+            let primaryTok = resolveDefaultPath(defaultRelativeTokenizerPath, environment: env)
+            if FileManager.default.fileExists(atPath: primaryTok) {
+                return primaryTok
+            }
+            let baseTok = resolveDefaultPath("experiments/models/qwen3-1.7b-4bit/tokenizer.json", environment: env)
+            if FileManager.default.fileExists(atPath: baseTok) {
+                return baseTok
+            }
+            return primaryTok
+        }()
 
         // Return nil if neither explicitly requested/configured nor present on disk.
         let hasExplicitPath = (rawBin?.isEmpty == false)

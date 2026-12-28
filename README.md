@@ -21,6 +21,28 @@ A local-model, voice-first macOS desktop agent inspired by OpenAI Skydive — bu
   - `Benchmarks/` is local-only and git-ignored, because flagged voice recordings and transcripts are saved there. Tests that need it are skipped when it is absent.
   - `skydive export-finetune` writes MLX-LM LoRA `train.jsonl` & `valid.jsonl` to fine-tune fast local models (`mlx-community/Qwen3-1.7B-4bit`, `Qwen3-4B-Instruct-2507-4bit`).
 
+## Download & Install (macOS Release Bundle)
+
+Install the latest Skydive release bundle (`.app`, `skydive` CLI, `qwen3_metal_single_encoder` helper, and default local models **Whisper Large v3 Turbo ANE** + **Qwen3-1.7B-4bit Metal+ANE**):
+
+```bash
+# One-line standalone install (verifies SHA-256 and downloads default local models)
+curl -fsSL https://github.com/F-Stuckmann/skydive/releases/latest/download/install.sh | bash
+
+# Or build a local release bundle (.zip, .dmg, install.sh, SHA256SUMS.txt)
+./scripts/build_release_bundle.sh
+```
+
+Once installed, use the **Update** button in the Menu Bar popover (or **Updates & Default Models** to download/re-download models), or run via CLI:
+
+```bash
+skydive version
+skydive update --check
+skydive update
+skydive models status
+skydive models download --default
+```
+
 ## Quick Start
 
 ```bash

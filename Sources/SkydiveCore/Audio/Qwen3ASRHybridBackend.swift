@@ -150,17 +150,11 @@ public struct Qwen3ASRConfiguration: Sendable, Equatable {
         }
     }
 
-    public static func resolveDefaultPath(_ relativePath: String) -> String {
-        let fm = FileManager.default
-        if let repoRoot = Bundle.main.object(forInfoDictionaryKey: "SkydiveRepoRoot") as? String,
-           !repoRoot.isEmpty
-        {
-            let candidate = URL(fileURLWithPath: repoRoot).appendingPathComponent(relativePath).path
-            if fm.fileExists(atPath: candidate) {
-                return candidate
-            }
-        }
-        return MetalDecodeBackendConfiguration.resolveDefaultPath(relativePath)
+    public static func resolveDefaultPath(
+        _ relativePath: String,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> String {
+        SkydiveArtifactPaths.resolveLegacyPath(relativePath, environment: environment)
     }
 
     public static func fromEnvironment(
@@ -173,13 +167,13 @@ public struct Qwen3ASRConfiguration: Sendable, Equatable {
 
         let aneDir = (env["SKYDIVE_QWEN3_ASR_ANE_DIR"]?.isEmpty == false)
             ? env["SKYDIVE_QWEN3_ASR_ANE_DIR"]!
-            : resolveDefaultPath(defaultRelativeANEDir)
+            : resolveDefaultPath(defaultRelativeANEDir, environment: env)
         let metalBin = (env["SKYDIVE_METAL_DECODE_BIN"]?.isEmpty == false)
             ? env["SKYDIVE_METAL_DECODE_BIN"]!
-            : resolveDefaultPath(defaultRelativeMetalBin)
+            : resolveDefaultPath(defaultRelativeMetalBin, environment: env)
         let metalWeights = (env["SKYDIVE_QWEN3_ASR_WEIGHTS"]?.isEmpty == false)
             ? env["SKYDIVE_QWEN3_ASR_WEIGHTS"]!
-            : resolveDefaultPath(defaultRelativeMetalWeights)
+            : resolveDefaultPath(defaultRelativeMetalWeights, environment: env)
         let tokenizer = (env["SKYDIVE_QWEN3_ASR_TOKENIZER"]?.isEmpty == false)
             ? env["SKYDIVE_QWEN3_ASR_TOKENIZER"]!
             : URL(fileURLWithPath: aneDir).appendingPathComponent("tokenizer.json").path

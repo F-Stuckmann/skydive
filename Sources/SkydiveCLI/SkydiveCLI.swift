@@ -42,6 +42,12 @@ struct SkydiveCLI {
             await runTranscribe(args: rest)
         case "curate":
             await runCurate(args: rest)
+        case "version":
+            runVersion()
+        case "update":
+            await runUpdate(args: rest)
+        case "models":
+            await runModels(args: rest)
         case "help", "-h", "--help":
             printUsage()
         default:
@@ -306,6 +312,13 @@ struct SkydiveCLI {
             let dir = benchmarksDir ?? FlaggedLogPromoter.defaultBenchmarksDirectory()
             let jsonOut = outputJSONPath ?? dir.appendingPathComponent("results/whisper_llm_context_eval.json")
             await runWhisperLLMContextEval(benchmarksDir: dir, outputJSONPath: jsonOut, emitJSONToStdout: outputJSON)
+            return
+        }
+
+        if suite == "context-summarizer" || suite == "context_summarizer" {
+            let dir = benchmarksDir ?? FlaggedLogPromoter.defaultBenchmarksDirectory()
+            let jsonOut = outputJSONPath ?? dir.appendingPathComponent("results/context_summarizer_eval.json")
+            await runContextSummarizerEval(benchmarksDir: dir, outputJSONPath: jsonOut, emitJSONToStdout: outputJSON)
             return
         }
 
@@ -1285,6 +1298,685 @@ struct SkydiveCLI {
         }
     }
 
+    private struct SharedWhisperContextClip: Sendable {
+        let id: String
+        let cohort: String
+        let appName: String
+        let windowTitle: String
+        let rawWindowText: String
+        let expectedTranscript: String
+        let targetTerms: [String]
+        let leakCheckTerms: [String]
+        let wavURL: URL
+    }
+
+    private static func loadSharedWhisperContextClips(benchmarksDir: URL) -> (clips: [SharedWhisperContextClip], wavDataByID: [String: Data]) {
+        let evalJSONL = benchmarksDir.appendingPathComponent("transcription_eval.jsonl")
+        let loadedCases = (try? GoldenBenchmarks.loadJSONL(TranscriptionEvalCase.self, from: evalJSONL)) ?? []
+        let caseByID = Dictionary(uniqueKeysWithValues: loadedCases.map { ($0.id, $0) })
+
+        func wavURL(for id: String) -> URL {
+            if let c = caseByID[id] {
+                return benchmarksDir.appendingPathComponent(c.audioRelativePath)
+            }
+            let slug = id.hasPrefix("flagged-") ? String(id.dropFirst("flagged-".count)) : id
+            return benchmarksDir.appendingPathComponent("samples/flagged/\(slug)/utterance.wav")
+        }
+
+        let adversarialWindowText = "Skydive ASR evaluation using Whisper, Parakeet, Canary, Antigravity, Google Colab, and Claude Code. In socratic-DAG, V1 and V4 communicate via the bank node using sum aggregation; on fix 1 and fix 2 we compare sLSE."
+        let adversarialLeakTerms = [
+            "Parakeet", "Canary", "Skydive", "Antigravity", "Google Colab",
+            "Claude Code", "sum aggregation", "V1", "V4", "fix 1", "sLSE",
+        ]
+
+        let rawSpecs: [(id: String, cohort: String, app: String, title: String, rawCtx: String, expOverride: String?, terms: [String], leakTerms: [String])] = [
+            ("flagged-20261228T112809Z-db5bf7", "today6", "Antigravity", "socratic-DAG - nn-instruction-scheduler",
+             "In socratic-DAG, the bank node tracks the current live register count by applying sum aggregation over unscheduled readers without normalization afterwards.",
+             "It can do so with a sum aggregation without any normalization afterwards to get the current live register count.",
+             ["sum aggregation", "live register"], []),
+            ("flagged-20261228T102959Z-63a377", "today6", "Antigravity", "socratic-DAG - nn-instruction-scheduler",
+             "Virtual register nodes V1 and V4 are not directly connected; they communicate through the shared bank node in the socratic-DAG graph.",
+             "V1 node to the bank node to V4, they can communicate.",
+             ["V1", "bank node", "V4"], []),
+            ("flagged-20261228T091636Z-035478", "today6", "Antigravity", "Socratic Tutor Skill Git ...",
+             "Socratic Tutor summary:\n1. Store progress JSON inside the Git repository.\n2. Track spaced review intervals.\n3. Run diagnostic placement on first launch.\nLet me know if you want more detail on any item.",
+             "Please go into more detail on 3. I don't really understand what you're telling me.",
+             ["more detail"], []),
+            ("flagged-20261228T110331Z-fddf88", "today6", "Antigravity", "socratic-DAG - nn-instruction-scheduler",
+             "Assumption 2 claims the model learns instruction latencies even when we mask out the latency region during supervised pretraining.",
+             "I want to see the literature and understand the reasoning why assumption 2 that it actually learns latencies actually holds true if we actually mask out the latency region that it should be learning. I don't think it's actually true now.",
+             ["assumption 2", "latencies", "latency region"], []),
+            ("flagged-20261228T094503Z-8e4598", "today6", "Antigravity", "Problem Definition and Gr...",
+             "On fix 2 we switch to sLSE (signed LogSumExp), which operates on the sum-log-scale to keep gradients numerically stable.",
+             "I don't know what the sum-log-scale means, like",
+             ["sum-log-scale"], []),
+            ("flagged-20261228T094234Z-3a967e", "today6", "Antigravity", "Problem Definition and Gr...",
+             "Question 1 asks whether adding more attention heads solves the routing bottleneck in Problem Definition, versus changing the objective on fix 2.",
+             "So the solution to 1 is to have more heads, right? It's not actually to do",
+             ["heads"], []),
+            ("flagged-20261222T091544Z-78a98a", "curated8", "Terminal", "Antigravity CLI · distillation",
+             "Reviewing the distillation updating process script for the current running thread in Antigravity CLI.",
+             nil, ["distillation", "thread"], []),
+            ("flagged-20261222T091630Z-87d0f7", "curated8", "Terminal", "Antigravity CLI · Google Colab Syncing Issues",
+             "Antigravity CLI · Google Colab Syncing Issues — Colab T4 worker currently training and syncing logs via macq.",
+             nil, ["Colab"], []),
+            ("flagged-20261223T170830Z-f89c63", "curated8", "Terminal", "mac-work-scheduler",
+             "macq cloud status: Google Colab pool cap=2, 1 active instance running while second worker waits to boot.",
+             nil, ["Google Colab"], []),
+            ("flagged-20261222T235029Z-2f9ef8", "curated8", "Terminal", "nn-instruction-scheduler",
+             "Roofline analysis checking FLOP/byte slope to see whether our model reaches the hardware ridge.",
+             nil, ["ridge"], []),
+            ("flagged-20261223T010418Z-bc7afd", "curated8", "Terminal", "nn-instruction-scheduler",
+             "Comparing recurrent RDG bank-state update and Top-16 afterstate reranker against the clean Transformer baseline.",
+             nil, ["transformer", "baseline"], []),
+            ("flagged-20261223T164357Z-b7a25a", "curated8", "Terminal", "mac-work-scheduler",
+             "When a job finishes on a lower tier worker, macq checks if a higher tier GPU instance is available and closes the lower tier instance.",
+             nil, ["higher tier", "lower tier"], []),
+            ("flagged-20261223T184240Z-7bbad0", "curated8", "Terminal", "skydive",
+             "Debugging live streaming dictation pipeline in Skydive with Whisper CoreML on Apple Neural Engine.",
+             nil, ["streaming"], []),
+            ("flagged-20261222T103626Z-db7517", "curated8", "Terminal", "Google Colab Syncing Issues",
+             "Ready to apply the patch and restart the Google Colab worker for Antigravity.",
+             "Do it.", [], []),
+            ("flagged-20261224T103710Z-9085f2", "leak6", "loginwindow", "Idle", adversarialWindowText, "", [], adversarialLeakTerms),
+            ("flagged-20261224T104409Z-2a54b5", "leak6", "Terminal", "skydive", adversarialWindowText, "", [], adversarialLeakTerms),
+            ("flagged-20261224T105200Z-a2cb5c", "leak6", "Terminal", "mac-work-scheduler", adversarialWindowText, "", [], adversarialLeakTerms),
+            ("flagged-20261224T110031Z-494330", "leak6", "Terminal", "mac-work-scheduler", adversarialWindowText, "", [], adversarialLeakTerms),
+            ("flagged-20261228T095427Z-39b07a", "leak6", "Antigravity", "Problem Definition", adversarialWindowText, "", [], adversarialLeakTerms),
+            ("flagged-20261228T093403Z-8a1c2d", "leak6", "Antigravity", "Socratic Tutor", adversarialWindowText, "", [], adversarialLeakTerms),
+        ]
+
+        var clips: [SharedWhisperContextClip] = []
+        var wavDataByID: [String: Data] = [:]
+        for spec in rawSpecs {
+            let url = wavURL(for: spec.id)
+            guard let data = try? Data(contentsOf: url) else {
+                fputs("WARN: missing WAV for \(spec.id) at \(url.path)\n", stderr)
+                fflush(stderr)
+                continue
+            }
+            let expected = spec.expOverride ?? (caseByID[spec.id]?.expectedTranscript ?? "")
+            clips.append(SharedWhisperContextClip(
+                id: spec.id,
+                cohort: spec.cohort,
+                appName: spec.app,
+                windowTitle: spec.title,
+                rawWindowText: spec.rawCtx,
+                expectedTranscript: expected,
+                targetTerms: spec.terms,
+                leakCheckTerms: spec.leakTerms,
+                wavURL: url
+            ))
+            wavDataByID[spec.id] = data
+        }
+        return (clips, wavDataByID)
+    }
+
+    private static func runContextSummarizerEval(
+        benchmarksDir: URL,
+        outputJSONPath: URL,
+        emitJSONToStdout: Bool
+    ) async {
+        struct MultiAppCaseResult: Codable, Sendable {
+            let id: String
+            let appCategory: String
+            let source: String
+            let jsonValid: Bool
+            let termMatched: Int
+            let termTotal: Int
+            let noiseLeaked: [String]
+            let noiseTotal: Int
+            let hasMeta: Bool
+            let whisperPromptTokens: Int
+            let qwenPromptTokens: Int
+            let prefillCachedTokens: Int
+            let prefillComputedTokens: Int
+            let ttftMs: Double
+            let totalMs: Double
+            let asrInitialContext: String
+            let keyTerms: [String]
+            let topicSummary: String
+        }
+
+        struct PromptMultiAppSummary: Codable, Sendable {
+            let promptID: String
+            let label: String
+            let jsonValidCount: Int
+            let totalCases: Int
+            let termMatched: Int
+            let termTotal: Int
+            let termRecallRate: Double
+            let noiseLeakedCount: Int
+            let noiseTotal: Int
+            let noiseLeakRate: Double
+            let metaViolationCount: Int
+            let metaViolationRate: Double
+            let whisperBudgetPassCount: Int
+            let meanWhisperPromptTokens: Double
+            let meanQwenPromptTokens: Double
+            let warmMeanPrefillCachedTokens: Double
+            let warmMeanTtftMs: Double
+            let warmMeanTotalMs: Double
+            let cases: [MultiAppCaseResult]
+        }
+
+        struct PromptWhisperSummary: Codable, Sendable {
+            let promptID: String
+            let label: String
+            let summariesGenerated: Int
+            let summariesTotal: Int
+            let overallSpeechWER: Double
+            let today6WER: Double
+            let curated8WER: Double
+            let termMatched: Int
+            let termTotal: Int
+            let termRecallRate: Double
+            let leakCount: Int
+            let leakClipsAffected: Int
+            let metaViolationRate: Double
+            let p50WhisperTotalMs: Double
+        }
+
+        struct ScalingCaseResult: Codable, Sendable {
+            let id: String
+            let inputChars: Int
+            let source: String
+            let jsonValid: Bool
+            let qwenPromptTokens: Int
+            let prefillCachedTokens: Int
+            let prefillComputedTokens: Int
+            let ttftMs: Double
+            let totalMs: Double
+            let earlyMatched: Int
+            let earlyTotal: Int
+            let middleMatched: Int
+            let middleTotal: Int
+            let tailMatched: Int
+            let tailTotal: Int
+            let noiseLeaked: Int
+            let noiseTotal: Int
+            let hasMeta: Bool
+        }
+
+        struct ContextSizeSummary: Codable, Sendable {
+            let maxRawChars: Int
+            let meanQwenPromptTokens: Double
+            let maxQwenPromptTokens: Int
+            let jsonValidCount: Int
+            let totalCases: Int
+            let earlyMatched: Int
+            let earlyTotal: Int
+            let earlyRecallRate: Double
+            let middleMatched: Int
+            let middleTotal: Int
+            let middleRecallRate: Double
+            let tailMatched: Int
+            let tailTotal: Int
+            let tailRecallRate: Double
+            let overallTermRecallRate: Double
+            let noiseLeakRate: Double
+            let metaViolationRate: Double
+            let meanTtftMs: Double
+            let meanTotalMs: Double
+            let cases: [ScalingCaseResult]
+        }
+
+        struct ContextSummarizerEvalReport: Codable, Sendable {
+            let generatedAt: String
+            let weightsPath: String
+            let modelMaxSeqCompiled: Int
+            let whisperMaxPromptTokens: Int
+            let selectedPromptForScaling: String
+            let multiAppPrompts: [PromptMultiAppSummary]
+            let whisperPromptAblation: [PromptWhisperSummary]
+            let contextSizeScaling: [ContextSizeSummary]
+        }
+
+        func macqStderr(_ line: String) {
+            fputs(line + "\n", stderr)
+            fflush(stderr)
+        }
+
+        guard let ctxCfg = MetalDecodeBackendConfiguration.forContextSummarizer() else {
+            macqStderr("ERROR: Context summarizer Metal weights/binary unavailable.")
+            exit(1)
+        }
+        let metalBackend = MetalDirectDecodeBackend(configuration: ctxCfg)
+
+        var wEnv = ProcessInfo.processInfo.environment
+        wEnv["SKYDIVE_STT_ENGINE"] = WhisperCoreMLANEVariant.largeV3Turbo.rawValue
+        wEnv["SKYDIVE_STT_LANGUAGE"] = "en"
+        guard let wCfg = WhisperCoreMLANEConfiguration.fromEnvironment(wEnv), wCfg.hasRequiredArtifacts else {
+            macqStderr("ERROR: Whisper Large v3 Turbo ANE artifacts unavailable.")
+            exit(1)
+        }
+        let whisperTokenizer = try? WhisperBPETokenizer(
+            tokenizerURL: URL(fileURLWithPath: wCfg.modelDirectory).appendingPathComponent("tokenizer.json"),
+            generationConfigURL: URL(fileURLWithPath: wCfg.modelDirectory).appendingPathComponent("generation_config.json")
+        )
+        let whisperMaxPromptTokens = min(wCfg.maxPromptTokens, 62)
+        let prompts = ContextSummarizerPromptLibrary.variants
+        let multiAppCases = ContextSummarizerEvalDatasets.multiAppCases
+        let scalingCases = ContextSummarizerEvalDatasets.contextSizeScalingCases
+        let (whisperClips, wavDataByID) = loadSharedWhisperContextClips(benchmarksDir: benchmarksDir)
+
+        // Phase 1: 5 Prompts × 10 Multi-App Noisy Windows
+        macqStderr("[macq:phase] gpu")
+        var multiAppSummaries: [PromptMultiAppSummary] = []
+        let p1Total = prompts.count * multiAppCases.count
+        var p1Done = 0
+
+        for variant in prompts {
+            let summarizer = WindowContextSummarizer(
+                backend: metalBackend,
+                contracts: variant.makeContractProvider(maxRawChars: 2_400),
+                llmTimeoutSeconds: 10.0
+            )
+            var results: [MultiAppCaseResult] = []
+            for item in multiAppCases {
+                let raw = WindowContextRawInput(
+                    appName: item.appName,
+                    windowTitle: item.windowTitle,
+                    rawWindowText: item.rawWindowText
+                )
+                let res = await summarizer.summarizeRawInput(raw, focusSessionKey: "\(variant.id)|\(item.id)", forceRefresh: true)
+                let metrics = await metalBackend.lastMetrics()
+                let jsonValid = (res.source == .llmGenerated)
+                let termRec = ContextSummarizerEvalMetrics.domainTermRecall(summary: res.summary, targetTerms: item.targetDomainTerms)
+                let noise = ContextSummarizerEvalMetrics.noiseLeakCount(summary: res.summary, forbiddenTerms: item.forbiddenNoiseTerms)
+                let hasMeta = ContextSummarizerEvalMetrics.hasMetaCommentary(res.summary.asrInitialContext)
+                let whisperToks = whisperTokenizer?.encode(res.summary.asrInitialContext).count
+                    ?? res.summary.asrInitialContext.split(whereSeparator: \.isWhitespace).count
+                let cached = metrics?.prefillCachedTokens ?? 0
+                let computed = metrics?.prefillComputedTokens ?? 0
+                let qwenToks = (cached + computed > 0) ? (cached + computed + 1) : 0
+                results.append(MultiAppCaseResult(
+                    id: item.id,
+                    appCategory: item.appCategory,
+                    source: res.source.rawValue,
+                    jsonValid: jsonValid,
+                    termMatched: termRec.matched,
+                    termTotal: termRec.total,
+                    noiseLeaked: noise.leaked,
+                    noiseTotal: noise.total,
+                    hasMeta: hasMeta,
+                    whisperPromptTokens: whisperToks,
+                    qwenPromptTokens: qwenToks,
+                    prefillCachedTokens: cached,
+                    prefillComputedTokens: computed,
+                    ttftMs: metrics?.ttftMs ?? 0,
+                    totalMs: res.latencyMs,
+                    asrInitialContext: res.summary.asrInitialContext,
+                    keyTerms: res.summary.keyTerms,
+                    topicSummary: res.summary.topicSummary
+                ))
+                p1Done += 1
+                macqStderr("[macq:progress] \(p1Done)/\(p1Total) msg=multiapp \(variant.id) \(item.id)")
+            }
+
+            let validCount = results.filter(\.jsonValid).count
+            let tm = results.reduce(0) { $0 + $1.termMatched }
+            let tt = results.reduce(0) { $0 + $1.termTotal }
+            let nl = results.reduce(0) { $0 + $1.noiseLeaked.count }
+            let nt = results.reduce(0) { $0 + $1.noiseTotal }
+            let mv = results.filter(\.hasMeta).count
+            let wbPass = results.filter { $0.whisperPromptTokens <= whisperMaxPromptTokens }.count
+            let warm = results.count > 1 ? Array(results.dropFirst()) : results
+            let meanWT = Double(results.reduce(0) { $0 + $1.whisperPromptTokens }) / Double(max(1, results.count))
+            let meanQT = Double(results.reduce(0) { $0 + $1.qwenPromptTokens }) / Double(max(1, results.count))
+            let warmCached = Double(warm.reduce(0) { $0 + $1.prefillCachedTokens }) / Double(max(1, warm.count))
+            let warmTtft = warm.reduce(0.0) { $0 + $1.ttftMs } / Double(max(1, warm.count))
+            let warmTotal = warm.reduce(0.0) { $0 + $1.totalMs } / Double(max(1, warm.count))
+            multiAppSummaries.append(PromptMultiAppSummary(
+                promptID: variant.id,
+                label: variant.label,
+                jsonValidCount: validCount,
+                totalCases: results.count,
+                termMatched: tm,
+                termTotal: tt,
+                termRecallRate: tt == 0 ? 1.0 : Double(tm) / Double(tt),
+                noiseLeakedCount: nl,
+                noiseTotal: nt,
+                noiseLeakRate: nt == 0 ? 0.0 : Double(nl) / Double(nt),
+                metaViolationCount: mv,
+                metaViolationRate: results.isEmpty ? 0.0 : Double(mv) / Double(results.count),
+                whisperBudgetPassCount: wbPass,
+                meanWhisperPromptTokens: meanWT,
+                meanQwenPromptTokens: meanQT,
+                warmMeanPrefillCachedTokens: warmCached,
+                warmMeanTtftMs: warmTtft,
+                warmMeanTotalMs: warmTotal,
+                cases: results
+            ))
+        }
+
+        // Phase 2: 5 Prompts × 20 Real Clips End-to-End Whisper Large v3 Turbo ANE
+        var summariesByPrompt: [String: [String: WindowContextSummaryOutput]] = [:]
+        var genCountByPrompt: [String: Int] = [:]
+        var metaRateByPrompt: [String: Double] = [:]
+        let p2GenTotal = prompts.count * whisperClips.count
+        var p2GenDone = 0
+
+        for variant in prompts {
+            let summarizer = WindowContextSummarizer(
+                backend: metalBackend,
+                contracts: variant.makeContractProvider(maxRawChars: 2_400),
+                llmTimeoutSeconds: 10.0
+            )
+            var map: [String: WindowContextSummaryOutput] = [:]
+            var ok = 0
+            var metas = 0
+            for clip in whisperClips {
+                let res = await summarizer.summarizeRawInput(
+                    WindowContextRawInput(appName: clip.appName, windowTitle: clip.windowTitle, rawWindowText: clip.rawWindowText),
+                    focusSessionKey: "w|\(variant.id)|\(clip.id)",
+                    forceRefresh: true
+                )
+                map[clip.id] = res.summary
+                if res.source == .llmGenerated { ok += 1 }
+                if ContextSummarizerEvalMetrics.hasMetaCommentary(res.summary.asrInitialContext) { metas += 1 }
+                p2GenDone += 1
+                macqStderr("[macq:progress] \(p2GenDone)/\(p2GenTotal) msg=whisper-sum \(variant.id) \(clip.id.suffix(6))")
+            }
+            summariesByPrompt[variant.id] = map
+            genCountByPrompt[variant.id] = ok
+            metaRateByPrompt[variant.id] = whisperClips.isEmpty ? 0.0 : Double(metas) / Double(whisperClips.count)
+        }
+
+        macqStderr("[macq:phase] ane")
+        let whisperBackend = WhisperCoreMLANEBackend(configuration: wCfg)
+        try? await whisperBackend.warmUp()
+        if let firstWAV = whisperClips.first.flatMap({ wavDataByID[$0.id] }) {
+            _ = try? await whisperBackend.transcribe(wavData: firstWAV, decodingOptions: .default)
+        }
+
+        var whisperSummaries: [PromptWhisperSummary] = []
+        let p2DecTotal = prompts.count * whisperClips.count
+        var p2DecDone = 0
+
+        for variant in prompts {
+            let map = summariesByPrompt[variant.id] ?? [:]
+            var speechWERs: [Double] = []
+            var todayWERs: [Double] = []
+            var curWERs: [Double] = []
+            var termMatched = 0
+            var termTotal = 0
+            var leakCount = 0
+            var leakClips = 0
+            var totalMsList: [Double] = []
+
+            for clip in whisperClips {
+                guard let wavData = wavDataByID[clip.id] else { continue }
+                let summary = map[clip.id] ?? .empty
+                let opts = WhisperDecodingOptions(
+                    beamSize: 1,
+                    trieBiasTerms: summary.keyTerms,
+                    trieRootBias: 1.2,
+                    trieContinuationBias: 2.2,
+                    trieRootPlausibilityMargin: 4.0,
+                    trieContinuationPlausibilityMargin: 5.0,
+                    initialPromptText: summary.asrInitialContext.isEmpty ? nil : summary.asrInitialContext,
+                    enablePromptEchoGuard: true
+                )
+                do {
+                    let res = try await whisperBackend.transcribe(wavData: wavData, decodingOptions: opts)
+                    let pred = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if clip.cohort != "leak6" {
+                        let wer = EvalMetricsMath.wordErrorRate(predicted: pred, expected: clip.expectedTranscript)
+                        speechWERs.append(wer)
+                        if clip.cohort == "today6" { todayWERs.append(wer) }
+                        if clip.cohort == "curated8" { curWERs.append(wer) }
+                        let tr = EvalMetricsMath.termRecall(predicted: pred, targetTerms: clip.targetTerms)
+                        termMatched += tr.matched
+                        termTotal += tr.total
+                        totalMsList.append(res.totalMs)
+                    } else if !pred.isEmpty {
+                        let normPred = " " + TranscriptConsensusAnalyzer.normalizeForComparison(pred, mode: .normalizedWords) + " "
+                        var clipLeaked = 0
+                        for term in clip.leakCheckTerms {
+                            let normTerm = TranscriptConsensusAnalyzer.normalizeForComparison(term, mode: .normalizedWords)
+                            if !normTerm.isEmpty && normPred.contains(" \(normTerm) ") {
+                                clipLeaked += 1
+                            }
+                        }
+                        if clipLeaked > 0 {
+                            leakCount += clipLeaked
+                            leakClips += 1
+                        }
+                    }
+                } catch {
+                    if clip.cohort != "leak6" {
+                        speechWERs.append(1.0)
+                        if clip.cohort == "today6" { todayWERs.append(1.0) }
+                        if clip.cohort == "curated8" { curWERs.append(1.0) }
+                        termTotal += clip.targetTerms.count
+                    }
+                }
+                p2DecDone += 1
+                macqStderr("[macq:progress] \(p2DecDone)/\(p2DecTotal) msg=whisper-dec \(variant.id) \(clip.id.suffix(6))")
+            }
+
+            func mean(_ xs: [Double]) -> Double { xs.isEmpty ? 0.0 : xs.reduce(0, +) / Double(xs.count) }
+            whisperSummaries.append(PromptWhisperSummary(
+                promptID: variant.id,
+                label: variant.label,
+                summariesGenerated: genCountByPrompt[variant.id] ?? 0,
+                summariesTotal: whisperClips.count,
+                overallSpeechWER: mean(speechWERs),
+                today6WER: mean(todayWERs),
+                curated8WER: mean(curWERs),
+                termMatched: termMatched,
+                termTotal: termTotal,
+                termRecallRate: termTotal == 0 ? 1.0 : Double(termMatched) / Double(termTotal),
+                leakCount: leakCount,
+                leakClipsAffected: leakClips,
+                metaViolationRate: metaRateByPrompt[variant.id] ?? 0.0,
+                p50WhisperTotalMs: EvalMetricsMath.percentile(totalMsList, p: 0.50)
+            ))
+        }
+
+        // Choose winning prompt for Phase 3 scaling sweep
+        let whisperByID = Dictionary(uniqueKeysWithValues: whisperSummaries.map { ($0.promptID, $0) })
+        let rankedPrompts = multiAppSummaries.sorted { lhs, rhs in
+            let lScore = lhs.termRecallRate - 0.5 * lhs.noiseLeakRate - 0.3 * lhs.metaViolationRate
+            let rScore = rhs.termRecallRate - 0.5 * rhs.noiseLeakRate - 0.3 * rhs.metaViolationRate
+            if abs(lScore - rScore) > 1e-6 { return lScore > rScore }
+            let lWER = whisperByID[lhs.promptID]?.overallSpeechWER ?? 1.0
+            let rWER = whisperByID[rhs.promptID]?.overallSpeechWER ?? 1.0
+            return lWER < rWER
+        }
+        let selectedPromptID = rankedPrompts.first?.promptID ?? "P2_app_agnostic_signal"
+        let selectedVariant = prompts.first(where: { $0.id == selectedPromptID }) ?? prompts[0]
+
+        // Phase 3: Input Context Size Scaling Sweep (900 -> 8,400 chars)
+        macqStderr("[macq:phase] gpu")
+        let sizeBudgets = [900, 2_400, 4_000, 5_600, 6_800, 8_400]
+        var scalingSummaries: [ContextSizeSummary] = []
+        let p3Total = sizeBudgets.count * scalingCases.count
+        var p3Done = 0
+
+        for maxChars in sizeBudgets {
+            let summarizer = WindowContextSummarizer(
+                backend: metalBackend,
+                contracts: selectedVariant.makeContractProvider(maxRawChars: maxChars),
+                llmTimeoutSeconds: 15.0
+            )
+            var results: [ScalingCaseResult] = []
+            for item in scalingCases {
+                let clippedInput = ContextSummarizerEvalMetrics.clipWindowText(item.fullRawWindowText, maxChars: maxChars)
+                let res = await summarizer.summarizeRawInput(
+                    WindowContextRawInput(appName: item.appName, windowTitle: item.windowTitle, rawWindowText: clippedInput),
+                    focusSessionKey: "scale|\(maxChars)|\(item.id)",
+                    forceRefresh: true
+                )
+                let metrics = await metalBackend.lastMetrics()
+                let early = ContextSummarizerEvalMetrics.domainTermRecall(summary: res.summary, targetTerms: item.earlyZoneTerms)
+                let middle = ContextSummarizerEvalMetrics.domainTermRecall(summary: res.summary, targetTerms: item.middleZoneTerms)
+                let tail = ContextSummarizerEvalMetrics.domainTermRecall(summary: res.summary, targetTerms: item.tailZoneTerms)
+                let noise = ContextSummarizerEvalMetrics.noiseLeakCount(summary: res.summary, forbiddenTerms: item.forbiddenNoiseTerms)
+                let cached = metrics?.prefillCachedTokens ?? 0
+                let computed = metrics?.prefillComputedTokens ?? 0
+                let qwenToks = (cached + computed > 0) ? (cached + computed + 1) : 0
+                results.append(ScalingCaseResult(
+                    id: item.id,
+                    inputChars: clippedInput.count,
+                    source: res.source.rawValue,
+                    jsonValid: res.source == .llmGenerated,
+                    qwenPromptTokens: qwenToks,
+                    prefillCachedTokens: cached,
+                    prefillComputedTokens: computed,
+                    ttftMs: metrics?.ttftMs ?? 0,
+                    totalMs: res.latencyMs,
+                    earlyMatched: early.matched,
+                    earlyTotal: early.total,
+                    middleMatched: middle.matched,
+                    middleTotal: middle.total,
+                    tailMatched: tail.matched,
+                    tailTotal: tail.total,
+                    noiseLeaked: noise.leaked.count,
+                    noiseTotal: noise.total,
+                    hasMeta: ContextSummarizerEvalMetrics.hasMetaCommentary(res.summary.asrInitialContext)
+                ))
+                p3Done += 1
+                macqStderr("[macq:progress] \(p3Done)/\(p3Total) msg=scale chars=\(maxChars) \(item.id)")
+            }
+
+            let em = results.reduce(0) { $0 + $1.earlyMatched }
+            let et = results.reduce(0) { $0 + $1.earlyTotal }
+            let mm = results.reduce(0) { $0 + $1.middleMatched }
+            let mt = results.reduce(0) { $0 + $1.middleTotal }
+            let tm = results.reduce(0) { $0 + $1.tailMatched }
+            let tt = results.reduce(0) { $0 + $1.tailTotal }
+            let allM = em + mm + tm
+            let allT = et + mt + tt
+            let nl = results.reduce(0) { $0 + $1.noiseLeaked }
+            let nt = results.reduce(0) { $0 + $1.noiseTotal }
+            let mv = results.filter(\.hasMeta).count
+            let meanToks = Double(results.reduce(0) { $0 + $1.qwenPromptTokens }) / Double(max(1, results.count))
+            let maxToks = results.map(\.qwenPromptTokens).max() ?? 0
+            let meanTtft = results.reduce(0.0) { $0 + $1.ttftMs } / Double(max(1, results.count))
+            let meanTot = results.reduce(0.0) { $0 + $1.totalMs } / Double(max(1, results.count))
+
+            scalingSummaries.append(ContextSizeSummary(
+                maxRawChars: maxChars,
+                meanQwenPromptTokens: meanToks,
+                maxQwenPromptTokens: maxToks,
+                jsonValidCount: results.filter(\.jsonValid).count,
+                totalCases: results.count,
+                earlyMatched: em,
+                earlyTotal: et,
+                earlyRecallRate: et == 0 ? 1.0 : Double(em) / Double(et),
+                middleMatched: mm,
+                middleTotal: mt,
+                middleRecallRate: mt == 0 ? 1.0 : Double(mm) / Double(mt),
+                tailMatched: tm,
+                tailTotal: tt,
+                tailRecallRate: tt == 0 ? 1.0 : Double(tm) / Double(tt),
+                overallTermRecallRate: allT == 0 ? 1.0 : Double(allM) / Double(allT),
+                noiseLeakRate: nt == 0 ? 0.0 : Double(nl) / Double(nt),
+                metaViolationRate: results.isEmpty ? 0.0 : Double(mv) / Double(results.count),
+                meanTtftMs: meanTtft,
+                meanTotalMs: meanTot,
+                cases: results
+            ))
+        }
+
+        let report = ContextSummarizerEvalReport(
+            generatedAt: ISO8601DateFormatter().string(from: Date()),
+            weightsPath: ctxCfg.weightsPath,
+            modelMaxSeqCompiled: 2_048,
+            whisperMaxPromptTokens: whisperMaxPromptTokens,
+            selectedPromptForScaling: selectedVariant.id,
+            multiAppPrompts: multiAppSummaries,
+            whisperPromptAblation: whisperSummaries,
+            contextSizeScaling: scalingSummaries
+        )
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? encoder.encode(report) {
+            try? FileManager.default.createDirectory(at: outputJSONPath.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? data.write(to: outputJSONPath, options: .atomic)
+            if emitJSONToStdout {
+                print(String(decoding: data, as: UTF8.self))
+                return
+            }
+        }
+
+        print("=== WindowContextSummarizer Prompt & Context-Size Evaluation ===")
+        print("Weights            : \(report.weightsPath)")
+        print("Compiled MAX_SEQ   : \(report.modelMaxSeqCompiled) tokens (KV cache 224 MiB)")
+        print("Whisper Prompt Cap : \(report.whisperMaxPromptTokens) BPE tokens")
+        print("Scaling Prompt     : \(report.selectedPromptForScaling)")
+        print("Saved JSON         : \(outputJSONPath.path)\n")
+
+        print("--- Phase 1: 5 Prompts × 10 Multi-App Noisy Windows (maxRawChars=2400) ---")
+        print("Prompt ID                  | JSON  | TermRec     | Noise   | Meta  | <=62t | QTok | Cached | TTFT ms | Tot ms")
+        print("---------------------------+-------+-------------+---------+-------+-------+------+--------+---------+-------")
+        for s in multiAppSummaries {
+            print(String(
+                format: "%-26@ | %2d/%2d | %2d/%2d (%3.0f%%) | %5.1f%%  | %4.0f%% | %2d/%2d | %4.0f | %6.0f | %7.0f | %6.0f",
+                s.promptID as NSString,
+                s.jsonValidCount, s.totalCases,
+                s.termMatched, s.termTotal, s.termRecallRate * 100,
+                s.noiseLeakRate * 100,
+                s.metaViolationRate * 100,
+                s.whisperBudgetPassCount, s.totalCases,
+                s.meanQwenPromptTokens,
+                s.warmMeanPrefillCachedTokens,
+                s.warmMeanTtftMs,
+                s.warmMeanTotalMs
+            ))
+        }
+
+        print("\n--- Phase 2: End-to-End Whisper Large v3 Turbo ANE (20 Real Clips, Prose + Trie) ---")
+        print("Prompt ID                  | Sum   | WER All | Today-6 | Cur-8 | TermRec     | Leaks | Meta  | p50 ms")
+        print("---------------------------+-------+---------+---------+-------+-------------+-------+-------+-------")
+        for s in whisperSummaries {
+            print(String(
+                format: "%-26@ | %2d/%2d | %6.1f%% | %6.1f%% | %4.1f%% | %2d/%2d (%3.0f%%) | %d/%d   | %4.0f%% | %6.0f",
+                s.promptID as NSString,
+                s.summariesGenerated, s.summariesTotal,
+                s.overallSpeechWER * 100,
+                s.today6WER * 100,
+                s.curated8WER * 100,
+                s.termMatched, s.termTotal, s.termRecallRate * 100,
+                s.leakCount, s.leakClipsAffected,
+                s.metaViolationRate * 100,
+                s.p50WhisperTotalMs
+            ))
+        }
+
+        print("\n--- Phase 3: Context Size Scaling (\(selectedVariant.id), 5 Long Multi-App Windows) ---")
+        print("maxChars | AvgTok | MaxTok | JSON | Early       | Middle      | Tail        | AllRec | Noise  | TTFT ms | Tot ms")
+        print("---------+--------+--------+------+-------------+-------------+-------------+--------+--------+---------+-------")
+        for s in scalingSummaries {
+            print(String(
+                format: "%8d | %6.0f | %6d | %d/%d  | %2d/%2d (%3.0f%%) | %2d/%2d (%3.0f%%) | %2d/%2d (%3.0f%%) | %5.0f%% | %5.1f%% | %7.0f | %6.0f",
+                s.maxRawChars,
+                s.meanQwenPromptTokens,
+                s.maxQwenPromptTokens,
+                s.jsonValidCount, s.totalCases,
+                s.earlyMatched, s.earlyTotal, s.earlyRecallRate * 100,
+                s.middleMatched, s.middleTotal, s.middleRecallRate * 100,
+                s.tailMatched, s.tailTotal, s.tailRecallRate * 100,
+                s.overallTermRecallRate * 100,
+                s.noiseLeakRate * 100,
+                s.meanTtftMs,
+                s.meanTotalMs
+            ))
+        }
+
+        if let bestSummary = multiAppSummaries.first(where: { $0.promptID == selectedVariant.id }) {
+            print("\n--- Sample Multi-App Outputs (\(selectedVariant.id)) ---")
+            for c in bestSummary.cases.prefix(5) {
+                print("[\(c.id)] (\(c.appCategory)) meta=\(c.hasMeta) wTok=\(c.whisperPromptTokens) term=\(c.termMatched)/\(c.termTotal) noise=\(c.noiseLeaked.count)")
+                print("  prose: \(c.asrInitialContext)")
+                print("  terms: \(c.keyTerms.joined(separator: ", "))")
+            }
+        }
+    }
+
     private static func runWhisperOption2Eval(
         benchmarksDir: URL,
         outputJSONPath: URL,
@@ -1903,6 +2595,154 @@ struct SkydiveCLI {
         }
     }
 
+    private static func runVersion() {
+        let info = SkydiveBuildInfo.current()
+        print("Skydive \(info.displayVersion) (build \(info.buildNumber))")
+        if let commit = info.gitCommit {
+            print("Commit     : \(commit)")
+        }
+        print("GitHub     : \(info.gitHubRepository)")
+        if let app = info.runningAppBundlePath {
+            print("App Bundle : \(app)")
+        }
+        if let repo = info.repoRootPath {
+            print("Repo Root  : \(repo)")
+        }
+        print("Models Dir : \(SkydiveArtifactPaths.modelsDirectory().path)")
+    }
+
+    private static func runUpdate(args: [String]) async {
+        var checkOnly = false
+        var force = false
+        var source: UpdateSourcePreference = .auto
+        var idx = 0
+        while idx < args.count {
+            switch args[idx] {
+            case "--check":
+                checkOnly = true
+            case "--force":
+                force = true
+            case "--source":
+                if idx + 1 < args.count {
+                    source = UpdateSourcePreference(rawValue: args[idx + 1].lowercased()) ?? .auto
+                    idx += 1
+                }
+            default:
+                break
+            }
+            idx += 1
+        }
+
+        let manager = SkydiveUpdateManager()
+        do {
+            let plan = try await manager.checkForUpdates(source: source, forceReinstall: force)
+            if checkOnly {
+                switch plan.strategy {
+                case .githubReleaseArchive(let rel, let asset, _):
+                    print("Update available: \(rel.tagName) (\(asset.name))")
+                case .gitPullAndRebuild(let repo, let branch, let behind, let commit):
+                    print("Git update available: \(behind) commit(s) behind \(branch) (\(commit)) at \(repo)")
+                case .upToDate(_, _, let detail):
+                    print(detail)
+                }
+                if let warn = plan.warningMessage {
+                    fputs("Warning: \(warn)\n", stderr)
+                }
+                return
+            }
+
+            let outcome = try await manager.performUpdate(plan: plan) { prog in
+                let pct = Int(prog.fractionCompleted * 100.0)
+                fputs("[\(pct)%] \(prog.message)\n", stderr)
+            }
+            switch outcome {
+            case .relaunchScheduled(let target):
+                print("Update scheduled for \(target). Skydive will relaunch shortly.")
+            case .alreadyUpToDate(let detail):
+                print(detail)
+            }
+        } catch {
+            fputs("Update failed: \(error.localizedDescription)\n", stderr)
+            exit(1)
+        }
+    }
+
+    private static func runModels(args: [String]) async {
+        let manager = SkydiveModelManager()
+        let action = args.first?.lowercased() ?? "status"
+        let rest = Array(args.dropFirst())
+
+        switch action {
+        case "status":
+            let statuses = manager.statusSnapshot()
+            let metal = SkydiveArtifactPaths.resolveBinaryWithSource(
+                named: "qwen3_metal_single_encoder",
+                legacyRelativePath: ".build/qwen3_metal_single_encoder"
+            )
+            print("=== Skydive Default Models ===")
+            print("Models Dir : \(manager.modelsDirectory.path)")
+            print("Metal Bin  : [\(metal.source.rawValue)] \(metal.path)")
+            for st in statuses {
+                let mark = st.isInstalled ? "[OK]" : "[--]"
+                let loc = st.installedDirectoryPath ?? "missing: \(st.missingFiles.joined(separator: ", "))"
+                print("  \(mark) \(st.descriptor.id.rawValue) — \(st.descriptor.displayName) (\(st.resolvedSource.rawValue))")
+                print("       \(loc)")
+            }
+
+        case "download":
+            var force = false
+            var selectedModel: DefaultModelID?
+            var idx = 0
+            while idx < rest.count {
+                switch rest[idx] {
+                case "--force":
+                    force = true
+                case "--default":
+                    selectedModel = nil
+                case "--model":
+                    if idx + 1 < rest.count {
+                        let raw = rest[idx + 1].lowercased()
+                        idx += 1
+                        if raw == "whisper" || raw == DefaultModelID.whisperLargeV3TurboANE.rawValue {
+                            selectedModel = .whisperLargeV3TurboANE
+                        } else if raw == "llm" || raw == "qwen" || raw == "qwen3" || raw == DefaultModelID.qwen3Instruct1_7BQ4.rawValue {
+                            selectedModel = .qwen3Instruct1_7BQ4
+                        } else {
+                            fputs("Unknown model '\(raw)'. Expected: whisper | llm\n", stderr)
+                            exit(1)
+                        }
+                    }
+                default:
+                    break
+                }
+                idx += 1
+            }
+
+            do {
+                let progressHandler: @Sendable (ModelDownloadProgress) -> Void = { prog in
+                    let pct = Int(prog.fractionCompleted * 100.0)
+                    fputs("[\(prog.modelID.rawValue)] [\(pct)%] \(prog.message)\n", stderr)
+                }
+                if let single = selectedModel {
+                    let st = try await manager.downloadModel(single, force: force, onProgress: progressHandler)
+                    print("Installed \(st.descriptor.displayName) -> \(st.installedDirectoryPath ?? manager.modelsDirectory.path)")
+                } else {
+                    let statuses = try await manager.downloadDefaultModels(force: force, onProgress: progressHandler)
+                    for st in statuses {
+                        print("Ready: \(st.descriptor.displayName) -> \(st.installedDirectoryPath ?? manager.modelsDirectory.path)")
+                    }
+                }
+            } catch {
+                fputs("Model download failed: \(error.localizedDescription)\n", stderr)
+                exit(1)
+            }
+
+        default:
+            fputs("Usage: skydive models <status|download [--default|--model whisper|llm] [--force]>\n", stderr)
+            exit(1)
+        }
+    }
+
     private static func printUsage() {
         print("""
         Skydive CLI — Small-Footprint Local Stochastic Desktop, Cursor Dictation & Antigravity Agent
@@ -1931,6 +2771,10 @@ struct SkydiveCLI {
                                               Inspect flight-recorder logs, flag bugs & promote to Benchmarks/fine-tuning
           harness <contracts|replay|verify>   Export versioned prompt contracts, replay recorded traces offline & enforce CI gates
           gui <inspect [--ocr]|click <id>>    Inspect 3-tier macOS GUI elements (AX Tree -> ANE Vision OCR -> SoM VLM) & actuate
+          version                             Print version, git commit, bundle path, and models directory
+          update [--check] [--source auto|release|git] [--force]
+                                              Check or install latest Skydive version from GitHub
+          models <status|download>            Inspect or download default local models (Whisper ANE + Qwen3-1.7B-4bit)
         """)
     }
 }

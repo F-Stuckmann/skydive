@@ -20,6 +20,22 @@ public final class SkydiveViewModel: ObservableObject {
     @Published public var pendingManualKeyboardCapture: RecordedHotkeyCapture? = nil
     @Published public var hotkeyStatusFeedback: String? = nil
     @Published public var karabinerConfigDetected: Bool = false
+    @Published public var appVersionString: String = SkydiveBuildInfo.current().displayVersion
+    @Published public var updateProgress: UpdateProgressSnapshot = .idle
+    @Published public var availableUpdate: UpdateCheckResult? = nil
+    @Published public var isCheckingOrUpdating: Bool = false
+    @Published public var modelStatuses: [ModelArtifactStatus] = []
+    @Published public var activeModelDownload: ModelDownloadProgress? = nil
+    @Published public var isDownloadingModels: Bool = false
+    @Published public var modelDownloadError: String? = nil
+
+    public var hasMissingDefaultModels: Bool {
+        modelStatuses.contains { !$0.isInstalled }
+    }
+
+    public var hasAvailableUpdate: Bool {
+        availableUpdate?.hasUpdate == true
+    }
 
     public var activeHotkeySummary: String {
         hotkeyConfig.summaryLabel(attachedKeyboards: attachedKeyboards)

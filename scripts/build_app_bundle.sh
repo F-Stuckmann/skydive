@@ -6,6 +6,12 @@ CONFIG="release"
 INSTALL_DIR="${HOME}/Applications"
 MACQ_LANE="cpu"
 INSTALL_LAUNCH_AGENT="1"
+RELEASE_BUNDLE="0"
+SIGN_IDENTITY="local"
+GITHUB_REPO="${SKYDIVE_GITHUB_REPO:-F-Stuckmann/skydive}"
+SKIP_METAL_HELPER="0"
+VERSION_OVERRIDE=""
+BUILD_NUMBER="${SKYDIVE_BUILD_NUMBER:-2}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -25,6 +31,27 @@ while [[ $# -gt 0 ]]; do
       INSTALL_LAUNCH_AGENT="0"
       shift
       ;;
+    --release-bundle)
+      RELEASE_BUNDLE="1"
+      INSTALL_LAUNCH_AGENT="0"
+      shift
+      ;;
+    --sign-identity)
+      SIGN_IDENTITY="$2"
+      shift 2
+      ;;
+    --github-repo)
+      GITHUB_REPO="$2"
+      shift 2
+      ;;
+    --version)
+      VERSION_OVERRIDE="$2"
+      shift 2
+      ;;
+    --skip-metal-helper)
+      SKIP_METAL_HELPER="1"
+      shift
+      ;;
     *)
       echo "Unknown option: $1" >&2
       exit 1
@@ -32,29 +59,77 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+VERSION="${VERSION_OVERRIDE}"
+if [[ -z "${VERSION}" && -f "${REPO_ROOT}/VERSION" ]]; then
+  VERSION="$(tr -d '[:space:]' < "${REPO_ROOT}/VERSION")"
+fi
+if [[ -z "${VERSION}" ]]; then
+  VERSION="0.2.0"
+fi
+VERSION="${VERSION#v}"
+
+GIT_COMMIT="$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || echo "unknown")"
+
 APP_BUNDLE="${INSTALL_DIR}/Skydive.app"
 CONTENTS_DIR="${APP_BUNDLE}/Contents"
 MACOS_DIR="${CONTENTS_DIR}/MacOS"
+HELPERS_DIR="${CONTENTS_DIR}/Helpers"
+RESOURCES_DIR="${CONTENTS_DIR}/Resources"
 
-echo "Building skydive-app (${CONFIG})..."
+echo "Building skydive-app and skydive CLI v${VERSION} (${CONFIG})..."
 cd "${REPO_ROOT}"
-if command -v macq >/dev/null 2>&1; then
+if [[ -z "${CI:-}" ]] && command -v macq >/dev/null 2>&1; then
   macq "${MACQ_LANE}" --harness antigravity --label "skydive_app_${CONFIG}" -- swift build -c "${CONFIG}" --product skydive-app
+  macq "${MACQ_LANE}" --harness antigravity --label "skydive_cli_${CONFIG}" -- swift build -c "${CONFIG}" --product skydive
 else
-  swift build -c "${CONFIG}" --product skydive-app
+  swift build -c "${CONFIG}" --product skydive-app --product skydive
 fi
 
-BIN_PATH="${REPO_ROOT}/.build/${CONFIG}/skydive-app"
-if [[ ! -x "${BIN_PATH}" ]]; then
-  echo "Expected binary not found at ${BIN_PATH}" >&2
+APP_BIN_PATH="${REPO_ROOT}/.build/${CONFIG}/skydive-app"
+CLI_BIN_PATH="${REPO_ROOT}/.build/${CONFIG}/skydive"
+if [[ ! -x "${APP_BIN_PATH}" ]]; then
+  echo "Expected app binary not found at ${APP_BIN_PATH}" >&2
+  exit 1
+fi
+if [[ ! -x "${CLI_BIN_PATH}" ]]; then
+  echo "Expected CLI binary not found at ${CLI_BIN_PATH}" >&2
   exit 1
 fi
 
 echo "Packaging ${APP_BUNDLE}..."
-mkdir -p "${MACOS_DIR}"
-rm -f "${MACOS_DIR}/skydive-app"
-cp -f "${BIN_PATH}" "${MACOS_DIR}/skydive-app"
-chmod +x "${MACOS_DIR}/skydive-app"
+mkdir -p "${MACOS_DIR}" "${HELPERS_DIR}" "${RESOURCES_DIR}"
+rm -f "${MACOS_DIR}/skydive-app" "${MACOS_DIR}/skydive"
+cp -f "${APP_BIN_PATH}" "${MACOS_DIR}/skydive-app"
+cp -f "${CLI_BIN_PATH}" "${MACOS_DIR}/skydive"
+chmod +x "${MACOS_DIR}/skydive-app" "${MACOS_DIR}/skydive"
+
+# Bundle persistent local signing identity helper so standalone release installs
+# and self-updates can preserve macOS TCC permissions without a repo checkout.
+cp -f "${REPO_ROOT}/scripts/ensure_codesign_identity.sh" "${RESOURCES_DIR}/ensure_codesign_identity.sh"
+chmod +x "${RESOURCES_DIR}/ensure_codesign_identity.sh"
+
+# Compile & bundle native Metal+ANE single-encoder helper binary
+METAL_HELPER_OUT="${HELPERS_DIR}/qwen3_metal_single_encoder"
+METAL_HELPER_SRC="${REPO_ROOT}/scripts/qwen3_metal_single_encoder.mm"
+if [[ "${SKIP_METAL_HELPER}" == "0" && -f "${METAL_HELPER_SRC}" ]]; then
+  echo "Building Metal+ANE helper qwen3_metal_single_encoder..."
+  rm -f "${METAL_HELPER_OUT}"
+  xcrun clang++ -arch arm64 -std=c++17 -O3 -fobjc-arc \
+    -framework Foundation -framework Metal -framework IOSurface \
+    -o "${METAL_HELPER_OUT}" "${METAL_HELPER_SRC}"
+  chmod +x "${METAL_HELPER_OUT}"
+  if [[ "${RELEASE_BUNDLE}" == "0" ]]; then
+    mkdir -p "${REPO_ROOT}/.build"
+    cp -f "${METAL_HELPER_OUT}" "${REPO_ROOT}/.build/qwen3_metal_single_encoder"
+    chmod +x "${REPO_ROOT}/.build/qwen3_metal_single_encoder"
+  fi
+fi
+
+REPO_ROOT_PLIST_ENTRY=""
+if [[ "${RELEASE_BUNDLE}" == "0" ]]; then
+  REPO_ROOT_PLIST_ENTRY="    <key>SkydiveRepoRoot</key>
+    <string>${REPO_ROOT}</string>"
+fi
 
 cat > "${CONTENTS_DIR}/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -76,15 +151,18 @@ cat > "${CONTENTS_DIR}/Info.plist" <<PLIST
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.2.0</string>
+    <string>${VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>2</string>
+    <string>${BUILD_NUMBER}</string>
     <key>LSMinimumSystemVersion</key>
     <string>26.0</string>
     <key>LSUIElement</key>
     <true/>
-    <key>SkydiveRepoRoot</key>
-    <string>${REPO_ROOT}</string>
+    <key>SkydiveGitCommit</key>
+    <string>${GIT_COMMIT}</string>
+    <key>SkydiveGitHubRepo</key>
+    <string>${GITHUB_REPO}</string>
+${REPO_ROOT_PLIST_ENTRY}
     <key>NSMicrophoneUsageDescription</key>
     <string>Skydive records your voice locally when you press Fn + Space to dictate text at your cursor.</string>
     <key>NSSpeechRecognitionUsageDescription</key>
@@ -97,21 +175,46 @@ cat > "${CONTENTS_DIR}/Info.plist" <<PLIST
 </plist>
 PLIST
 
-# Sign with a persistent local Code Signing identity (instead of ad-hoc `--sign -`)
-# so the Designated Requirement binds to the stable certificate leaf SHA-1 + bundle ID
-# rather than per-build `cdhash` — preserving macOS Accessibility & Microphone permissions
-# across every future rebuild and reinstall.
-CERT_SHA1="$("${REPO_ROOT}/scripts/ensure_codesign_identity.sh")"
-DESIGNATED_REQ="designated => identifier \"com.skydive.macos\" and certificate leaf = H\"${CERT_SHA1}\""
-
-codesign --force --deep \
-  --sign "${CERT_SHA1}" \
-  --identifier "com.skydive.macos" \
-  --requirements "=${DESIGNATED_REQ}" \
-  "${APP_BUNDLE}"
+# Sign binaries and outer bundle cleanly according to --sign-identity
+if [[ "${SIGN_IDENTITY}" == "adhoc" ]]; then
+  if [[ -x "${METAL_HELPER_OUT}" ]]; then
+    codesign --force --sign - "${METAL_HELPER_OUT}"
+  fi
+  codesign --force --sign - "${MACOS_DIR}/skydive"
+  codesign --force --deep --sign - --identifier "com.skydive.macos" "${APP_BUNDLE}"
+  SIGNED_DESC="adhoc"
+elif [[ "${SIGN_IDENTITY}" == "local" ]]; then
+  # Sign with a persistent local Code Signing identity (instead of ad-hoc `--sign -`)
+  # so the Designated Requirement binds to the stable certificate leaf SHA-1 + bundle ID
+  # rather than per-build `cdhash` — preserving macOS Accessibility & Microphone permissions
+  # across every future rebuild and reinstall.
+  CERT_SHA1="$("${REPO_ROOT}/scripts/ensure_codesign_identity.sh")"
+  DESIGNATED_REQ="designated => identifier \"com.skydive.macos\" and certificate leaf = H\"${CERT_SHA1}\""
+  if [[ -x "${METAL_HELPER_OUT}" ]]; then
+    codesign --force --sign "${CERT_SHA1}" "${METAL_HELPER_OUT}"
+  fi
+  codesign --force --sign "${CERT_SHA1}" "${MACOS_DIR}/skydive"
+  codesign --force --deep \
+    --sign "${CERT_SHA1}" \
+    --identifier "com.skydive.macos" \
+    --requirements "=${DESIGNATED_REQ}" \
+    "${APP_BUNDLE}"
+  SIGNED_DESC="local:${CERT_SHA1}"
+else
+  # Explicit Developer ID or custom keychain identity
+  if [[ -x "${METAL_HELPER_OUT}" ]]; then
+    codesign --force --options runtime --timestamp --sign "${SIGN_IDENTITY}" "${METAL_HELPER_OUT}"
+  fi
+  codesign --force --options runtime --timestamp --sign "${SIGN_IDENTITY}" "${MACOS_DIR}/skydive"
+  codesign --force --deep --options runtime --timestamp \
+    --sign "${SIGN_IDENTITY}" \
+    --identifier "com.skydive.macos" \
+    "${APP_BUNDLE}"
+  SIGNED_DESC="${SIGN_IDENTITY}"
+fi
 
 codesign --verify --deep --strict "${APP_BUNDLE}"
-echo "Built and persistently signed (${CERT_SHA1}): ${APP_BUNDLE}"
+echo "Built and signed (${SIGNED_DESC}) v${VERSION} (${GIT_COMMIT}): ${APP_BUNDLE}"
 
 if [[ "${INSTALL_LAUNCH_AGENT}" == "1" ]]; then
   LAUNCH_AGENTS_DIR="${HOME}/Library/LaunchAgents"
