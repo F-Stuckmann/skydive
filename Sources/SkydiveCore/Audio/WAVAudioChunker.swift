@@ -70,21 +70,51 @@ public struct HysteresisVAD: Sendable {
 
     public var isCurrentlySpeaking: Bool { isSpeaking }
 
+    /// Current learned ambient noise floor RMS estimate.
+    public var currentNoiseFloorEstimate: Float { estimatedNoiseFloor }
+
+    /// Feeds ambient/non-speech segment RMS back into the adaptive noise floor estimate so
+    /// rejected clicks or breathing bursts raise the threshold against repeated false triggers.
+    public mutating func observeAmbientNoise(rms: Float) {
+        guard adaptiveNoiseFloor, rms.isFinite, rms > 0 else { return }
+        let clamped = min(rms, 0.012)
+        let alpha: Float = 0.20
+        estimatedNoiseFloor = max(estimatedNoiseFloor, estimatedNoiseFloor * (1.0 - alpha) + clamped * alpha)
+    }
+
+    /// Canonical VAD configuration tuned for continuous dictation across both on-axis and
+    /// quieter off-axis desk-distance microphones without chopping mid-thought pauses.
+    public static func makeContinuousDictationVAD(maxUtteranceSeconds: Double = 28.0) -> HysteresisVAD {
+        HysteresisVAD(
+            onsetThreshold: 0.0035,
+            releaseThreshold: 0.0018,
+            onsetFramesRequired: 4,
+            hangoverSeconds: 0.75,
+            maxUtteranceSeconds: maxUtteranceSeconds,
+            analysisFrameSeconds: 0.020,
+            onsetDurationSeconds: 0.080,
+            preRollSeconds: 0.40,
+            adaptiveNoiseFloor: true
+        )
+    }
+
     /// Effective onset RMS threshold (incorporating adaptive ambient noise floor when enabled).
     public var currentEffectiveOnsetThreshold: Float {
         guard adaptiveNoiseFloor else { return onsetThreshold }
         return min(maxAdaptiveOnsetThreshold, max(onsetThreshold, estimatedNoiseFloor * 2.5))
     }
 
-    /// Effective release RMS threshold (incorporating adaptive ambient noise floor and peak-relative
-    /// release during louder speech so ambient room noise cannot trap VAD open after speech ends).
+    /// Effective release RMS threshold (incorporating adaptive ambient noise floor and bounded
+    /// peak-relative release while preserving strict hysteresis `effRelease < effOnset`).
     public var currentEffectiveReleaseThreshold: Float {
         guard adaptiveNoiseFloor else { return releaseThreshold }
+        let effOnset = currentEffectiveOnsetThreshold
         let noiseBased = max(releaseThreshold, estimatedNoiseFloor * 1.5)
-        let peakBased: Float = (activeSpeechPeakRMS >= onsetThreshold * 2.0)
-            ? min(maxAdaptiveReleaseThreshold, activeSpeechPeakRMS * 0.20)
+        let peakBased: Float = (activeSpeechPeakRMS >= onsetThreshold * 3.0)
+            ? min(maxAdaptiveReleaseThreshold, activeSpeechPeakRMS * 0.10)
             : 0
-        return min(maxAdaptiveReleaseThreshold, max(noiseBased, peakBased))
+        let hysteresisCap = max(releaseThreshold, effOnset * 0.85)
+        return min(maxAdaptiveReleaseThreshold, min(hysteresisCap, max(noiseBased, peakBased)))
     }
 
     /// Processes an arbitrarily sized incoming audio buffer and returns all VAD transitions emitted.
@@ -221,7 +251,7 @@ public struct HysteresisVAD: Sendable {
         // Currently in active speech
         speechBuffer.append(contentsOf: monoSamples)
         accumulatedDuration += frameDuration
-        activeSpeechPeakRMS = max(rms, activeSpeechPeakRMS * 0.998)
+        activeSpeechPeakRMS = max(rms, activeSpeechPeakRMS * 0.985)
 
         let dynamicEffRelease = currentEffectiveReleaseThreshold
         if rms >= dynamicEffRelease {

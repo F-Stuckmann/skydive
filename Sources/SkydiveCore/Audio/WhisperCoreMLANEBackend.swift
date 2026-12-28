@@ -1802,17 +1802,7 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
     private var activeCaptureMode: SpeechCaptureMode = .continuousVAD
     private var activeEventHandler: (@Sendable (SpeechInputEvent) -> Void)?
     private var sessionEpoch: UInt64 = 0
-    private var vad = HysteresisVAD(
-        onsetThreshold: 0.0040,
-        releaseThreshold: 0.0020,
-        onsetFramesRequired: 3,
-        hangoverSeconds: 0.45,
-        maxUtteranceSeconds: 28.0,
-        analysisFrameSeconds: 0.020,
-        onsetDurationSeconds: 0.060,
-        preRollSeconds: 0.35,
-        adaptiveNoiseFloor: true
-    )
+    private var vad = HysteresisVAD.makeContinuousDictationVAD(maxUtteranceSeconds: 28.0)
     private var manualRecorder = ManualUtteranceRecorder(silencePeakFloor: 0.0015, maxDurationSeconds: 60.0)
     private var lastSpeechActive = false
     private var sessionIngestedSamples: Int = 0
@@ -1981,6 +1971,10 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
         activeEventHandler = handler
         captureBuffer.appendFloats(samples, sampleRate: sampleRate)
         ingestAudioSamples(samples, epoch: sessionEpoch, onEvent: handler)
+    }
+
+    internal func debugNoiseFloorEstimate() -> Float {
+        vad.currentNoiseFloorEstimate
     }
 
     /// Transcribes raw 16 kHz mono Float32 samples directly on ANE (`0% GPU`, context-free).
@@ -2258,16 +2252,20 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
                         lastSpeechActive = false
                         onEvent(.vadSpeechDetected(false))
                     }
+                    let noiseFloor = vad.currentNoiseFloorEstimate
+                    let dynFrameFloor = max(0.0022, min(0.008, noiseFloor * 1.8))
+                    let dynMinPeak = max(0.0030, min(0.015, noiseFloor * 2.8))
                     guard AudioSignalProcessor.hasSustainedSpeech(
                         completed,
                         sampleRate: sampleRate,
                         minActiveSeconds: 0.10,
-                        frameRMSFloor: 0.003,
-                        minPeak: 0.003
+                        frameRMSFloor: dynFrameFloor,
+                        minPeak: dynMinPeak
                     ) else {
                         sessionRejectedSegments += 1
                         let durSec = Double(completed.count) / sampleRate
                         let segRMS = HysteresisVAD.computeRMS(completed)
+                        vad.observeAmbientNoise(rms: segRMS)
                         SkydiveRuntimeLogger.shared.info(
                             "stt.whisper",
                             String(
@@ -2305,14 +2303,21 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
                 )
                 return
             }
+            let segRMS = HysteresisVAD.computeRMS(job.samples)
+            let segPeak = job.samples.reduce(Float(0)) { max($0, abs($1)) }
             let cleaned = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if let reason = result.suppressionReason {
+                if !reason.contains("repetition_loop") && !reason.contains("compression_ratio") {
+                    vad.observeAmbientNoise(rms: segRMS)
+                }
                 SkydiveRuntimeLogger.shared.info(
                     "stt.whisper",
                     String(
-                        format: "suppressed reason=%@ dur=%.2fs lang=%@(%.2f) ns=%.2f ft=%.2f lp=%.2f ms=%.0f",
+                        format: "suppressed reason=%@ dur=%.2fs rms=%.4f peak=%.4f lang=%@(%.2f) ns=%.2f ft=%.2f lp=%.2f ms=%.0f",
                         reason,
                         result.audioDurationSeconds,
+                        segRMS,
+                        segPeak,
                         result.detectedLanguage,
                         result.languageConfidence,
                         result.noSpeechProb,
@@ -2325,8 +2330,10 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
                 SkydiveRuntimeLogger.shared.info(
                     "stt.whisper",
                     String(
-                        format: "final dur=%.2fs lang=%@(%.2f) ns=%.2f ft=%.2f lp=%.2f ms=%.0f text=\"%@\"",
+                        format: "final dur=%.2fs rms=%.4f peak=%.4f lang=%@(%.2f) ns=%.2f ft=%.2f lp=%.2f ms=%.0f text=\"%@\"",
                         result.audioDurationSeconds,
+                        segRMS,
+                        segPeak,
                         result.detectedLanguage,
                         result.languageConfidence,
                         result.noSpeechProb,
@@ -2340,7 +2347,15 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
             } else {
                 SkydiveRuntimeLogger.shared.info(
                     "stt.whisper",
-                    String(format: "empty dur=%.2fs lang=%@(%.2f) ms=%.0f", result.audioDurationSeconds, result.detectedLanguage, result.languageConfidence, result.totalMs)
+                    String(
+                        format: "empty dur=%.2fs rms=%.4f peak=%.4f lang=%@(%.2f) ms=%.0f",
+                        result.audioDurationSeconds,
+                        segRMS,
+                        segPeak,
+                        result.detectedLanguage,
+                        result.languageConfidence,
+                        result.totalMs
+                    )
                 )
             }
         } catch {

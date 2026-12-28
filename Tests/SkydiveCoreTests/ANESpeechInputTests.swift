@@ -405,6 +405,61 @@ final class ANESpeechInputTests: XCTestCase {
         XCTAssertEqual(intSnap?.samples[1] ?? 0, -0.5, accuracy: 1e-4)
     }
 
+    func testHysteresisVADPreservesHysteresisInvariantAndMidThoughtPauseForOffAxisSpeech() {
+        let rate = 16_000.0
+        var vad = HysteresisVAD.makeContinuousDictationVAD()
+
+        // 1. Feed ambient noise, then a loud syllable peak (~0.04 RMS), verify strict hysteresis invariant
+        //    `effRelease <= effOnset * 0.85` (never inverts release above onset).
+        let loudSyllable = (0..<Int(rate * 0.25)).map { i in Float(0.056 * sin(Double(i) * 0.11)) }
+        _ = vad.processFrames(monoSamples: loudSyllable, sampleRate: rate)
+        XCTAssertTrue(vad.isCurrentlySpeaking)
+        XCTAssertLessThanOrEqual(
+            vad.currentEffectiveReleaseThreshold,
+            vad.currentEffectiveOnsetThreshold * 0.85 + 1e-6,
+            "Release threshold must stay strictly below onset threshold even after a loud syllable"
+        )
+
+        // 2. Quiet off-axis speech (0.005 RMS) with a 0.60s mid-thought pause must stay ONE utterance
+        //    under makeContinuousDictationVAD (hangoverSeconds = 0.75s).
+        var offAxisVAD = HysteresisVAD.makeContinuousDictationVAD()
+        var waveform: [Float] = []
+        waveform.append(contentsOf: [Float](repeating: 0.0005, count: Int(rate * 0.5))) // leading ambient
+        waveform.append(contentsOf: (0..<Int(rate * 0.8)).map { i in Float(0.0072 * sin(Double(i) * 0.09)) }) // ~0.0051 RMS
+        waveform.append(contentsOf: [Float](repeating: 0.0005, count: Int(rate * 0.60))) // mid-thought pause < 0.75s
+        waveform.append(contentsOf: (0..<Int(rate * 0.8)).map { i in Float(0.0072 * sin(Double(i) * 0.09)) }) // continues
+        waveform.append(contentsOf: [Float](repeating: 0.0005, count: Int(rate * 1.0))) // trailing silence > 0.75s
+
+        let actions = offAxisVAD.processFrames(monoSamples: waveform, sampleRate: rate)
+        let started = actions.filter { $0 == .speechStarted }.count
+        let completed = actions.compactMap { action -> [Float]? in
+            if case .utteranceComplete(let seg) = action { return seg }
+            return nil
+        }
+        XCTAssertEqual(started, 1, "0.60s mid-thought pause in quiet off-axis speech must not split utterance")
+        XCTAssertEqual(completed.count, 1)
+
+        // 3. observeAmbientNoise raises noise floor monotonically up to cap and ignores invalid inputs.
+        let initialFloor = offAxisVAD.currentNoiseFloorEstimate
+        offAxisVAD.observeAmbientNoise(rms: .nan)
+        offAxisVAD.observeAmbientNoise(rms: .infinity)
+        offAxisVAD.observeAmbientNoise(rms: -0.05)
+        offAxisVAD.observeAmbientNoise(rms: 0.0)
+        XCTAssertEqual(offAxisVAD.currentNoiseFloorEstimate, initialFloor)
+
+        offAxisVAD.observeAmbientNoise(rms: 0.004)
+        let raisedFloor = offAxisVAD.currentNoiseFloorEstimate
+        XCTAssertGreaterThan(raisedFloor, initialFloor)
+        // Lower RMS must not lower the floor
+        offAxisVAD.observeAmbientNoise(rms: 0.0001)
+        XCTAssertEqual(offAxisVAD.currentNoiseFloorEstimate, raisedFloor)
+        // Extreme RMS is clamped to 0.012
+        for _ in 0..<40 {
+            offAxisVAD.observeAmbientNoise(rms: 0.5)
+        }
+        XCTAssertLessThanOrEqual(offAxisVAD.currentNoiseFloorEstimate, 0.012 + 1e-6)
+    }
+
     func testNormalizeSpeechForASROffAxisQuietSpeechAndEdgeCases() {
         let rate = 16_000.0
 

@@ -894,17 +894,7 @@ public actor Qwen3ASRHybridBackend: OfflineCapableSpeechInputBackend {
     private var activeCaptureMode: SpeechCaptureMode = .continuousVAD
     private var activeEventHandler: (@Sendable (SpeechInputEvent) -> Void)?
     private var sessionEpoch: UInt64 = 0
-    private var vad = HysteresisVAD(
-        onsetThreshold: 0.0040,
-        releaseThreshold: 0.0020,
-        onsetFramesRequired: 3,
-        hangoverSeconds: 0.42,
-        maxUtteranceSeconds: 18.0,
-        analysisFrameSeconds: 0.020,
-        onsetDurationSeconds: 0.060,
-        preRollSeconds: 0.35,
-        adaptiveNoiseFloor: true
-    )
+    private var vad = HysteresisVAD.makeContinuousDictationVAD(maxUtteranceSeconds: 18.0)
     private var manualRecorder = ManualUtteranceRecorder(silencePeakFloor: 0.0015, maxDurationSeconds: 60.0)
     private var lastSpeechActive = false
 
@@ -1496,13 +1486,17 @@ public actor Qwen3ASRHybridBackend: OfflineCapableSpeechInputBackend {
                     lastSpeechActive = false
                     handler(.vadSpeechDetected(false))
                 }
+                let noiseFloor = vad.currentNoiseFloorEstimate
+                let dynFrameFloor = max(0.0022, min(0.008, noiseFloor * 1.8))
+                let dynMinPeak = max(0.0030, min(0.015, noiseFloor * 2.8))
                 guard AudioSignalProcessor.hasSustainedSpeech(
                     completed,
                     sampleRate: sampleRate,
                     minActiveSeconds: 0.10,
-                    frameRMSFloor: 0.003,
-                    minPeak: 0.003
+                    frameRMSFloor: dynFrameFloor,
+                    minPeak: dynMinPeak
                 ) else {
+                    vad.observeAmbientNoise(rms: HysteresisVAD.computeRMS(completed))
                     continue
                 }
                 // Clear live ring buffer once a VAD segment is queued so stopListening() never double-transcribes it.
