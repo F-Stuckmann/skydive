@@ -17,7 +17,7 @@ public struct WhisperSpeculativePairConfiguration: Sendable, Equatable {
     public init(
         drafter: WhisperCoreMLANEConfiguration,
         verifier: WhisperCoreMLANEConfiguration,
-        minHangoverSilenceSeconds: Double = 0.25,
+        minHangoverSilenceSeconds: Double = 0.15,
         minHangoverSpeechSeconds: Double = 0.35
     ) {
         self.drafter = drafter
@@ -116,6 +116,7 @@ private struct PendingSpeculativeUtterance: Sendable {
     let samples: [Float]
     let hangoverTask: Task<SpeculativeHangoverResult, Never>?
     let maxTrailingRMS: Float
+    let completionReason: HysteresisVAD.CompletionReason
     let handler: @Sendable (SpeechInputEvent) -> Void
 }
 
@@ -401,6 +402,22 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
         frameSink.replace(epoch: sessionEpoch, continuation: nil, resetCaptureBuffer: discardPending)
 
         if discardPending {
+            if sessionIngestedSamples > 0 {
+                SkydiveRuntimeLogger.shared.info(
+                    "stt.whisper_spec",
+                    String(
+                        format: "mic_stats frames=%d dur=%.2fs peakRMS=%.4f floor=%.4f onset=%.4f release=%.4f vadActive=%@ rejected=%d",
+                        sessionIngestedSamples,
+                        Double(sessionIngestedSamples) / VoiceProcessingAudioCapture.targetSampleRate,
+                        sessionPeakRMS,
+                        vad.currentNoiseFloorEstimate,
+                        vad.currentEffectiveOnsetThreshold,
+                        vad.currentEffectiveReleaseThreshold,
+                        vad.isCurrentlySpeaking ? "true" : "false",
+                        sessionRejectedSegments
+                    )
+                )
+            }
             audioConsumerTask?.cancel()
             audioConsumerTask = nil
             speculativeHangoverTask?.cancel()
@@ -435,12 +452,16 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
             if let utterance = finalSamples, !utterance.isEmpty {
                 let pendingSpec = (speculativeHangoverEpoch == stopEpoch) ? speculativeHangoverTask : nil
                 speculativeHangoverTask = nil
+                let reason: HysteresisVAD.CompletionReason = (activeCaptureMode == .continuousVAD)
+                    ? vad.lastCompletionReason
+                    : .flushed
                 enqueueTranscription(
                     PendingSpeculativeUtterance(
                         epoch: stopEpoch,
                         samples: utterance,
                         hangoverTask: pendingSpec,
                         maxTrailingRMS: max(0.004, vad.currentEffectiveReleaseThreshold * 1.15),
+                        completionReason: reason,
                         handler: handler
                     )
                 )
@@ -522,6 +543,7 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
         samples: [Float],
         hangoverResult: (sampleCount: Int, largePreEncoded: PreEncodedWhisperChunk?, draftTokens: [Int])? = nil,
         maxTrailingRMS: Float = 0.004,
+        completionReason: HysteresisVAD.CompletionReason = .hangover,
         handler: @escaping @Sendable (SpeechInputEvent) -> Void
     ) async {
         let task: Task<SpeculativeHangoverResult, Never>? = hangoverResult.map { res in
@@ -539,6 +561,7 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
                 samples: samples,
                 hangoverTask: task,
                 maxTrailingRMS: maxTrailingRMS,
+                completionReason: completionReason,
                 handler: handler
             )
         )
@@ -599,8 +622,20 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
                     ) else {
                         pendingSpec?.cancel()
                         sessionRejectedSegments += 1
+                        let durSec = Double(completed.count) / sampleRate
                         let segRMS = HysteresisVAD.computeRMS(completed)
                         vad.observeAmbientNoise(rms: segRMS)
+                        SkydiveRuntimeLogger.shared.info(
+                            "stt.whisper_spec",
+                            String(
+                                format: "vad_rejected dur=%.2fs rms=%.4f floor=%.4f onset=%.4f release=%.4f",
+                                durSec,
+                                segRMS,
+                                vad.currentNoiseFloorEstimate,
+                                vad.currentEffectiveOnsetThreshold,
+                                vad.currentEffectiveReleaseThreshold
+                            )
+                        )
                         continue
                     }
                     _ = captureBuffer.snapshotLiveMonoFloatSamples(clearLiveBuffer: true)
@@ -610,6 +645,7 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
                             samples: completed,
                             hangoverTask: pendingSpec,
                             maxTrailingRMS: maxTailRMS,
+                            completionReason: vad.lastCompletionReason,
                             handler: onEvent
                         )
                     )
@@ -651,8 +687,11 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
             let liveOptions = currentDecodingOptions()
             var usablePreEncoded: PreEncodedWhisperChunk?
             var usableDraftTokens: [Int] = []
+            var waitSpecMs = 0.0
             if let specTask = job.hangoverTask {
+                let waitStart = CFAbsoluteTimeGetCurrent()
                 let res = await specTask.value
+                waitSpecMs = (CFAbsoluteTimeGetCurrent() - waitStart) * 1000.0
                 if WhisperSpeculativeVerifier.isTrailingAudioPureSilence(
                     fullSamples: job.samples,
                     preEncodedSampleCount: res.sampleCount,
@@ -661,6 +700,20 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
                     usablePreEncoded = res.largePreEncoded
                     usableDraftTokens = res.draftTokens
                 }
+            }
+
+            if usableDraftTokens.isEmpty && job.samples.count >= 24_000 && job.samples.count <= 480_000 {
+                let d = drafter
+                let v = verifier
+                let samples = job.samples
+                let needPre = (usablePreEncoded == nil)
+                async let fallbackPre: PreEncodedWhisperChunk? = needPre ? (try? await v.preEncode(samples: samples)) : nil
+                async let fallbackDraft = try? await d.transcribe(samples: samples, decodingOptions: liveOptions)
+                let (preRes, draftRes) = await (fallbackPre, fallbackDraft)
+                if usablePreEncoded == nil {
+                    usablePreEncoded = preRes
+                }
+                usableDraftTokens = draftRes?.generatedTokenIDs ?? []
             }
 
             let result = try await verifier.transcribeWithHints(
@@ -673,6 +726,7 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
                 return
             }
             let segRMS = HysteresisVAD.computeRMS(job.samples)
+            let floorRMS = vad.currentNoiseFloorEstimate
             let cleaned = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if let reason = result.suppressionReason {
                 if !reason.contains("repetition_loop") && !reason.contains("compression_ratio") {
@@ -681,10 +735,14 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
                 SkydiveRuntimeLogger.shared.info(
                     "stt.whisper_spec",
                     String(
-                        format: "suppressed reason=%@ dur=%.2fs ms=%.0f pre=%@ drafts=%d",
+                        format: "suppressed reason=%@ release=%@ dur=%.2fs rms=%.4f floor=%.4f ms=%.0f waitSpecMs=%.0f pre=%@ drafts=%d",
                         reason,
+                        job.completionReason.rawValue,
                         result.audioDurationSeconds,
+                        segRMS,
+                        floorRMS,
                         result.totalMs,
+                        waitSpecMs,
                         usablePreEncoded != nil ? "hit" : "miss",
                         usableDraftTokens.count
                     )
@@ -701,11 +759,15 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
                 SkydiveRuntimeLogger.shared.info(
                     "stt.whisper_spec",
                     String(
-                        format: "final dur=%.2fs lang=%@(%.2f) ms=%.0f enc=%.0f dec=%.0f pre=%@ drafts=%d %@ mode=%@ text=\"%@\"",
+                        format: "final release=%@ dur=%.2fs rms=%.4f floor=%.4f lang=%@(%.2f) ms=%.0f waitSpecMs=%.0f enc=%.0f dec=%.0f pre=%@ drafts=%d %@ mode=%@ text=\"%@\"",
+                        job.completionReason.rawValue,
                         result.audioDurationSeconds,
+                        segRMS,
+                        floorRMS,
                         result.detectedLanguage,
                         result.languageConfidence,
                         result.totalMs,
+                        waitSpecMs,
                         result.encoderMs,
                         result.decodeMs,
                         usablePreEncoded != nil ? "hit" : "miss",

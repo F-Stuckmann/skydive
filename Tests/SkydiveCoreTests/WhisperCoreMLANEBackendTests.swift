@@ -1092,16 +1092,110 @@ final class WhisperCoreMLANEBackendTests: XCTestCase {
         })
         XCTAssertEqual(collected.values, ["verified"])
     }
+
+    func testWhisperSpeculativePairFallbackDraftsLongHangoverMissAndSkipsShortUtterances() async throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("skydive-spec-fallback-\(UUID().uuidString)", isDirectory: true)
+        let turboDir = tmp.appendingPathComponent("whisper-large-v3-turbo-ane", isDirectory: true)
+        let largeDir = tmp.appendingPathComponent("whisper-large-v3-ane", isDirectory: true)
+        try fm.createDirectory(at: turboDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: largeDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        let drafterEngine = StubPairWhisperRunner(outputText: "draft", outputTokenIDs: [101, 102, 103])
+        let verifierEngine = StubPairWhisperRunner(outputText: "verified", outputTokenIDs: [101, 102, 103])
+        let pairCfg = WhisperSpeculativePairConfiguration(
+            drafter: WhisperCoreMLANEConfiguration(variant: .largeV3Turbo, modelDirectory: turboDir.path),
+            verifier: WhisperCoreMLANEConfiguration(variant: .largeV3, modelDirectory: largeDir.path)
+        )
+        let pair = WhisperSpeculativePairBackend(
+            configuration: pairCfg,
+            drafter: WhisperCoreMLANEBackend(configuration: pairCfg.drafter, preloadedEngine: drafterEngine),
+            verifier: WhisperCoreMLANEBackend(configuration: pairCfg.verifier, preloadedEngine: verifierEngine)
+        )
+
+        // Default hangover silence threshold is lowered to 0.15s for greater overlap.
+        XCTAssertEqual(pairCfg.minHangoverSilenceSeconds, 0.15, accuracy: 1e-6)
+
+        // 1. Long utterance (2.0s = 32_000 samples) with hangover miss triggers fallback Turbo draft.
+        let longSpeech = [Float](repeating: 0.05, count: 32_000)
+        let longCollected = LockedTranscripts()
+        await pair.debugProcessUtterance(
+            samples: longSpeech,
+            hangoverResult: nil,
+            completionReason: .maxDuration,
+            handler: { event in
+                if case .finalTranscript(let text) = event { longCollected.append(text) }
+            }
+        )
+        XCTAssertEqual(longCollected.values, ["verified"])
+        XCTAssertEqual(drafterEngine.transcribeCalls, 1)
+        XCTAssertEqual(verifierEngine.recordedDraftTokens.last, [101, 102, 103])
+
+        // 2. Short utterance (0.5s = 8_000 samples) with hangover miss skips fallback Turbo draft.
+        let shortSpeech = [Float](repeating: 0.05, count: 8_000)
+        let shortCollected = LockedTranscripts()
+        await pair.debugProcessUtterance(
+            samples: shortSpeech,
+            hangoverResult: nil,
+            completionReason: .hangover,
+            handler: { event in
+                if case .finalTranscript(let text) = event { shortCollected.append(text) }
+            }
+        )
+        XCTAssertEqual(shortCollected.values, ["verified"])
+        XCTAssertEqual(drafterEngine.transcribeCalls, 1, "Short utterances (< 1.5s) must skip fallback Turbo draft")
+        XCTAssertEqual(verifierEngine.recordedDraftTokens.last, [])
+    }
 }
 
 private final class StubPairWhisperRunner: WhisperANERunnerProtocol, @unchecked Sendable {
     let outputText: String
-    init(outputText: String) { self.outputText = outputText }
+    let outputTokenIDs: [Int]
+    private let lock = NSLock()
+    private var _transcribeCalls = 0
+    private var _recordedDraftTokens: [[Int]] = []
+
+    var transcribeCalls: Int {
+        lock.lock(); defer { lock.unlock() }; return _transcribeCalls
+    }
+    var recordedDraftTokens: [[Int]] {
+        lock.lock(); defer { lock.unlock() }; return _recordedDraftTokens
+    }
+
+    init(outputText: String, outputTokenIDs: [Int] = []) {
+        self.outputText = outputText
+        self.outputTokenIDs = outputTokenIDs
+    }
+
     func preEncode(samples: [Float]) throws -> PreEncodedWhisperChunk? { nil }
+
     func transcribe(samples: [Float], configuration: WhisperCoreMLANEConfiguration) throws -> WhisperANETranscriptionResult {
         try transcribe(samples: samples, configuration: configuration, decodingOptions: .default)
     }
+
     func transcribe(samples: [Float], configuration: WhisperCoreMLANEConfiguration, decodingOptions: WhisperDecodingOptions) throws -> WhisperANETranscriptionResult {
+        lock.lock()
+        _transcribeCalls += 1
+        lock.unlock()
+        return makeResult(samples: samples, configuration: configuration)
+    }
+
+    func transcribeWithHints(
+        samples: [Float],
+        configuration: WhisperCoreMLANEConfiguration,
+        decodingOptions: WhisperDecodingOptions,
+        preEncoded: PreEncodedWhisperChunk?,
+        draftSpeechTokens: [Int]
+    ) throws -> WhisperANETranscriptionResult {
+        lock.lock()
+        _transcribeCalls += 1
+        _recordedDraftTokens.append(draftSpeechTokens)
+        lock.unlock()
+        return makeResult(samples: samples, configuration: configuration)
+    }
+
+    private func makeResult(samples: [Float], configuration: WhisperCoreMLANEConfiguration) -> WhisperANETranscriptionResult {
         WhisperANETranscriptionResult(
             text: outputText,
             variant: configuration.variant,
@@ -1111,7 +1205,7 @@ private final class StubPairWhisperRunner: WhisperANERunnerProtocol, @unchecked 
             encoderMs: 0,
             decodeMs: 0,
             totalMs: 1,
-            generatedTokenCount: 1,
+            generatedTokenCount: max(1, outputTokenIDs.count),
             noSpeechProb: 0.01,
             firstTokenLogProb: -0.1,
             minTokenLogProb: -0.1,
@@ -1119,7 +1213,8 @@ private final class StubPairWhisperRunner: WhisperANERunnerProtocol, @unchecked 
             compressionRatio: 1.0,
             suppressedAsSilenceOrHallucination: false,
             suppressionReason: nil,
-            usedBeamRescore: false
+            usedBeamRescore: false,
+            generatedTokenIDs: outputTokenIDs
         )
     }
 }

@@ -570,4 +570,56 @@ final class ANESpeechInputTests: XCTestCase {
         vad.reset()
         XCTAssertNil(vad.takePreEncodeCandidateIfReady())
     }
+
+    func testHysteresisVADRecoversFromImmediateElevatedAmbientFanNoiseWithoutLockingToMaxCap() {
+        let rate = 16_000.0
+        func sine(durationSec: Double, rms: Double, freqPhase: Double = 0.17) -> [Float] {
+            let count = Int((rate * durationSec).rounded())
+            let amp = rms * sqrt(2.0)
+            return (0..<count).map { i in Float(amp * sin(Double(i) * freqPhase)) }
+        }
+
+        // Case 1 (exact user bug): 0.008 RMS steady fan noise from t=0 (above 0.0035 onset!)
+        // + 1.5s speech (0.04 RMS) + 1.5s trailing 0.008 RMS fan noise.
+        var vad1 = HysteresisVAD.makeContinuousDictationVAD(maxUtteranceSeconds: 28.0)
+        var wave1: [Float] = []
+        wave1.append(contentsOf: sine(durationSec: 0.4, rms: 0.008, freqPhase: 0.19))
+        wave1.append(contentsOf: sine(durationSec: 1.5, rms: 0.040, freqPhase: 0.09))
+        wave1.append(contentsOf: sine(durationSec: 1.5, rms: 0.008, freqPhase: 0.19))
+
+        let actions1 = vad1.processFrames(monoSamples: wave1, sampleRate: rate)
+        let completed1 = actions1.compactMap { action -> [Float]? in
+            if case .utteranceComplete(let seg) = action { return seg }
+            return nil
+        }
+        XCTAssertFalse(completed1.isEmpty, "VAD must release after speech stops even when ambient fan noise is 0.008 RMS from t=0")
+        XCTAssertEqual(vad1.lastCompletionReason, .hangover)
+        XCTAssertLessThan(Double(completed1[0].count) / rate, 4.5)
+        XCTAssertFalse(vad1.isCurrentlySpeaking)
+
+        // Case 2: stationary ambient hum only (no speech) self-releases via Path B and does not re-trigger.
+        var vad2 = HysteresisVAD.makeContinuousDictationVAD(maxUtteranceSeconds: 28.0)
+        let humActions = vad2.processFrames(monoSamples: sine(durationSec: 4.0, rms: 0.008, freqPhase: 0.19), sampleRate: rate)
+        let humCompleted = humActions.compactMap { action -> [Float]? in
+            if case .utteranceComplete(let seg) = action { return seg }
+            return nil
+        }
+        XCTAssertEqual(humCompleted.count, 1, "Stationary 0.008 RMS fan hum must self-release well before 28s cap")
+        XCTAssertEqual(vad2.lastCompletionReason, .hangover)
+        XCTAssertGreaterThan(vad2.currentNoiseFloorEstimate, 0.006)
+        XCTAssertFalse(vad2.isCurrentlySpeaking)
+
+        let postHumActions = vad2.processFrames(monoSamples: sine(durationSec: 2.0, rms: 0.008, freqPhase: 0.19), sampleRate: rate)
+        XCTAssertFalse(postHumActions.contains(.speechStarted), "Learned ambient floor must prevent re-triggering on steady 0.008 RMS fan hum")
+
+        // Case 3: loud continuous speech with zero silence still completes via .maxDuration without premature cutoff.
+        var vad3 = HysteresisVAD.makeContinuousDictationVAD(maxUtteranceSeconds: 4.0)
+        let continuousActions = vad3.processFrames(monoSamples: sine(durationSec: 4.2, rms: 0.040, freqPhase: 0.09), sampleRate: rate)
+        let continuousCompleted = continuousActions.compactMap { action -> [Float]? in
+            if case .utteranceComplete(let seg) = action { return seg }
+            return nil
+        }
+        XCTAssertEqual(continuousCompleted.count, 1)
+        XCTAssertEqual(vad3.lastCompletionReason, .maxDuration)
+    }
 }

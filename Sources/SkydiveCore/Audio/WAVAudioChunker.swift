@@ -17,6 +17,13 @@ public struct HysteresisVAD: Sendable {
         case utteranceComplete([Float])
     }
 
+    public enum CompletionReason: String, Sendable, Equatable {
+        case none
+        case hangover
+        case maxDuration
+        case flushed
+    }
+
     public let onsetThreshold: Float
     public let releaseThreshold: Float
     public let onsetFramesRequired: Int
@@ -41,7 +48,10 @@ public struct HysteresisVAD: Sendable {
     private var estimatedNoiseFloor: Float = 0.0005
     private var noiseFloorWarmupFrames: Int = 0
     private var activeSpeechPeakRMS: Float = 0
+    private var utterancePeakRMS: Float = 0
+    private var recentFrameRMS: [Float] = []
     private var preEncodeEmittedForCurrentSilence: Bool = false
+    public private(set) var lastCompletionReason: CompletionReason = .none
 
     public init(
         onsetThreshold: Float = 0.008,
@@ -95,7 +105,9 @@ public struct HysteresisVAD: Sendable {
             analysisFrameSeconds: 0.020,
             onsetDurationSeconds: 0.080,
             preRollSeconds: 0.40,
-            adaptiveNoiseFloor: true
+            adaptiveNoiseFloor: true,
+            maxAdaptiveOnsetThreshold: 0.035,
+            maxAdaptiveReleaseThreshold: 0.022
         )
     }
 
@@ -182,6 +194,14 @@ public struct HysteresisVAD: Sendable {
         let maxPreRollSampleCount = preRollSeconds.map { max(0, Int(($0 * sampleRate).rounded())) } ?? 0
         let maxOnsetCarrySamples = onsetDurationSeconds.map { max(0, Int(($0 * sampleRate).rounded())) } ?? 0
 
+        if adaptiveNoiseFloor {
+            recentFrameRMS.append(min(rms, 0.035))
+            let windowCapacity = max(25, Int((2.5 / max(frameDuration, 0.01)).rounded()))
+            if recentFrameRMS.count > windowCapacity {
+                recentFrameRMS.removeFirst(recentFrameRMS.count - windowCapacity)
+            }
+        }
+
         if !isSpeaking {
             if rms >= effOnset {
                 consecutiveOnsetFrames += 1
@@ -197,6 +217,7 @@ public struct HysteresisVAD: Sendable {
                     isSpeaking = true
                     silenceDuration = 0
                     activeSpeechPeakRMS = rms
+                    utterancePeakRMS = rms
                     speechBuffer.removeAll(keepingCapacity: true)
                     if useTimePreRoll {
                         speechBuffer.append(contentsOf: preRollSamples)
@@ -257,6 +278,55 @@ public struct HysteresisVAD: Sendable {
         speechBuffer.append(contentsOf: monoSamples)
         accumulatedDuration += frameDuration
         activeSpeechPeakRMS = max(rms, activeSpeechPeakRMS * 0.985)
+        utterancePeakRMS = max(utterancePeakRMS, rms)
+
+        if adaptiveNoiseFloor {
+            let trailCount = max(8, Int((0.30 / max(frameDuration, 0.01)).rounded()))
+            if accumulatedDuration >= 0.50 && recentFrameRMS.count >= trailCount {
+                let trail = recentFrameRMS.suffix(trailCount)
+                var trailMin: Float = .greatestFiniteMagnitude
+                var trailMax: Float = 0
+                var trailSum: Float = 0
+                for v in trail {
+                    if v < trailMin { trailMin = v }
+                    if v > trailMax { trailMax = v }
+                    trailSum += v
+                }
+                let trailMean = trailSum / Float(trail.count)
+                // Path A: Post-speech trailing noise plateau above frozen floor.
+                if utterancePeakRMS >= max(onsetThreshold * 2.5, trailMean * 1.8),
+                   trailMean <= utterancePeakRMS * 0.45,
+                   trailMax <= max(trailMin * 1.45, trailMean * 1.25),
+                   trailMean <= 0.016,
+                   trailMean > estimatedNoiseFloor
+                {
+                    estimatedNoiseFloor = max(
+                        estimatedNoiseFloor,
+                        min(0.016, estimatedNoiseFloor * 0.4 + trailMean * 0.6)
+                    )
+                    if silenceDuration == 0 && rms < currentEffectiveReleaseThreshold {
+                        silenceDuration = min(
+                            hangoverSeconds * 0.4,
+                            Double(trailCount) * frameDuration * 0.5
+                        )
+                    }
+                }
+            }
+
+            // Path B: Stationary ambient hum false-trigger on mic open (no speech modulation).
+            let humCount = max(20, Int((1.5 / max(frameDuration, 0.01)).rounded()))
+            if accumulatedDuration >= 1.5 && recentFrameRMS.count >= humCount {
+                let sorted = recentFrameRMS.suffix(humCount).sorted()
+                let p10 = sorted[max(0, Int(Double(sorted.count - 1) * 0.10))]
+                let p90 = sorted[min(sorted.count - 1, Int(Double(sorted.count - 1) * 0.90))]
+                if p90 <= 0.014,
+                   p90 <= max(p10 * 1.28, 0.0008),
+                   p10 > estimatedNoiseFloor * 1.25
+                {
+                    estimatedNoiseFloor = max(estimatedNoiseFloor, min(0.014, p10))
+                }
+            }
+        }
 
         let dynamicEffRelease = currentEffectiveReleaseThreshold
         if rms >= dynamicEffRelease {
@@ -267,6 +337,7 @@ public struct HysteresisVAD: Sendable {
         }
 
         if silenceDuration >= hangoverSeconds || accumulatedDuration >= maxUtteranceSeconds {
+            lastCompletionReason = (silenceDuration >= hangoverSeconds) ? .hangover : .maxDuration
             let completed = speechBuffer
             resetSpeechSegmentOnly()
             return .utteranceComplete(completed)
@@ -306,6 +377,7 @@ public struct HysteresisVAD: Sendable {
         }
         let completed = speechBuffer
         reset()
+        lastCompletionReason = .flushed
         return completed
     }
 
@@ -318,6 +390,7 @@ public struct HysteresisVAD: Sendable {
         silenceDuration = 0
         accumulatedDuration = 0
         activeSpeechPeakRMS = 0
+        utterancePeakRMS = 0
         preEncodeEmittedForCurrentSilence = false
         preRollFrames.removeAll(keepingCapacity: false)
         preRollSamples.removeAll(keepingCapacity: false)
@@ -331,6 +404,8 @@ public struct HysteresisVAD: Sendable {
         silenceDuration = 0
         accumulatedDuration = 0
         activeSpeechPeakRMS = 0
+        utterancePeakRMS = 0
+        recentFrameRMS.removeAll(keepingCapacity: false)
         preEncodeEmittedForCurrentSilence = false
         preRollFrames.removeAll(keepingCapacity: false)
         preRollSamples.removeAll(keepingCapacity: false)
@@ -338,7 +413,7 @@ public struct HysteresisVAD: Sendable {
         speechBuffer.removeAll(keepingCapacity: false)
         estimatedNoiseFloor = 0.0005
         noiseFloorWarmupFrames = 0
-        activeSpeechPeakRMS = 0
+        lastCompletionReason = .none
     }
 
     public static func computeRMS(_ samples: [Float]) -> Float {
