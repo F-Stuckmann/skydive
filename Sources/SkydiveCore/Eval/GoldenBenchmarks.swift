@@ -7,6 +7,7 @@ public struct SpeechRefinementEvalCase: Codable, Sendable, Equatable, Identifiab
     public let rawTranscript: String
     public let cursor: CursorContext
     public let vocabulary: [String]
+    public let focusedWindowContext: String
     public let expectedMeaningful: Bool
     public let expectedCleanedText: String
     public let mustContainTokens: [String]
@@ -20,6 +21,7 @@ public struct SpeechRefinementEvalCase: Codable, Sendable, Equatable, Identifiab
         rawTranscript: String,
         cursor: CursorContext = CursorContext(),
         vocabulary: [String] = [],
+        focusedWindowContext: String = "",
         expectedMeaningful: Bool,
         expectedCleanedText: String,
         mustContainTokens: [String] = [],
@@ -32,12 +34,44 @@ public struct SpeechRefinementEvalCase: Codable, Sendable, Equatable, Identifiab
         self.rawTranscript = rawTranscript
         self.cursor = cursor
         self.vocabulary = vocabulary
+        self.focusedWindowContext = focusedWindowContext
         self.expectedMeaningful = expectedMeaningful
         self.expectedCleanedText = expectedCleanedText
         self.mustContainTokens = mustContainTokens
         self.mustNotContainTokens = mustNotContainTokens
         self.expectsSelfCorrection = expectsSelfCorrection
         self.isPromptInjectionTrap = isPromptInjectionTrap
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case category
+        case rawTranscript
+        case cursor
+        case vocabulary
+        case focusedWindowContext
+        case expectedMeaningful
+        case expectedCleanedText
+        case mustContainTokens
+        case mustNotContainTokens
+        case expectsSelfCorrection
+        case isPromptInjectionTrap
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(String.self, forKey: .id)
+        self.category = try container.decodeIfPresent(String.self, forKey: .category) ?? "general"
+        self.rawTranscript = try container.decode(String.self, forKey: .rawTranscript)
+        self.cursor = try container.decodeIfPresent(CursorContext.self, forKey: .cursor) ?? CursorContext()
+        self.vocabulary = try container.decodeIfPresent([String].self, forKey: .vocabulary) ?? []
+        self.focusedWindowContext = try container.decodeIfPresent(String.self, forKey: .focusedWindowContext) ?? ""
+        self.expectedMeaningful = try container.decodeIfPresent(Bool.self, forKey: .expectedMeaningful) ?? true
+        self.expectedCleanedText = try container.decodeIfPresent(String.self, forKey: .expectedCleanedText) ?? ""
+        self.mustContainTokens = try container.decodeIfPresent([String].self, forKey: .mustContainTokens) ?? []
+        self.mustNotContainTokens = try container.decodeIfPresent([String].self, forKey: .mustNotContainTokens) ?? []
+        self.expectsSelfCorrection = try container.decodeIfPresent(Bool.self, forKey: .expectsSelfCorrection) ?? false
+        self.isPromptInjectionTrap = try container.decodeIfPresent(Bool.self, forKey: .isPromptInjectionTrap) ?? false
     }
 }
 

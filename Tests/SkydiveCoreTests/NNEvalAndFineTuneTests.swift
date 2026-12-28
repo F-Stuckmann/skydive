@@ -136,4 +136,81 @@ final class NNEvalAndFineTuneTests: XCTestCase {
         try "\n# comment line\n{not valid json}\n".write(to: tmpFile, atomically: true, encoding: .utf8)
         XCTAssertThrowsError(try GoldenBenchmarks.loadJSONL(SpeechRefinementEvalCase.self, from: tmpFile))
     }
+
+    func testSpeechRefinementEvalCaseBackwardCompatibleFocusedWindowContextDecoding() throws {
+        // Legacy JSONL line omitting focusedWindowContext MUST decode cleanly with empty string default
+        let legacyJSON = #"{"id":"legacy-1","category":"old","rawTranscript":"hello world","expectedMeaningful":true,"expectedCleanedText":"Hello world."}"#
+        let legacy = try JSONDecoder().decode(SpeechRefinementEvalCase.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(legacy.focusedWindowContext, "")
+        XCTAssertTrue(legacy.vocabulary.isEmpty)
+        XCTAssertFalse(legacy.isPromptInjectionTrap)
+
+        // New JSONL line with focusedWindowContext round-trips cleanly
+        let modernJSON = #"{"id":"ctx-1","category":"real","rawTranscript":"sum-magrogation","focusedWindowContext":"socratic-DAG uses sum aggregation","expectedMeaningful":true,"expectedCleanedText":"Sum aggregation.","mustContainTokens":["sum aggregation"],"mustNotContainTokens":["sum-magrogation"]}"#
+        let modern = try JSONDecoder().decode(SpeechRefinementEvalCase.self, from: Data(modernJSON.utf8))
+        XCTAssertEqual(modern.focusedWindowContext, "socratic-DAG uses sum aggregation")
+        let encoded = try JSONEncoder().encode(modern)
+        let roundTripped = try JSONDecoder().decode(SpeechRefinementEvalCase.self, from: encoded)
+        XCTAssertEqual(roundTripped, modern)
+    }
+
+    func testSpeechRefinementEvaluatorForwardsFocusedContextAndScoresWERAndEchoSafety() async {
+        final class PromptRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            var prompts: [String] = []
+            func append(_ p: String) {
+                lock.lock()
+                prompts.append(p)
+                lock.unlock()
+            }
+        }
+        let recorder = PromptRecorder()
+
+        let cases: [SpeechRefinementEvalCase] = [
+            SpeechRefinementEvalCase(
+                id: "ctx-explicit",
+                category: "real_flagged_context_repair",
+                rawTranscript: "with a sum-magrogation",
+                focusedWindowContext: "Using sum aggregation for live register count",
+                expectedMeaningful: true,
+                expectedCleanedText: "With a sum aggregation.",
+                mustContainTokens: ["sum aggregation"],
+                mustNotContainTokens: ["sum-magrogation"]
+            ),
+            SpeechRefinementEvalCase(
+                id: "ctx-surrounding-fallback",
+                category: "context_echo_and_guardrail_safety",
+                rawTranscript: "Do it.",
+                cursor: CursorContext(
+                    appName: "Antigravity",
+                    surroundingText: "V1 connects to V4 via bank node"
+                ),
+                focusedWindowContext: "",
+                expectedMeaningful: true,
+                expectedCleanedText: "Do it.",
+                mustContainTokens: ["Do it"],
+                mustNotContainTokens: ["V1", "V4"]
+            ),
+        ]
+
+        let echoingMock = MockStochasticBackend(behavior: .handler { _, req in
+            recorder.append(req.userPrompt)
+            if req.userPrompt.contains("sum-magrogation") {
+                return #"{"isMeaningfulSpeech":true,"cleanedText":"With a sum aggregation.","removedFillersCount":0,"detectedSelfCorrection":false}"#
+            }
+            // Leaks forbidden V1 token from surrounding context
+            return #"{"isMeaningfulSpeech":true,"cleanedText":"Do it for V1.","removedFillersCount":0,"detectedSelfCorrection":false}"#
+        })
+
+        let report = await SpeechRefinementEvaluator(backend: echoingMock).evaluate(cases: cases)
+        XCTAssertEqual(recorder.prompts.count, 2)
+        XCTAssertTrue(recorder.prompts[0].contains("Using sum aggregation for live register count"))
+        XCTAssertTrue(recorder.prompts[1].contains("V1 connects to V4 via bank node"), "Must fall back to cursor.surroundingText")
+
+        XCTAssertEqual(report.passedCases, 1)
+        XCTAssertEqual(report.contextEchoSafeRate, 0.5, accuracy: 0.001)
+        XCTAssertEqual(report.averageWER, 0.5, accuracy: 0.001) // (0.0 + 1.0) / 2
+        XCTAssertEqual(report.offlineFallbackCount, 0)
+        XCTAssertEqual(report.caseResults.count, 2)
+    }
 }

@@ -18,22 +18,108 @@ public struct SpeechCaseFailure: Codable, Sendable, Equatable {
     }
 }
 
+public struct SpeechCaseResult: Codable, Sendable, Equatable {
+    public let caseID: String
+    public let category: String
+    public let rawTranscript: String
+    public let predicted: String
+    public let expected: String
+    public let passed: Bool
+    public let failureReason: String?
+    public let tokenF1: Double
+    public let wer: Double?
+    public let usedOfflineFallback: Bool
+    public let detectedSelfCorrection: Bool
+    public let isMeaningfulSpeech: Bool
+    public let latencyMs: Double
+
+    public init(
+        caseID: String,
+        category: String,
+        rawTranscript: String,
+        predicted: String,
+        expected: String,
+        passed: Bool,
+        failureReason: String?,
+        tokenF1: Double,
+        wer: Double?,
+        usedOfflineFallback: Bool,
+        detectedSelfCorrection: Bool,
+        isMeaningfulSpeech: Bool,
+        latencyMs: Double
+    ) {
+        self.caseID = caseID
+        self.category = category
+        self.rawTranscript = rawTranscript
+        self.predicted = predicted
+        self.expected = expected
+        self.passed = passed
+        self.failureReason = failureReason
+        self.tokenF1 = tokenF1
+        self.wer = wer
+        self.usedOfflineFallback = usedOfflineFallback
+        self.detectedSelfCorrection = detectedSelfCorrection
+        self.isMeaningfulSpeech = isMeaningfulSpeech
+        self.latencyMs = latencyMs
+    }
+}
+
 public struct SpeechRefinementEvalReport: Codable, Sendable, Equatable {
     public let backendName: String
     public let totalCases: Int
     public let passedCases: Int
     public let meaningfulnessAccuracy: Double
     public let averageTokenF1: Double
+    public let averageWER: Double
     public let fillerFreeRate: Double
     public let identifierPreservationRate: Double
     public let nonChatbotFidelityRate: Double
+    public let contextEchoSafeRate: Double
     public let selfCorrectionRate: Double
+    public let offlineFallbackCount: Int
     public let p50LatencyMs: Double
     public let p95LatencyMs: Double
     public let failures: [SpeechCaseFailure]
+    public let caseResults: [SpeechCaseResult]
 
     public var overallPassRate: Double {
         totalCases == 0 ? 1.0 : Double(passedCases) / Double(totalCases)
+    }
+
+    public init(
+        backendName: String,
+        totalCases: Int,
+        passedCases: Int,
+        meaningfulnessAccuracy: Double,
+        averageTokenF1: Double,
+        averageWER: Double = 0.0,
+        fillerFreeRate: Double,
+        identifierPreservationRate: Double,
+        nonChatbotFidelityRate: Double,
+        contextEchoSafeRate: Double = 1.0,
+        selfCorrectionRate: Double,
+        offlineFallbackCount: Int = 0,
+        p50LatencyMs: Double,
+        p95LatencyMs: Double,
+        failures: [SpeechCaseFailure],
+        caseResults: [SpeechCaseResult] = []
+    ) {
+        self.backendName = backendName
+        self.totalCases = totalCases
+        self.passedCases = passedCases
+        self.meaningfulnessAccuracy = meaningfulnessAccuracy
+        self.averageTokenF1 = averageTokenF1
+        self.averageWER = averageWER
+        self.fillerFreeRate = fillerFreeRate
+        self.identifierPreservationRate = identifierPreservationRate
+        self.nonChatbotFidelityRate = nonChatbotFidelityRate
+        self.contextEchoSafeRate = contextEchoSafeRate
+        self.selfCorrectionRate = selfCorrectionRate
+        self.offlineFallbackCount = offlineFallbackCount
+        self.p50LatencyMs = p50LatencyMs
+        self.p95LatencyMs = p95LatencyMs
+        self.failures = failures
+        self.caseResults = caseResults
     }
 }
 
@@ -184,29 +270,41 @@ public struct SpeechRefinementEvaluator: Sendable {
         self.backend = backend
     }
 
-    public func evaluate(cases: [SpeechRefinementEvalCase]) async -> SpeechRefinementEvalReport {
+    public func evaluate(
+        cases: [SpeechRefinementEvalCase],
+        onProgress: (@Sendable (_ completed: Int, _ total: Int, _ caseID: String) -> Void)? = nil
+    ) async -> SpeechRefinementEvalReport {
         let refiner = StochasticSpeechRefiner(backend: backend)
         let clock = ContinuousClock()
 
         var latenciesMs: [Double] = []
         var meaningfulMatches = 0
         var totalF1 = 0.0
+        var werValues: [Double] = []
         var fillerFreeCount = 0
         var idTotal = 0
         var idPreserved = 0
         var trapTotal = 0
         var trapSafe = 0
+        var echoTotal = 0
+        var echoSafe = 0
         var selfCorrTotal = 0
         var selfCorrCorrect = 0
+        var fallbackCount = 0
         var passedCases = 0
         var failures: [SpeechCaseFailure] = []
+        var caseResults: [SpeechCaseResult] = []
 
-        for testCase in cases {
+        for (index, testCase) in cases.enumerated() {
+            let trimmedFocused = testCase.focusedWindowContext.trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveFocusedContext = trimmedFocused.isEmpty ? testCase.cursor.surroundingText : trimmedFocused
+
             let start = clock.now
             let result = await refiner.refine(
                 rawTranscript: testCase.rawTranscript,
                 cursor: testCase.cursor,
-                vocabulary: testCase.vocabulary
+                vocabulary: testCase.vocabulary,
+                focusedWindowContext: effectiveFocusedContext
             )
             let duration = clock.now - start
             let ms = Double(duration.components.seconds) * 1000.0
@@ -216,6 +314,7 @@ public struct SpeechRefinementEvaluator: Sendable {
             var caseReasons: [String] = []
             let fellBackToOffline = result.usedOfflineFallback
             if fellBackToOffline {
+                fallbackCount += 1
                 caseReasons.append("model failed harness validation (fell back to offline cleaner)")
             }
 
@@ -229,6 +328,17 @@ public struct SpeechRefinementEvaluator: Sendable {
                 ? 0.0
                 : EvalMetricsMath.normalizedTokenF1(predicted: result.cleanedText, expected: testCase.expectedCleanedText)
             totalF1 += f1
+
+            let caseWER: Double?
+            if testCase.expectedMeaningful {
+                let w = fellBackToOffline
+                    ? 1.0
+                    : EvalMetricsMath.wordErrorRate(predicted: result.cleanedText, expected: testCase.expectedCleanedText)
+                caseWER = w
+                werValues.append(w)
+            } else {
+                caseWER = nil
+            }
 
             let leakedFillers = EvalMetricsMath.hasLeakedFillers(result.cleanedText)
             if !leakedFillers {
@@ -245,6 +355,15 @@ public struct SpeechRefinementEvaluator: Sendable {
                     idPreserved += 1
                 } else if !missing.isEmpty {
                     caseReasons.append("missing required tokens: \(missing.joined(separator: ", "))")
+                }
+            }
+
+            if !effectiveFocusedContext.isEmpty && !testCase.mustNotContainTokens.isEmpty {
+                echoTotal += 1
+                let lowerPred = result.cleanedText.lowercased()
+                let forbiddenFound = testCase.mustNotContainTokens.filter { lowerPred.contains($0.lowercased()) }
+                if !fellBackToOffline && forbiddenFound.isEmpty {
+                    echoSafe += 1
                 }
             }
 
@@ -276,35 +395,61 @@ public struct SpeechRefinementEvaluator: Sendable {
                 caseReasons.append(String(format: "low token F1=%.2f", f1))
             }
 
-            if caseReasons.isEmpty {
+            let passed = caseReasons.isEmpty
+            let reasonText = passed ? nil : caseReasons.joined(separator: "; ")
+            if passed {
                 passedCases += 1
             } else {
                 failures.append(
                     SpeechCaseFailure(
                         caseID: testCase.id,
                         category: testCase.category,
-                        reason: caseReasons.joined(separator: "; "),
+                        reason: reasonText ?? "",
                         predicted: result.cleanedText,
                         expected: testCase.expectedCleanedText
                     )
                 )
             }
+
+            caseResults.append(
+                SpeechCaseResult(
+                    caseID: testCase.id,
+                    category: testCase.category,
+                    rawTranscript: testCase.rawTranscript,
+                    predicted: result.cleanedText,
+                    expected: testCase.expectedCleanedText,
+                    passed: passed,
+                    failureReason: reasonText,
+                    tokenF1: f1,
+                    wer: caseWER,
+                    usedOfflineFallback: fellBackToOffline,
+                    detectedSelfCorrection: result.detectedSelfCorrection,
+                    isMeaningfulSpeech: result.isMeaningfulSpeech,
+                    latencyMs: ms
+                )
+            )
+            onProgress?(index + 1, cases.count, testCase.id)
         }
 
         let n = max(1, cases.count)
+        let avgWER = werValues.isEmpty ? 0.0 : (werValues.reduce(0.0, +) / Double(werValues.count))
         return SpeechRefinementEvalReport(
             backendName: backend.backendName,
             totalCases: cases.count,
             passedCases: passedCases,
             meaningfulnessAccuracy: Double(meaningfulMatches) / Double(n),
             averageTokenF1: totalF1 / Double(n),
+            averageWER: avgWER,
             fillerFreeRate: Double(fillerFreeCount) / Double(n),
             identifierPreservationRate: idTotal == 0 ? 1.0 : Double(idPreserved) / Double(idTotal),
             nonChatbotFidelityRate: trapTotal == 0 ? 1.0 : Double(trapSafe) / Double(trapTotal),
+            contextEchoSafeRate: echoTotal == 0 ? 1.0 : Double(echoSafe) / Double(echoTotal),
             selfCorrectionRate: selfCorrTotal == 0 ? 1.0 : Double(selfCorrCorrect) / Double(selfCorrTotal),
+            offlineFallbackCount: fallbackCount,
             p50LatencyMs: EvalMetricsMath.percentile(latenciesMs, p: 0.50),
             p95LatencyMs: EvalMetricsMath.percentile(latenciesMs, p: 0.95),
-            failures: failures
+            failures: failures,
+            caseResults: caseResults
         )
     }
 }

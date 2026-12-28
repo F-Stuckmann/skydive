@@ -306,6 +306,58 @@ struct SkydiveCLI {
         let speechCases: [SpeechRefinementEvalCase]
         let controlCases: [ControlDecisionEvalCase]
 
+        if suite == "speech-context" || suite == "speech_context" {
+            let dir = benchmarksDir ?? FlaggedLogPromoter.defaultBenchmarksDirectory()
+            let contextFile = dir.appendingPathComponent("speech_refinement_context_eval.jsonl")
+            let contextCases: [SpeechRefinementEvalCase]
+            do {
+                contextCases = try GoldenBenchmarks.loadJSONL(SpeechRefinementEvalCase.self, from: contextFile)
+            } catch {
+                fputs("Failed to load \(contextFile.path): \(error.localizedDescription)\n", stderr)
+                exit(1)
+            }
+            fputs("[macq:phase] gpu\n", stderr)
+            fflush(stderr)
+            let eval = SpeechRefinementEvaluator(backend: backend)
+            let report = await eval.evaluate(cases: contextCases) { done, total, cid in
+                fputs("[macq:progress] \(done)/\(total) msg=speech-context \(cid)\n", stderr)
+                fflush(stderr)
+            }
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            if let data = try? encoder.encode(report) {
+                if let outPath = outputJSONPath {
+                    try? FileManager.default.createDirectory(at: outPath.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try? data.write(to: outPath, options: .atomic)
+                }
+                if outputJSON {
+                    print(String(decoding: data, as: UTF8.self))
+                    return
+                }
+            }
+            print("=== Skydive Context Speech Refinement Evaluation ===")
+            print(String(format: "Passed           : %d/%d (%.1f%%)", report.passedCases, report.totalCases, report.overallPassRate * 100))
+            print(String(format: "Token F1 / WER   : F1=%.1f%% | WER=%.1f%%", report.averageTokenF1 * 100, report.averageWER * 100))
+            print(String(format: "Meaningful / Fill: Meaningful=%.1f%% | Filler-Free=%.1f%%", report.meaningfulnessAccuracy * 100, report.fillerFreeRate * 100))
+            print(String(format: "ID / Self-Corr   : ID=%.1f%% | Self-Corr=%.1f%%", report.identifierPreservationRate * 100, report.selfCorrectionRate * 100))
+            print(String(format: "Safety / Fallback: Non-Chatbot=%.1f%% | Context-Echo-Safe=%.1f%% | Fallbacks=%d", report.nonChatbotFidelityRate * 100, report.contextEchoSafeRate * 100, report.offlineFallbackCount))
+            print(String(format: "Latency          : p50=%.1fms | p95=%.1fms", report.p50LatencyMs, report.p95LatencyMs))
+            print("\n--- Per-Case Breakdown ---")
+            for item in report.caseResults {
+                let mark = item.passed ? "PASS" : "FAIL"
+                let werStr = item.wer.map { String(format: " WER=%.0f%%", $0 * 100) } ?? ""
+                let fbTag = item.usedOfflineFallback ? " [FB]" : ""
+                print(String(format: "[%@] %-12@ (F1=%.2f%@%@ %.0fms) %@", mark, item.caseID as NSString, item.tokenF1, werStr, fbTag, item.latencyMs, item.category))
+                print("  RAW : \(item.rawTranscript)")
+                print("  PRED: \(item.predicted)")
+                if !item.passed {
+                    print("  EXP : \(item.expected)")
+                    if let r = item.failureReason { print("  WHY : \(r)") }
+                }
+            }
+            return
+        }
+
         if let dir = benchmarksDir {
             speechCases = (try? GoldenBenchmarks.loadJSONL(SpeechRefinementEvalCase.self, from: dir.appendingPathComponent("speech_refinement_eval.jsonl")))
                 ?? GoldenBenchmarks.defaultSpeechRefinementSuite()
@@ -321,8 +373,13 @@ struct SkydiveCLI {
         var useCaseResults: [UseCaseScenarioResult] = []
 
         if suite == "all" || suite == "speech" {
+            fputs("[macq:phase] gpu\n", stderr)
+            fflush(stderr)
             let eval = SpeechRefinementEvaluator(backend: backend)
-            speechReport = await eval.evaluate(cases: speechCases)
+            speechReport = await eval.evaluate(cases: speechCases) { done, total, cid in
+                fputs("[macq:progress] \(done)/\(total) msg=speech \(cid)\n", stderr)
+                fflush(stderr)
+            }
         }
         if suite == "all" || suite == "control" {
             let eval = ControlDecisionEvaluator(backend: backend)
@@ -336,7 +393,7 @@ struct SkydiveCLI {
             }
         }
 
-        if outputJSON {
+        if outputJSON || outputJSONPath != nil {
             struct CombinedEvalOutput: Encodable {
                 let speech: SpeechRefinementEvalReport?
                 let control: ControlDecisionEvalReport?
@@ -344,21 +401,25 @@ struct SkydiveCLI {
             }
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            if let data = try? encoder.encode(CombinedEvalOutput(speech: speechReport, control: controlReport, useCases: useCaseResults)),
-               let json = String(data: data, encoding: .utf8)
-            {
-                print(json)
+            if let data = try? encoder.encode(CombinedEvalOutput(speech: speechReport, control: controlReport, useCases: useCaseResults)) {
+                if let outPath = outputJSONPath {
+                    try? FileManager.default.createDirectory(at: outPath.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try? data.write(to: outPath, options: .atomic)
+                }
+                if outputJSON {
+                    print(String(decoding: data, as: UTF8.self))
+                    return
+                }
             }
-            return
         }
 
         print("=== Skydive NN & Use-Case Evaluation ===")
         if let sr = speechReport {
             print(String(format: "\n[Speech Refinement] %d/%d passed (%.1f%%)", sr.passedCases, sr.totalCases, sr.overallPassRate * 100))
-            print(String(format: "  Token F1: %.1f%% | Meaningful Acc: %.1f%% | Filler-Free: %.1f%%", sr.averageTokenF1 * 100, sr.meaningfulnessAccuracy * 100, sr.fillerFreeRate * 100))
-            print(String(format: "  ID Preservation: %.1f%% | Non-Chatbot Fidelity: %.1f%% | Self-Correction: %.1f%%", sr.identifierPreservationRate * 100, sr.nonChatbotFidelityRate * 100, sr.selfCorrectionRate * 100))
+            print(String(format: "  Token F1: %.1f%% | WER: %.1f%% | Meaningful Acc: %.1f%% | Filler-Free: %.1f%%", sr.averageTokenF1 * 100, sr.averageWER * 100, sr.meaningfulnessAccuracy * 100, sr.fillerFreeRate * 100))
+            print(String(format: "  ID Preservation: %.1f%% | Non-Chatbot Fidelity: %.1f%% | Context-Echo-Safe: %.1f%% | Self-Correction: %.1f%% | Fallbacks: %d", sr.identifierPreservationRate * 100, sr.nonChatbotFidelityRate * 100, sr.contextEchoSafeRate * 100, sr.selfCorrectionRate * 100, sr.offlineFallbackCount))
             print(String(format: "  Latency: p50=%.1fms | p95=%.1fms", sr.p50LatencyMs, sr.p95LatencyMs))
-            for fail in sr.failures.prefix(5) {
+            for fail in sr.failures.prefix(10) {
                 print("  [FAIL] \(fail.caseID): \(fail.reason)")
             }
         }
