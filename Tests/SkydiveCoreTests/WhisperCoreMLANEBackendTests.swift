@@ -344,4 +344,113 @@ final class WhisperCoreMLANEBackendTests: XCTestCase {
         let verdict = gate.evaluate(measurements: measurements)
         XCTAssertTrue(verdict.passed, "Whisper ANE compute-bound roofline gate failed: \(verdict.failures.joined(separator: "; "))")
     }
+
+    // MARK: - 6. WAV-Queue Synchronization & Noise-Floor Feedback
+
+    func testWhisperWAVQueueStaysStrictlySynchronizedAcrossSuppressedAndEmptyUtterances() async throws {
+        final class MockWhisperRunner: WhisperANERunnerProtocol, @unchecked Sendable {
+            private let lock = NSLock()
+            private var outputs: [WhisperANETranscriptionResult]
+            private var index = 0
+
+            init(outputs: [WhisperANETranscriptionResult]) {
+                self.outputs = outputs
+            }
+
+            func transcribe(
+                samples: [Float],
+                configuration: WhisperCoreMLANEConfiguration
+            ) throws -> WhisperANETranscriptionResult {
+                lock.lock()
+                defer { lock.unlock() }
+                let out = outputs[min(index, outputs.count - 1)]
+                index += 1
+                return out
+            }
+        }
+
+        func makeResult(text: String, dur: Double, suppressed: String? = nil) -> WhisperANETranscriptionResult {
+            WhisperANETranscriptionResult(
+                text: text,
+                variant: .largeV3Turbo,
+                detectedLanguage: "en",
+                audioDurationSeconds: dur,
+                melMs: 1,
+                encoderMs: 1,
+                decodeMs: 1,
+                totalMs: 3,
+                generatedTokenCount: text.isEmpty ? 0 : 4,
+                noSpeechProb: suppressed != nil ? 0.0 : 0.01,
+                languageConfidence: suppressed != nil ? 0.45 : 0.99,
+                firstTokenLogProb: suppressed != nil ? -1.5 : -0.1,
+                avgLogProb: suppressed != nil ? -1.1 : -0.1,
+                compressionRatio: 1.0,
+                suppressedAsSilenceOrHallucination: suppressed != nil,
+                suppressionReason: suppressed
+            )
+        }
+
+        let mock = MockWhisperRunner(outputs: [
+            makeResult(text: "First valid utterance", dur: 3.0),
+            makeResult(text: "", dur: 2.19, suppressed: "low_speech_confidence_non_speech(lc=0.45)"),
+            makeResult(text: "", dur: 1.0),
+            makeResult(text: "Second valid utterance", dur: 1.5),
+        ])
+
+        let cfg = WhisperCoreMLANEConfiguration(variant: .largeV3Turbo, modelDirectory: "/tmp/mock-whisper")
+        let backend = WhisperCoreMLANEBackend(configuration: cfg, preloadedEngine: mock)
+        let initialFloor = await backend.debugNoiseFloorEstimate()
+
+        final class Collector: @unchecked Sendable {
+            private let lock = NSLock()
+            var finals: [String] = []
+            func append(_ s: String) {
+                lock.lock()
+                finals.append(s)
+                lock.unlock()
+            }
+        }
+        let collector = Collector()
+        let handler: @Sendable (SpeechInputEvent) -> Void = { event in
+            if case .finalTranscript(let text) = event {
+                collector.append(text)
+            }
+        }
+
+        let valid1 = [Float](repeating: 0.02, count: 48_000)      // 3.0s
+        let noiseClip = [Float](repeating: 0.004, count: 35_040)  // 2.19s (suppressed)
+        let emptyClip = [Float](repeating: 0.003, count: 16_000)  // 1.0s (empty)
+        let valid2 = [Float](repeating: 0.025, count: 24_000)     // 1.5s
+
+        await backend.debugProcessPendingUtterance(samples: valid1, handler: handler)
+        let afterValid1 = await backend.lastCapturedWAVData()
+        XCTAssertEqual(afterValid1?.count, 96_044)
+
+        await backend.debugProcessPendingUtterance(samples: noiseClip, handler: handler)
+        let afterNoise = await backend.lastCapturedWAVData()
+        XCTAssertEqual(afterNoise?.count, 96_044, "Suppressed clip must not overwrite latestWAV")
+
+        await backend.debugProcessPendingUtterance(samples: emptyClip, handler: handler)
+        let afterEmpty = await backend.lastCapturedWAVData()
+        XCTAssertEqual(afterEmpty?.count, 96_044, "Empty clip must not overwrite latestWAV")
+
+        await backend.debugProcessPendingUtterance(samples: valid2, handler: handler)
+        let afterValid2 = await backend.lastCapturedWAVData()
+        XCTAssertEqual(afterValid2?.count, 48_044)
+
+        XCTAssertEqual(collector.finals, ["First valid utterance", "Second valid utterance"])
+
+        let rawWav1 = await backend.consumeCapturedWAVData()
+        let existentialBackend: any SpeechInputBackend = backend
+        let rawWav2 = await existentialBackend.consumeCapturedWAVData()
+        let wav1 = try XCTUnwrap(rawWav1)
+        let wav2 = try XCTUnwrap(rawWav2)
+        let dur1 = try XCTUnwrap(PCM16WAVEncoder.wavDurationSeconds(data: wav1))
+        let dur2 = try XCTUnwrap(PCM16WAVEncoder.wavDurationSeconds(data: wav2))
+        XCTAssertEqual(dur1, 3.0, accuracy: 0.01, "First consumed WAV must match valid1 (3.0s), never shifted")
+        XCTAssertEqual(dur2, 1.5, accuracy: 0.01, "Second consumed WAV (via existential) must match valid2 (1.5s), never suppressed 2.19s noise")
+
+        let afterFloor = await backend.debugNoiseFloorEstimate()
+        XCTAssertGreaterThan(afterFloor, initialFloor, "Suppressed non-speech segment must raise adaptive noise floor")
+    }
 }

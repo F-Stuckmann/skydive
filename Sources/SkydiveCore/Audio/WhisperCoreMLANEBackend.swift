@@ -689,7 +689,7 @@ public final class WhisperBPETokenizer: @unchecked Sendable {
 
 // MARK: - CoreML ANE Whisper Execution Engine (0% GPU)
 
-private protocol WhisperANERunnerProtocol: Sendable {
+internal protocol WhisperANERunnerProtocol: Sendable {
     func transcribe(
         samples: [Float],
         configuration: WhisperCoreMLANEConfiguration
@@ -1823,6 +1823,18 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
         self.frameSink = WhisperAudioFrameSink(captureBuffer: ring)
     }
 
+    internal init(
+        configuration: WhisperCoreMLANEConfiguration,
+        preloadedEngine: any WhisperANERunnerProtocol
+    ) {
+        self.configuration = configuration
+        self.backendName = configuration.variant.displayName
+        let ring = LosslessAudioCaptureRingBuffer(maxDurationSeconds: 60.0, maxQueuedUtterances: 8)
+        self.captureBuffer = ring
+        self.frameSink = WhisperAudioFrameSink(captureBuffer: ring)
+        self.loadedEngine = preloadedEngine
+    }
+
     public static func checkStaticStatus(
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> SpeechBackendStatus? {
@@ -1839,11 +1851,11 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
         )
     }
 
-    public func lastCapturedWAVData() -> Data? {
+    public func lastCapturedWAVData() async -> Data? {
         captureBuffer.latestCapturedWAVData()
     }
 
-    public func consumeCapturedWAVData() -> Data? {
+    public func consumeCapturedWAVData() async -> Data? {
         captureBuffer.consumeNextUtteranceWAV()
     }
 
@@ -1971,6 +1983,18 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
         activeEventHandler = handler
         captureBuffer.appendFloats(samples, sampleRate: sampleRate)
         ingestAudioSamples(samples, epoch: sessionEpoch, onEvent: handler)
+    }
+
+    internal func debugProcessPendingUtterance(
+        samples: [Float],
+        handler: @escaping @Sendable (SpeechInputEvent) -> Void
+    ) async {
+        let job = PendingWhisperUtterance(
+            epoch: sessionEpoch,
+            samples: samples,
+            handler: handler
+        )
+        await processUtterance(job)
     }
 
     internal func debugNoiseFloorEstimate() -> Float {
@@ -2158,11 +2182,6 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
                 finalSamples = vad.flush()
             }
             if let utterance = finalSamples, !utterance.isEmpty {
-                captureBuffer.recordUtteranceWAV(
-                    samples: utterance,
-                    sampleRate: VoiceProcessingAudioCapture.targetSampleRate,
-                    clearLiveBuffer: true
-                )
                 enqueueTranscription(
                     PendingWhisperUtterance(
                         epoch: stopEpoch,
@@ -2276,11 +2295,6 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
                         continue
                     }
                     _ = captureBuffer.snapshotLiveMonoFloatSamples(clearLiveBuffer: true)
-                    captureBuffer.recordUtteranceWAV(
-                        samples: completed,
-                        sampleRate: sampleRate,
-                        clearLiveBuffer: false
-                    )
                     enqueueTranscription(
                         PendingWhisperUtterance(
                             epoch: epoch,
@@ -2327,6 +2341,11 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
                     )
                 )
             } else if !cleaned.isEmpty {
+                captureBuffer.recordUtteranceWAV(
+                    samples: job.samples,
+                    sampleRate: VoiceProcessingAudioCapture.targetSampleRate,
+                    clearLiveBuffer: false
+                )
                 SkydiveRuntimeLogger.shared.info(
                     "stt.whisper",
                     String(

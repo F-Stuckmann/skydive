@@ -935,11 +935,11 @@ public actor Qwen3ASRHybridBackend: OfflineCapableSpeechInputBackend {
         )
     }
 
-    public func lastCapturedWAVData() -> Data? {
+    public func lastCapturedWAVData() async -> Data? {
         captureBuffer.latestCapturedWAVData()
     }
 
-    public func consumeCapturedWAVData() -> Data? {
+    public func consumeCapturedWAVData() async -> Data? {
         captureBuffer.consumeNextUtteranceWAV()
     }
 
@@ -1432,7 +1432,7 @@ public actor Qwen3ASRHybridBackend: OfflineCapableSpeechInputBackend {
                 captureBuffer.recordUtteranceWAV(
                     samples: job.samples,
                     sampleRate: VoiceProcessingAudioCapture.targetSampleRate,
-                    clearLiveBuffer: true
+                    clearLiveBuffer: false
                 )
                 SkydiveRuntimeLogger.shared.info(
                     "stt.qwen3",

@@ -1574,11 +1574,11 @@ public actor AppleSpeechAnalyzerBackend: SpeechInputBackend {
         await discardBufferedVoice()
     }
 
-    public func lastCapturedWAVData() -> Data? {
+    public func lastCapturedWAVData() async -> Data? {
         captureBuffer.latestCapturedWAVData()
     }
 
-    public func consumeCapturedWAVData() -> Data? {
+    public func consumeCapturedWAVData() async -> Data? {
         captureBuffer.consumeNextUtteranceWAV()
     }
 
