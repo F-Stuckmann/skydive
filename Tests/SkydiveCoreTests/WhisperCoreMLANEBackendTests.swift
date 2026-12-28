@@ -453,4 +453,243 @@ final class WhisperCoreMLANEBackendTests: XCTestCase {
         let afterFloor = await backend.debugNoiseFloorEstimate()
         XCTAssertGreaterThan(afterFloor, initialFloor, "Suppressed non-speech segment must raise adaptive noise floor")
     }
+
+    // MARK: - Option 2 Decoding Primitives, Trie Biasing & Eval Metrics Edge Cases
+
+    func testWhisperDecodingOptionsClampingEdgeCases() {
+        let def = WhisperDecodingOptions.default
+        XCTAssertEqual(def.beamSize, 1)
+        XCTAssertNil(def.confidenceBeamThreshold)
+        XCTAssertTrue(def.trieBiasTerms.isEmpty)
+        XCTAssertTrue(def.promptTerms.isEmpty)
+
+        let low = WhisperDecodingOptions(
+            beamSize: 0,
+            confidenceBeamThreshold: -0.7,
+            lengthPenalty: -1.5,
+            trieBiasTerms: ["V1"],
+            trieRootBias: -2.0,
+            trieContinuationBias: -0.5,
+            trieRootPlausibilityMargin: -3.0,
+            trieContinuationPlausibilityMargin: -4.0
+        )
+        XCTAssertEqual(low.beamSize, 1)
+        XCTAssertEqual(low.lengthPenalty, 0.0)
+        XCTAssertEqual(low.trieRootBias, 0.0)
+        XCTAssertEqual(low.trieContinuationBias, 0.0)
+        XCTAssertEqual(low.trieRootPlausibilityMargin, 0.0)
+        XCTAssertEqual(low.trieContinuationPlausibilityMargin, 0.0)
+
+        let high = WhisperDecodingOptions(
+            beamSize: 99,
+            trieRootBias: 20.0,
+            trieContinuationBias: 99.0
+        )
+        XCTAssertEqual(high.beamSize, 6)
+        XCTAssertEqual(high.trieRootBias, 8.0)
+        XCTAssertEqual(high.trieContinuationBias, 8.0)
+    }
+
+    func testWhisperHotwordBiasTrieMultiTokenAndPlausibilityGateEdgeCases() {
+        // Empty, whitespace-only, and single-char terms produce an empty trie
+        let emptyTrie = WhisperHotwordBiasTrie(terms: ["", "   ", "a", "V"], encode: { _ in [1, 2] })
+        XCTAssertTrue(emptyTrie.isEmpty)
+        var emptyLogits: [Float] = [0.0, 1.0, 2.0]
+        XCTAssertFalse(emptyTrie.applyBias(
+            to: &emptyLogits,
+            activeNodes: [],
+            rootBias: 1.2,
+            continuationBias: 2.2,
+            rootMargin: 4.0,
+            continuationMargin: 5.0
+        ))
+
+        // Deterministic synthetic tokenizer mapping:
+        // " sum" -> [10], " aggregation" -> [20]
+        // "sum aggregation" -> [11, 20]
+        // " sum aggregation" -> [10, 20]
+        // "Sum aggregation" -> [12, 20]
+        // " Sum aggregation" -> [13, 20]
+        // Also add overlapping prefix " sum log" -> [10, 30] and " aggregation" -> [20]
+        func fakeEncode(_ s: String) -> [Int] {
+            switch s {
+            case " sum aggregation": return [10, 20]
+            case "sum aggregation": return [11, 20]
+            case " Sum aggregation": return [13, 20]
+            case "Sum aggregation": return [12, 20]
+            case " sum log": return [10, 30]
+            case "sum log": return [11, 30]
+            case " Sum log": return [13, 30]
+            case "Sum log": return [12, 30]
+            case " aggregation": return [20]
+            case "aggregation": return [20]
+            case " Aggregation": return [21]
+            case "Aggregation": return [21]
+            default: return []
+            }
+        }
+
+        let trie = WhisperHotwordBiasTrie(
+            terms: ["sum aggregation", "sum log", "aggregation"],
+            encode: fakeEncode
+        )
+        XCTAssertFalse(trie.isEmpty)
+
+        // 1. Plausibility gate blocks bias when token logit < maxLogit - margin (silence/unrelated speech)
+        var gatedLogits = [Float](repeating: -10.0, count: 40)
+        gatedLogits[5] = 0.0 // unrelated high-confidence token
+        gatedLogits[10] = -4.5 // outside rootMargin=4.0
+        let didBiasGated = trie.applyBias(
+            to: &gatedLogits,
+            activeNodes: [],
+            rootBias: 1.2,
+            continuationBias: 2.2,
+            rootMargin: 4.0,
+            continuationMargin: 5.0
+        )
+        XCTAssertFalse(didBiasGated)
+        XCTAssertEqual(gatedLogits[10], -4.5, accuracy: 1e-6)
+
+        // 2. Root bias fires when within rootMargin
+        var rootLogits = [Float](repeating: -10.0, count: 40)
+        rootLogits[5] = 0.0
+        rootLogits[10] = -3.0 // within rootMargin=4.0
+        let didBiasRoot = trie.applyBias(
+            to: &rootLogits,
+            activeNodes: [],
+            rootBias: 1.2,
+            continuationBias: 2.2,
+            rootMargin: 4.0,
+            continuationMargin: 5.0
+        )
+        XCTAssertTrue(didBiasRoot)
+        XCTAssertEqual(rootLogits[10], -1.8, accuracy: 1e-5)
+
+        // 3. Advancing on token 10 activates continuation node covering BOTH 20 and 30;
+        //    token 20 is also reachable from root -> must receive max(1.2, 2.2) = 2.2, NEVER 3.4!
+        let activeAfter10 = trie.advance(activeNodes: [], with: 10)
+        XCTAssertEqual(activeAfter10.count, 1)
+        // Re-advancing with the same node list deduplicates cleanly
+        let activeDupCheck = trie.advance(activeNodes: activeAfter10 + activeAfter10, with: 10)
+        XCTAssertEqual(activeDupCheck.count, 1)
+
+        var contLogits = [Float](repeating: -10.0, count: 40)
+        contLogits[5] = 0.0
+        contLogits[20] = -4.0 // within continuationMargin=5.0 AND rootMargin=4.0
+        contLogits[30] = -4.8 // within continuationMargin=5.0 only
+        let didBiasCont = trie.applyBias(
+            to: &contLogits,
+            activeNodes: activeAfter10,
+            rootBias: 1.2,
+            continuationBias: 2.2,
+            rootMargin: 4.0,
+            continuationMargin: 5.0
+        )
+        XCTAssertTrue(didBiasCont)
+        XCTAssertEqual(contLogits[20], -1.8, accuracy: 1e-5, "Must apply max bias (2.2), never double-add root+continuation")
+        XCTAssertEqual(contLogits[30], -2.6, accuracy: 1e-5)
+
+        // Advancing into leaf token 30 returns empty active list (no dangling leaf nodes)
+        let activeAfterLeaf = trie.advance(activeNodes: activeAfter10, with: 30)
+        XCTAssertTrue(activeAfterLeaf.isEmpty)
+    }
+
+    func testEvalMetricsWordErrorRateAndTermRecallEdgeCases() {
+        // WER edge cases
+        XCTAssertEqual(EvalMetricsMath.wordErrorRate(predicted: "", expected: ""), 0.0, accuracy: 1e-9)
+        XCTAssertEqual(EvalMetricsMath.wordErrorRate(predicted: "hello", expected: ""), 1.0, accuracy: 1e-9)
+        XCTAssertEqual(EvalMetricsMath.wordErrorRate(predicted: "", expected: "hello"), 1.0, accuracy: 1e-9)
+        XCTAssertEqual(
+            EvalMetricsMath.wordErrorRate(predicted: "V1 node, to the bank node to V4!", expected: "v1 node to the bank node to v4"),
+            0.0,
+            accuracy: 1e-9
+        )
+        XCTAssertEqual(
+            EvalMetricsMath.wordErrorRate(predicted: "The one node", expected: "V1 node"),
+            1.0, // 1 insertion ("the") + 1 substitution ("one"->"v1") = 2/2
+            accuracy: 1e-9
+        )
+        XCTAssertEqual(
+            EvalMetricsMath.wordErrorRate(predicted: "a b c", expected: "a x c d"),
+            0.5, // 1 sub + 1 del = 2/4
+            accuracy: 1e-9
+        )
+
+        // Term recall edge cases
+        let emptyRecall = EvalMetricsMath.termRecall(predicted: "anything", targetTerms: [])
+        XCTAssertEqual(emptyRecall.total, 0)
+        XCTAssertEqual(emptyRecall.rate, 1.0, accuracy: 1e-9)
+
+        let partial = EvalMetricsMath.termRecall(
+            predicted: "It uses a sum aggregation for the live register count.",
+            targetTerms: ["sum aggregation", "live register", "V4"]
+        )
+        XCTAssertEqual(partial.matched, 2)
+        XCTAssertEqual(partial.total, 3)
+        XCTAssertEqual(partial.rate, 2.0 / 3.0, accuracy: 1e-6)
+
+        // Whole-word boundary: "V1" must NOT match "V10"
+        let boundary = EvalMetricsMath.termRecall(predicted: "Check node V10 now", targetTerms: ["V1"])
+        XCTAssertEqual(boundary.matched, 0)
+        XCTAssertEqual(boundary.rate, 0.0, accuracy: 1e-9)
+    }
+
+    func testWhisperBackendForwardsDecodingOptionsToRunner() async throws {
+        final class OptionCapturingRunner: WhisperANERunnerProtocol, @unchecked Sendable {
+            private let lock = NSLock()
+            var capturedOptions: [WhisperDecodingOptions] = []
+
+            func transcribe(
+                samples: [Float],
+                configuration: WhisperCoreMLANEConfiguration
+            ) throws -> WhisperANETranscriptionResult {
+                try transcribe(samples: samples, configuration: configuration, decodingOptions: .default)
+            }
+
+            func transcribe(
+                samples: [Float],
+                configuration: WhisperCoreMLANEConfiguration,
+                decodingOptions: WhisperDecodingOptions
+            ) throws -> WhisperANETranscriptionResult {
+                lock.lock()
+                capturedOptions.append(decodingOptions)
+                lock.unlock()
+                return WhisperANETranscriptionResult(
+                    text: "ok",
+                    variant: configuration.variant,
+                    detectedLanguage: "en",
+                    audioDurationSeconds: 1.0,
+                    melMs: 1,
+                    encoderMs: 1,
+                    decodeMs: 1,
+                    totalMs: 3,
+                    generatedTokenCount: 1,
+                    noSpeechProb: 0.01,
+                    avgLogProb: -0.1,
+                    compressionRatio: 1.0
+                )
+            }
+        }
+
+        let runner = OptionCapturingRunner()
+        let cfg = WhisperCoreMLANEConfiguration(variant: .largeV3Turbo, modelDirectory: "/tmp/mock-whisper")
+        let backend = WhisperCoreMLANEBackend(configuration: cfg, preloadedEngine: runner)
+        let samples = [Float](repeating: 0.05, count: 1600)
+
+        _ = try await backend.transcribe(samples: samples)
+        let custom = WhisperDecodingOptions(
+            beamSize: 4,
+            confidenceBeamThreshold: -0.7,
+            lengthPenalty: 0.8,
+            trieBiasTerms: ["sum aggregation", "V1", "V4"],
+            trieRootBias: 1.5,
+            trieContinuationBias: 2.5,
+            promptTerms: ["socratic-DAG"]
+        )
+        _ = try await backend.transcribe(samples: samples, decodingOptions: custom)
+
+        XCTAssertEqual(runner.capturedOptions.count, 2)
+        XCTAssertEqual(runner.capturedOptions[0], .default)
+        XCTAssertEqual(runner.capturedOptions[1], custom)
+    }
 }

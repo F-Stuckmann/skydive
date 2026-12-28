@@ -154,6 +154,192 @@ public struct WhisperCoreMLANEConfiguration: Sendable, Equatable {
     }
 }
 
+/// Options controlling Whisper CoreML ANE decoding strategy (defaults match context-free greedy decoding).
+public struct WhisperDecodingOptions: Codable, Sendable, Equatable {
+    public static let `default` = WhisperDecodingOptions()
+
+    public let beamSize: Int
+    /// When non-nil and `beamSize > 1`, run fast greedy decoding first and only re-run beam search
+    /// (reusing encoder `crossK`/`crossV`) if any non-EOS token had unbiased log-prob below this threshold.
+    public let confidenceBeamThreshold: Float?
+    public let lengthPenalty: Float
+    public let trieBiasTerms: [String]
+    public let trieRootBias: Float
+    public let trieContinuationBias: Float
+    public let trieRootPlausibilityMargin: Float
+    public let trieContinuationPlausibilityMargin: Float
+    /// Optional `<|startofprev|>` prompt terms (used for A/B comparison against context-free & trie biasing).
+    public let promptTerms: [String]
+
+    public init(
+        beamSize: Int = 1,
+        confidenceBeamThreshold: Float? = nil,
+        lengthPenalty: Float = 0.6,
+        trieBiasTerms: [String] = [],
+        trieRootBias: Float = 1.2,
+        trieContinuationBias: Float = 2.2,
+        trieRootPlausibilityMargin: Float = 4.0,
+        trieContinuationPlausibilityMargin: Float = 5.0,
+        promptTerms: [String] = []
+    ) {
+        self.beamSize = max(1, min(6, beamSize))
+        self.confidenceBeamThreshold = confidenceBeamThreshold
+        self.lengthPenalty = max(0.0, lengthPenalty)
+        self.trieBiasTerms = trieBiasTerms
+        self.trieRootBias = max(0.0, min(8.0, trieRootBias))
+        self.trieContinuationBias = max(0.0, min(8.0, trieContinuationBias))
+        self.trieRootPlausibilityMargin = max(0.0, trieRootPlausibilityMargin)
+        self.trieContinuationPlausibilityMargin = max(0.0, trieContinuationPlausibilityMargin)
+        self.promptTerms = promptTerms
+    }
+}
+
+/// Pure BPE prefix-tree for shallow, plausibility-gated logit biasing (zero `<|startofprev|>` prompt leak).
+public struct WhisperHotwordBiasTrie: Sendable {
+    private struct Node: Sendable {
+        var children: [Int: Int] = [:]
+        var depth: Int = 0
+        var isTerminal: Bool = false
+    }
+
+    private var nodes: [Node] = [Node()]
+
+    public var isEmpty: Bool {
+        nodes.count <= 1
+    }
+
+    public init(terms: [String], tokenizer: WhisperBPETokenizer) {
+        self.init(terms: terms, encode: { tokenizer.encode($0) })
+    }
+
+    public init(terms: [String], encode: (String) -> [Int]) {
+        for rawTerm in terms {
+            let trimmed = rawTerm.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.count >= 2 else { continue }
+
+            var variants: [String] = []
+            var seen = Set<String>()
+            func addVariant(_ v: String) {
+                if seen.insert(v).inserted {
+                    variants.append(v)
+                }
+            }
+            addVariant(" " + trimmed)
+            addVariant(trimmed)
+            if let first = trimmed.first, first.isLowercase {
+                let cap = first.uppercased() + trimmed.dropFirst()
+                addVariant(" " + cap)
+                addVariant(cap)
+            }
+
+            for variant in variants {
+                let tokenIDs = encode(variant)
+                guard !tokenIDs.isEmpty else { continue }
+                insert(tokenIDs)
+            }
+        }
+    }
+
+    private mutating func insert(_ tokenIDs: [Int]) {
+        var nodeIdx = 0
+        for (i, tok) in tokenIDs.enumerated() {
+            guard tok >= 0 else { return }
+            if let existing = nodes[nodeIdx].children[tok] {
+                nodeIdx = existing
+            } else {
+                let newIdx = nodes.count
+                nodes.append(Node(children: [:], depth: i + 1, isTerminal: false))
+                nodes[nodeIdx].children[tok] = newIdx
+                nodeIdx = newIdx
+            }
+        }
+        nodes[nodeIdx].isTerminal = true
+    }
+
+    /// Applies plausibility-gated additive logit biases for root and active continuation trie edges.
+    /// When a token is reachable from both root and an active continuation node, applies only the
+    /// maximum eligible bias (never double-counting). Returns `true` if at least one bias was applied.
+    @discardableResult
+    public func applyBias(
+        to logits: inout [Float],
+        activeNodes: [Int],
+        rootBias: Float,
+        continuationBias: Float,
+        rootMargin: Float,
+        continuationMargin: Float
+    ) -> Bool {
+        guard !isEmpty, !logits.isEmpty else { return false }
+        var maxLogit: Float = -.greatestFiniteMagnitude
+        for v in logits where v.isFinite {
+            if v > maxLogit { maxLogit = v }
+        }
+        guard maxLogit.isFinite else { return false }
+
+        let rootFloor = maxLogit - max(0.0, rootMargin)
+        let contFloor = maxLogit - max(0.0, continuationMargin)
+        var bestBiasByToken: [Int: Float] = [:]
+
+        if rootBias > 0 {
+            for (tok, _) in nodes[0].children {
+                guard tok >= 0, tok < logits.count else { continue }
+                let v = logits[tok]
+                if v.isFinite && v >= rootFloor {
+                    if let existing = bestBiasByToken[tok] {
+                        if rootBias > existing { bestBiasByToken[tok] = rootBias }
+                    } else {
+                        bestBiasByToken[tok] = rootBias
+                    }
+                }
+            }
+        }
+
+        if continuationBias > 0 {
+            for nodeIdx in activeNodes {
+                guard nodeIdx > 0, nodeIdx < nodes.count else { continue }
+                for (tok, _) in nodes[nodeIdx].children {
+                    guard tok >= 0, tok < logits.count else { continue }
+                    let v = logits[tok]
+                    if v.isFinite && v >= contFloor {
+                        if let existing = bestBiasByToken[tok] {
+                            if continuationBias > existing { bestBiasByToken[tok] = continuationBias }
+                        } else {
+                            bestBiasByToken[tok] = continuationBias
+                        }
+                    }
+                }
+            }
+        }
+
+        guard !bestBiasByToken.isEmpty else { return false }
+        for (tok, bias) in bestBiasByToken {
+            logits[tok] += bias
+        }
+        return true
+    }
+
+    /// Advances all active trie states (plus root) along `tokenID`, returning deduplicated non-leaf node indices.
+    public func advance(activeNodes: [Int], with tokenID: Int) -> [Int] {
+        guard !isEmpty else { return [] }
+        var next: [Int] = []
+        var seen = Set<Int>()
+
+        func tryEdge(from nodeIdx: Int) {
+            guard nodeIdx >= 0, nodeIdx < nodes.count else { return }
+            guard let child = nodes[nodeIdx].children[tokenID] else { return }
+            guard !nodes[child].children.isEmpty else { return }
+            if seen.insert(child).inserted {
+                next.append(child)
+            }
+        }
+
+        for nodeIdx in activeNodes where nodeIdx != 0 {
+            tryEdge(from: nodeIdx)
+        }
+        tryEdge(from: 0)
+        return next
+    }
+}
+
 /// Detailed result & telemetry returned by `WhisperCoreMLANEBackend.transcribe(...)`.
 public struct WhisperANETranscriptionResult: Codable, Sendable, Equatable {
     public let text: String
@@ -168,10 +354,12 @@ public struct WhisperANETranscriptionResult: Codable, Sendable, Equatable {
     public let noSpeechProb: Float
     public let languageConfidence: Float
     public let firstTokenLogProb: Float
+    public let minTokenLogProb: Float
     public let avgLogProb: Float
     public let compressionRatio: Double
     public let suppressedAsSilenceOrHallucination: Bool
     public let suppressionReason: String?
+    public let usedBeamRescore: Bool
 
     public init(
         text: String,
@@ -186,10 +374,12 @@ public struct WhisperANETranscriptionResult: Codable, Sendable, Equatable {
         noSpeechProb: Float,
         languageConfidence: Float = 1.0,
         firstTokenLogProb: Float = 0.0,
+        minTokenLogProb: Float = 0.0,
         avgLogProb: Float,
         compressionRatio: Double,
         suppressedAsSilenceOrHallucination: Bool = false,
-        suppressionReason: String? = nil
+        suppressionReason: String? = nil,
+        usedBeamRescore: Bool = false
     ) {
         self.text = text
         self.variant = variant
@@ -203,10 +393,12 @@ public struct WhisperANETranscriptionResult: Codable, Sendable, Equatable {
         self.noSpeechProb = noSpeechProb
         self.languageConfidence = languageConfidence
         self.firstTokenLogProb = firstTokenLogProb
+        self.minTokenLogProb = minTokenLogProb
         self.avgLogProb = avgLogProb
         self.compressionRatio = compressionRatio
         self.suppressedAsSilenceOrHallucination = suppressedAsSilenceOrHallucination
         self.suppressionReason = suppressionReason
+        self.usedBeamRescore = usedBeamRescore
     }
 }
 
@@ -694,6 +886,191 @@ internal protocol WhisperANERunnerProtocol: Sendable {
         samples: [Float],
         configuration: WhisperCoreMLANEConfiguration
     ) throws -> WhisperANETranscriptionResult
+
+    func transcribe(
+        samples: [Float],
+        configuration: WhisperCoreMLANEConfiguration,
+        decodingOptions: WhisperDecodingOptions
+    ) throws -> WhisperANETranscriptionResult
+}
+
+extension WhisperANERunnerProtocol {
+    func transcribe(
+        samples: [Float],
+        configuration: WhisperCoreMLANEConfiguration,
+        decodingOptions: WhisperDecodingOptions
+    ) throws -> WhisperANETranscriptionResult {
+        try transcribe(samples: samples, configuration: configuration)
+    }
+}
+
+private enum WhisperBeamScoring {
+    static func maskLogits(
+        _ logits: inout [Float],
+        tokenizer: WhisperBPETokenizer,
+        isFirstStep: Bool,
+        vocabSize: Int
+    ) {
+        for sid in tokenizer.suppressTokens where sid < vocabSize {
+            logits[sid] = -.greatestFiniteMagnitude
+        }
+        if isFirstStep {
+            for sid in tokenizer.beginSuppressTokens where sid < vocabSize {
+                logits[sid] = -.greatestFiniteMagnitude
+            }
+        }
+        if WhisperBPETokenizer.firstTimestampTokenID < vocabSize {
+            for tid in WhisperBPETokenizer.firstTimestampTokenID..<vocabSize {
+                logits[tid] = -.greatestFiniteMagnitude
+            }
+        }
+    }
+
+    static func computeMaxAndLogSumExp(_ logits: [Float]) -> (maxVal: Float, logSumExp: Float) {
+        var maxVal: Float = -.greatestFiniteMagnitude
+        var maxIdx: vDSP_Length = 0
+        logits.withUnsafeBufferPointer { buf in
+            vDSP_maxvi(buf.baseAddress!, 1, &maxVal, &maxIdx, vDSP_Length(buf.count))
+        }
+        guard maxVal.isFinite else { return (-.greatestFiniteMagnitude, 0.0) }
+        var sumExp: Double = 0
+        for v in logits where v > maxVal - 40.0 {
+            sumExp += exp(Double(v - maxVal))
+        }
+        let lse = sumExp > 0 ? maxVal + Float(log(sumExp)) : maxVal
+        return (maxVal, lse)
+    }
+
+    static func topKCandidates(
+        logits: [Float],
+        maxVal: Float,
+        logSumExp: Float,
+        k: Int
+    ) -> [(token: Int, logProb: Float)] {
+        guard k > 0, maxVal.isFinite else {
+            return [(token: WhisperBPETokenizer.eosTokenID, logProb: -10.0)]
+        }
+        var topTokens: [Int] = []
+        var topVals: [Float] = []
+        topTokens.reserveCapacity(k)
+        topVals.reserveCapacity(k)
+
+        for i in 0..<logits.count {
+            let v = logits[i]
+            guard v.isFinite else { continue }
+            if topVals.count < k {
+                var insertPos = topVals.count
+                while insertPos > 0 && v > topVals[insertPos - 1] {
+                    insertPos -= 1
+                }
+                topVals.insert(v, at: insertPos)
+                topTokens.insert(i, at: insertPos)
+            } else if v > topVals[k - 1] {
+                var insertPos = k - 1
+                while insertPos > 0 && v > topVals[insertPos - 1] {
+                    insertPos -= 1
+                }
+                topVals.insert(v, at: insertPos)
+                topTokens.insert(i, at: insertPos)
+                topVals.removeLast()
+                topTokens.removeLast()
+            }
+        }
+
+        if topTokens.isEmpty {
+            return [(token: WhisperBPETokenizer.eosTokenID, logProb: -10.0)]
+        }
+        return zip(topTokens, topVals).map { (tok, val) in
+            (token: tok, logProb: val - logSumExp)
+        }
+    }
+
+    static func buildPromptTokenIDs(
+        terms: [String],
+        tokenizer: WhisperBPETokenizer,
+        maxTokens: Int
+    ) -> [Int] {
+        guard maxTokens > 0, !terms.isEmpty else { return [] }
+        let cleaned = terms
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !cleaned.isEmpty else { return [] }
+        let joined = cleaned.joined(separator: ", ")
+        let encoded = tokenizer.encode(joined)
+        if encoded.count <= maxTokens {
+            return encoded
+        }
+        return Array(encoded.prefix(maxTokens))
+    }
+
+    static func lengthNormalizedScore(score: Float, tokenCount: Int, lengthPenalty: Float) -> Float {
+        guard tokenCount > 0, lengthPenalty > 0 else { return score }
+        return score / pow(Float(tokenCount), lengthPenalty)
+    }
+
+    static func isContiguous(_ array: MLMultiArray) -> Bool {
+        let shape = array.shape.map(\.intValue)
+        let strides = array.strides.map(\.intValue)
+        guard shape.count == strides.count else { return false }
+        var expected = 1
+        for i in stride(from: shape.count - 1, through: 0, by: -1) {
+            if shape[i] > 1 && strides[i] != expected {
+                return false
+            }
+            expected *= max(1, shape[i])
+        }
+        return true
+    }
+
+    static func copyFloat16Array(from src: MLMultiArray, to dst: MLMultiArray) {
+        let shape = src.shape.map(\.intValue)
+        guard shape == dst.shape.map(\.intValue) else { return }
+        if isContiguous(src) && isContiguous(dst) && src.count == dst.count {
+            memcpy(dst.dataPointer, src.dataPointer, src.count * MemoryLayout<Float16>.stride)
+            return
+        }
+        let sPtr = src.dataPointer.assumingMemoryBound(to: Float16.self)
+        let dPtr = dst.dataPointer.assumingMemoryBound(to: Float16.self)
+        let sStrides = src.strides.map(\.intValue)
+        let dStrides = dst.strides.map(\.intValue)
+        let rank = shape.count
+        if rank == 4 {
+            let d0 = shape[0], d1 = shape[1], d2 = shape[2], d3 = shape[3]
+            for i0 in 0..<d0 {
+                let s0 = i0 * sStrides[0], o0 = i0 * dStrides[0]
+                for i1 in 0..<d1 {
+                    let s1 = s0 + i1 * sStrides[1], o1 = o0 + i1 * dStrides[1]
+                    for i2 in 0..<d2 {
+                        let s2 = s1 + i2 * sStrides[2], o2 = o1 + i2 * dStrides[2]
+                        if sStrides[3] == 1 && dStrides[3] == 1 {
+                            memcpy(dPtr.advanced(by: o2), sPtr.advanced(by: s2), d3 * MemoryLayout<Float16>.stride)
+                        } else {
+                            for i3 in 0..<d3 {
+                                dPtr[o2 + i3 * dStrides[3]] = sPtr[s2 + i3 * sStrides[3]]
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            var indices = [Int](repeating: 0, count: rank)
+            let total = src.count
+            for _ in 0..<total {
+                var sOff = 0
+                var dOff = 0
+                for r in 0..<rank {
+                    sOff += indices[r] * sStrides[r]
+                    dOff += indices[r] * dStrides[r]
+                }
+                dPtr[dOff] = sPtr[sOff]
+                for r in stride(from: rank - 1, through: 0, by: -1) {
+                    indices[r] += 1
+                    if indices[r] < shape[r] { break }
+                    indices[r] = 0
+                }
+            }
+        }
+    }
 }
 
 /// V2 Compute-Bound Pure-ANE Whisper Engine (`0% GPU`):
@@ -714,6 +1091,7 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
     private let prefillModel: MLModel
     private let decodeModel: MLModel
     private let state: MLState
+    private var beamStates: [MLState]
     private let tokenizer: WhisperBPETokenizer
     private let tokEmbData: Data
     private let posEmbData: Data
@@ -726,6 +1104,7 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
     private let decMask: MLMultiArray
     private let decWrite: MLMultiArray
     private var logitsScratch: [Float]
+    private var biasedLogitsScratch: [Float]
     private let lock = NSLock()
 
     init(configuration: WhisperCoreMLANEConfiguration) throws {
@@ -756,6 +1135,7 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
         decCfg.functionName = "decode"
         self.decodeModel = try MLModel(contentsOf: configuration.decoderV2ModelURL, configuration: decCfg)
         self.state = self.decodeModel.makeState()
+        self.beamStates = [self.state]
 
         self.tokenizer = try WhisperBPETokenizer(
             tokenizerURL: configuration.tokenizerURL,
@@ -774,6 +1154,26 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
         self.decMask = try MLMultiArray(shape: [1, 1, 1, NSNumber(value: Self.maxDecSeq)], dataType: .float16)
         self.decWrite = try MLMultiArray(shape: [1, 1, NSNumber(value: Self.maxDecSeq), 1], dataType: .float16)
         self.logitsScratch = [Float](repeating: 0, count: Self.vocabSize)
+        self.biasedLogitsScratch = [Float](repeating: 0, count: Self.vocabSize)
+    }
+
+    private func ensureBeamStates(count: Int) {
+        while beamStates.count < count {
+            beamStates.append(decodeModel.makeState())
+        }
+    }
+
+    private static func copyMLState(from src: MLState, to dst: MLState) {
+        for layer in 0..<4 {
+            for kind in ["k", "v"] {
+                let name = "self_\(kind)_\(layer)"
+                src.withMultiArray(for: name) { srcArr in
+                    dst.withMultiArray(for: name) { dstArr in
+                        WhisperBeamScoring.copyFloat16Array(from: srcArr, to: dstArr)
+                    }
+                }
+            }
+        }
     }
 
     private func writeTokenPosEmbed(tokenID: Int, position: Int, into dst: UnsafeMutablePointer<Float16>) {
@@ -795,6 +1195,14 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
     func transcribe(
         samples: [Float],
         configuration: WhisperCoreMLANEConfiguration
+    ) throws -> WhisperANETranscriptionResult {
+        try transcribe(samples: samples, configuration: configuration, decodingOptions: .default)
+    }
+
+    func transcribe(
+        samples: [Float],
+        configuration: WhisperCoreMLANEConfiguration,
+        decodingOptions: WhisperDecodingOptions
     ) throws -> WhisperANETranscriptionResult {
         lock.lock()
         defer { lock.unlock() }
@@ -819,14 +1227,20 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                 totalMs: (CFAbsoluteTimeGetCurrent() - tTotal0) * 1000.0,
                 generatedTokenCount: 0,
                 noSpeechProb: 1.0,
+                firstTokenLogProb: 0,
+                minTokenLogProb: 0,
                 avgLogProb: 0,
                 compressionRatio: 1.0,
                 suppressedAsSilenceOrHallucination: true,
-                suppressionReason: "pre_encoder_silence_energy_gate"
+                suppressionReason: "pre_encoder_silence_energy_gate",
+                usedBeamRescore: false
             )
         }
 
         let effectiveSamples = AudioSignalProcessor.normalizeSpeechForASR(samples)
+        let trie = decodingOptions.trieBiasTerms.isEmpty
+            ? nil
+            : WhisperHotwordBiasTrie(terms: decodingOptions.trieBiasTerms, tokenizer: tokenizer)
 
         var chunkTexts: [String] = []
         var totalMelMs = 0.0
@@ -837,9 +1251,11 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
         var maxNoSpeech: Float = 0
         var minLangConf: Float = 1.0
         var minFirstTokLP: Float = 0
+        var minTokenLP: Float = 0
         var minAvgLogProb: Float = 0
         var maxCompRatio = 1.0
         var suppressedAll = true
+        var anyBeamRescore = false
         var lastSuppression: String?
 
         var offset = 0
@@ -848,7 +1264,9 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
             let slice = Array(effectiveSamples[offset..<end])
             let chunkRes = try transcribeSingleChunkLocked(
                 samples: slice,
-                configuration: configuration
+                configuration: configuration,
+                decodingOptions: decodingOptions,
+                trie: trie
             )
             totalMelMs += chunkRes.melMs
             totalEncMs += chunkRes.encoderMs
@@ -860,8 +1278,10 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
             if chunkRes.generatedTokenCount > 0 {
                 minAvgLogProb = (minAvgLogProb == 0) ? chunkRes.avgLogProb : min(minAvgLogProb, chunkRes.avgLogProb)
                 minFirstTokLP = (minFirstTokLP == 0) ? chunkRes.firstTokenLogProb : min(minFirstTokLP, chunkRes.firstTokenLogProb)
+                minTokenLP = (minTokenLP == 0) ? chunkRes.minTokenLogProb : min(minTokenLP, chunkRes.minTokenLogProb)
             }
             maxCompRatio = max(maxCompRatio, chunkRes.compressionRatio)
+            anyBeamRescore = anyBeamRescore || chunkRes.usedBeamRescore
             if !chunkRes.suppressedAsSilenceOrHallucination && !chunkRes.text.isEmpty {
                 chunkTexts.append(chunkRes.text)
                 suppressedAll = false
@@ -885,10 +1305,12 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
             noSpeechProb: maxNoSpeech,
             languageConfidence: minLangConf,
             firstTokenLogProb: minFirstTokLP,
+            minTokenLogProb: minTokenLP,
             avgLogProb: minAvgLogProb,
             compressionRatio: maxCompRatio,
             suppressedAsSilenceOrHallucination: suppressedAll,
-            suppressionReason: suppressedAll ? lastSuppression : nil
+            suppressionReason: suppressedAll ? lastSuppression : nil,
+            usedBeamRescore: anyBeamRescore
         )
     }
 
@@ -899,16 +1321,33 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
         let noSpeechProb: Float
         let languageConfidence: Float
         let firstTokenLogProb: Float
+        let minTokenLogProb: Float
         let avgLogProb: Float
         let compressionRatio: Double
         let hitLoopCutoff: Bool
         let suppressionReason: String?
         let decodeMs: Double
+        let usedBeamRescore: Bool
+    }
+
+    private struct V2BeamHypothesis {
+        var slot: Int
+        var tokens: [Int]
+        var activeTrieNodes: [Int]
+        var biasedScore: Float
+        var rawLogProbSum: Double
+        var firstTokenLogProb: Float
+        var minTokenLogProb: Float
+        var finished: Bool
+        var hitLoopCutoff: Bool
+        var lastRawLogits: [Float]
     }
 
     private func transcribeSingleChunkLocked(
         samples: [Float],
-        configuration: WhisperCoreMLANEConfiguration
+        configuration: WhisperCoreMLANEConfiguration,
+        decodingOptions: WhisperDecodingOptions,
+        trie: WhisperHotwordBiasTrie?
     ) throws -> WhisperANETranscriptionResult {
         let tChunk0 = CFAbsoluteTimeGetCurrent()
         let durationSec = Double(samples.count) / 16_000.0
@@ -961,10 +1400,42 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
         }
         let encMs = (CFAbsoluteTimeGetCurrent() - tEnc0) * 1000.0
 
-        func runDecoderPass() throws -> DecodedPassOutput {
-            // 3. Clean context-free batched right-aligned prefill (T=64) starting at `<|startoftranscript|>`.
+        func convertLogits(_ arr: MLMultiArray, into dstArray: inout [Float]) {
+            let ptr = arr.dataPointer.assumingMemoryBound(to: Float16.self)
+            let stride = arr.strides.last?.intValue ?? 1
+            if stride == 1 {
+                var srcBuf = vImage_Buffer(
+                    data: UnsafeMutableRawPointer(mutating: ptr),
+                    height: 1,
+                    width: vImagePixelCount(Self.vocabSize),
+                    rowBytes: Self.vocabSize * MemoryLayout<Float16>.stride
+                )
+                dstArray.withUnsafeMutableBufferPointer { dst in
+                    var dstBuf = vImage_Buffer(
+                        data: dst.baseAddress!,
+                        height: 1,
+                        width: vImagePixelCount(Self.vocabSize),
+                        rowBytes: Self.vocabSize * MemoryLayout<Float>.stride
+                    )
+                    vImageConvert_Planar16FtoPlanarF(&srcBuf, &dstBuf, 0)
+                }
+            } else {
+                for i in 0..<Self.vocabSize { dstArray[i] = Float(ptr[i * stride]) }
+            }
+        }
+
+        let activeTrie: WhisperHotwordBiasTrie? = (trie?.isEmpty == false) ? trie : nil
+        let promptIDs = WhisperBeamScoring.buildPromptTokenIDs(
+            terms: decodingOptions.promptTerms,
+            tokenizer: tokenizer,
+            maxTokens: min(configuration.maxPromptTokens, Self.prefillT - 2)
+        )
+        let prefixTokens: [Int] = promptIDs.isEmpty
+            ? [WhisperBPETokenizer.sotTokenID]
+            : ([WhisperBPETokenizer.startOfPrevTokenID] + promptIDs + [WhisperBPETokenizer.sotTokenID])
+
+        func runDecoderPass(activeBeamSize: Int) throws -> DecodedPassOutput {
             let tDec0 = CFAbsoluteTimeGetCurrent()
-            let prefixTokens: [Int] = [WhisperBPETokenizer.sotTokenID]
             let prefixLen = prefixTokens.count
             let padCount = Self.prefillT - prefixLen
 
@@ -1011,31 +1482,7 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                 throw WhisperCoreMLANEError.inferenceFailed("TextDecoder_v2 prefill missing logits")
             }
 
-            func convertLogits(_ arr: MLMultiArray) {
-                let ptr = arr.dataPointer.assumingMemoryBound(to: Float16.self)
-                let stride = arr.strides.last?.intValue ?? 1
-                if stride == 1 {
-                    var srcBuf = vImage_Buffer(
-                        data: UnsafeMutableRawPointer(mutating: ptr),
-                        height: 1,
-                        width: vImagePixelCount(Self.vocabSize),
-                        rowBytes: Self.vocabSize * MemoryLayout<Float16>.stride
-                    )
-                    logitsScratch.withUnsafeMutableBufferPointer { dst in
-                        var dstBuf = vImage_Buffer(
-                            data: dst.baseAddress!,
-                            height: 1,
-                            width: vImagePixelCount(Self.vocabSize),
-                            rowBytes: Self.vocabSize * MemoryLayout<Float>.stride
-                        )
-                        vImageConvert_Planar16FtoPlanarF(&srcBuf, &dstBuf, 0)
-                    }
-                } else {
-                    for i in 0..<Self.vocabSize { logitsScratch[i] = Float(ptr[i * stride]) }
-                }
-            }
-
-            convertLogits(sotLogits)
+            convertLogits(sotLogits, into: &logitsScratch)
             let sotNoSpeechProb = WhisperCoreMLANEEngine.softmaxProbability(
                 at: WhisperBPETokenizer.noSpeechTokenID,
                 logits: logitsScratch
@@ -1061,15 +1508,17 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                     noSpeechProb: sotNoSpeechProb,
                     languageConfidence: langConfidence,
                     firstTokenLogProb: 0,
+                    minTokenLogProb: 0,
                     avgLogProb: 0,
                     compressionRatio: 1.0,
                     hitLoopCutoff: false,
                     suppressionReason: String(format: "sot_no_speech_fast_exit(%.2f)", sotNoSpeechProb),
-                    decodeMs: (CFAbsoluteTimeGetCurrent() - tDec0) * 1000.0
+                    decodeMs: (CFAbsoluteTimeGetCurrent() - tDec0) * 1000.0,
+                    usedBeamRescore: false
                 )
             }
 
-            // 4. O(1) MLState decode steps (ZERO cross-KV recomputation, ZERO CPU KV copy!)
+            // O(1) MLState decode helper
             let decMaskPtr = decMask.dataPointer.assumingMemoryBound(to: Float16.self)
             let decWritePtr = decWrite.dataPointer.assumingMemoryBound(to: Float16.self)
             let decEmbPtr = decEmbed.dataPointer.assumingMemoryBound(to: Float16.self)
@@ -1082,15 +1531,15 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
             var curPos = prefixLen
             var prevWritePos = -1
 
-            func decodeStep(tokenID: Int) throws -> MLMultiArray {
-                guard curPos < Self.maxDecSeq else {
+            func decodeStep(tokenID: Int, position: Int, usingState targetState: MLState) throws -> MLMultiArray {
+                guard position < Self.maxDecSeq else {
                     throw WhisperCoreMLANEError.inferenceFailed("V2 MLState KV exceeded \(Self.maxDecSeq)")
                 }
-                writeTokenPosEmbed(tokenID: tokenID, position: curPos, into: decEmbPtr)
-                decMaskPtr[curPos] = zeroVal
+                writeTokenPosEmbed(tokenID: tokenID, position: position, into: decEmbPtr)
+                decMaskPtr[position] = zeroVal
                 if prevWritePos >= 0 { decWritePtr[prevWritePos * sDecWriteK] = zeroVal }
-                decWritePtr[curPos * sDecWriteK] = oneVal
-                prevWritePos = curPos
+                decWritePtr[position * sDecWriteK] = oneVal
+                prevWritePos = position
 
                 let out = try decodeModel.prediction(
                     from: MLDictionaryFeatureProvider(dictionary: [
@@ -1100,18 +1549,19 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                         "attention_mask": MLFeatureValue(multiArray: decMask),
                         "write_mask": MLFeatureValue(multiArray: decWrite),
                     ]),
-                    using: state
+                    using: targetState
                 )
-                curPos += 1
                 guard let logits = out.featureValue(for: "logits")?.multiArrayValue else {
                     throw WhisperCoreMLANEError.inferenceFailed("TextDecoder_v2 decode missing logits")
                 }
                 return logits
             }
 
-            _ = try decodeStep(tokenID: langTokenID)
-            let transcribeLogits = try decodeStep(tokenID: WhisperBPETokenizer.transcribeTokenID)
-            convertLogits(transcribeLogits)
+            _ = try decodeStep(tokenID: langTokenID, position: curPos, usingState: state)
+            curPos += 1
+            let transcribeLogits = try decodeStep(tokenID: WhisperBPETokenizer.transcribeTokenID, position: curPos, usingState: state)
+            curPos += 1
+            convertLogits(transcribeLogits, into: &logitsScratch)
             let postTranscribeNoSpeechProb = WhisperCoreMLANEEngine.softmaxProbability(
                 at: WhisperBPETokenizer.noSpeechTokenID,
                 logits: logitsScratch
@@ -1125,54 +1575,277 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                     noSpeechProb: noSpeechProb,
                     languageConfidence: langConfidence,
                     firstTokenLogProb: 0,
+                    minTokenLogProb: 0,
                     avgLogProb: 0,
                     compressionRatio: 1.0,
                     hitLoopCutoff: false,
                     suppressionReason: String(format: "no_speech_fast_exit(%.2f)", noSpeechProb),
-                    decodeMs: (CFAbsoluteTimeGetCurrent() - tDec0) * 1000.0
+                    decodeMs: (CFAbsoluteTimeGetCurrent() - tDec0) * 1000.0,
+                    usedBeamRescore: false
                 )
             }
 
-            var stepLogits = try decodeStep(tokenID: WhisperBPETokenizer.noTimestampsTokenID)
-
-            var generatedIDs: [Int] = []
-            var sumLogProb: Double = 0
-            var firstTokLP: Float = 0
-            var hitLoopCutoff = false
+            var stepLogits = try decodeStep(tokenID: WhisperBPETokenizer.noTimestampsTokenID, position: curPos, usingState: state)
+            curPos += 1
             let decodeCap = min(configuration.maxTokens, max(1, Self.maxDecSeq - curPos - 1))
 
-            for step in 0..<decodeCap {
-                convertLogits(stepLogits)
-                for sid in tokenizer.suppressTokens where sid < Self.vocabSize {
-                    logitsScratch[sid] = -.greatestFiniteMagnitude
-                }
-                if step == 0 {
-                    for sid in tokenizer.beginSuppressTokens where sid < Self.vocabSize {
-                        logitsScratch[sid] = -.greatestFiniteMagnitude
+            // Fast single-path greedy decode (optional trie logit biasing, unbiased guard stats)
+            if activeBeamSize <= 1 {
+                var generatedIDs: [Int] = []
+                var activeTrieNodes: [Int] = []
+                var sumLogProb: Double = 0
+                var firstTokLP: Float = 0
+                var minTokLP: Float = 0
+                var hitLoopCutoff = false
+
+                for step in 0..<decodeCap {
+                    convertLogits(stepLogits, into: &logitsScratch)
+                    WhisperBeamScoring.maskLogits(&logitsScratch, tokenizer: tokenizer, isFirstStep: step == 0, vocabSize: Self.vocabSize)
+                    let (_, rawLSE) = WhisperBeamScoring.computeMaxAndLogSumExp(logitsScratch)
+
+                    let nextTok: Int
+                    if let trieRef = activeTrie {
+                        biasedLogitsScratch = logitsScratch
+                        _ = trieRef.applyBias(
+                            to: &biasedLogitsScratch,
+                            activeNodes: activeTrieNodes,
+                            rootBias: decodingOptions.trieRootBias,
+                            continuationBias: decodingOptions.trieContinuationBias,
+                            rootMargin: decodingOptions.trieRootPlausibilityMargin,
+                            continuationMargin: decodingOptions.trieContinuationPlausibilityMargin
+                        )
+                        (nextTok, _) = WhisperCoreMLANEEngine.argmaxWithLogProb(biasedLogitsScratch)
+                    } else {
+                        (nextTok, _) = WhisperCoreMLANEEngine.argmaxWithLogProb(logitsScratch)
                     }
-                }
-                if WhisperBPETokenizer.firstTimestampTokenID < Self.vocabSize {
-                    for tid in WhisperBPETokenizer.firstTimestampTokenID..<Self.vocabSize {
-                        logitsScratch[tid] = -.greatestFiniteMagnitude
+                    let rawLogProb = nextTok < Self.vocabSize && logitsScratch[nextTok].isFinite
+                        ? (logitsScratch[nextTok] - rawLSE)
+                        : -10.0
+
+                    if nextTok == WhisperBPETokenizer.eosTokenID { break }
+                    if step == 0 {
+                        firstTokLP = rawLogProb
+                        minTokLP = rawLogProb
+                    } else if rawLogProb < minTokLP {
+                        minTokLP = rawLogProb
                     }
+                    generatedIDs.append(nextTok)
+                    sumLogProb += Double(rawLogProb)
+                    if let trieRef = activeTrie {
+                        activeTrieNodes = trieRef.advance(activeNodes: activeTrieNodes, with: nextTok)
+                    }
+                    if WhisperHallucinationGuard.isRunawayTokenLoop(generatedIDs) {
+                        hitLoopCutoff = true
+                        break
+                    }
+                    if curPos >= Self.maxDecSeq { break }
+                    stepLogits = try decodeStep(tokenID: nextTok, position: curPos, usingState: state)
+                    curPos += 1
                 }
 
-                let (nextTok, logProb) = WhisperCoreMLANEEngine.argmaxWithLogProb(logitsScratch)
-                if nextTok == WhisperBPETokenizer.eosTokenID { break }
-                if step == 0 { firstTokLP = logProb }
-                generatedIDs.append(nextTok)
-                sumLogProb += Double(logProb)
-                if WhisperHallucinationGuard.isRunawayTokenLoop(generatedIDs) {
-                    hitLoopCutoff = true
-                    break
-                }
-                if curPos >= Self.maxDecSeq { break }
-                stepLogits = try decodeStep(tokenID: nextTok)
+                let decMs = (CFAbsoluteTimeGetCurrent() - tDec0) * 1000.0
+                let decodedText = tokenizer.decode(generatedIDs).trimmingCharacters(in: .whitespacesAndNewlines)
+                let avgLogProb = generatedIDs.isEmpty ? 0.0 : Float(sumLogProb / Double(generatedIDs.count))
+                let compRatio = WhisperHallucinationGuard.compressionRatio(of: decodedText)
+
+                let suppression = WhisperHallucinationGuard.suppressionReason(
+                    text: decodedText,
+                    noSpeechProb: noSpeechProb,
+                    avgLogProb: avgLogProb,
+                    compressionRatio: compRatio,
+                    hitLoopCutoff: hitLoopCutoff,
+                    noSpeechThreshold: configuration.noSpeechThreshold,
+                    logProbThreshold: configuration.logProbThreshold,
+                    compressionRatioThreshold: configuration.compressionRatioThreshold,
+                    languageConfidence: langConfidence,
+                    firstTokenLogProb: firstTokLP,
+                    audioDurationSeconds: durationSec
+                )
+
+                return DecodedPassOutput(
+                    rawText: decodedText,
+                    detectedLanguage: detectedLangCode,
+                    generatedTokenCount: generatedIDs.count,
+                    noSpeechProb: noSpeechProb,
+                    languageConfidence: langConfidence,
+                    firstTokenLogProb: firstTokLP,
+                    minTokenLogProb: minTokLP,
+                    avgLogProb: avgLogProb,
+                    compressionRatio: compRatio,
+                    hitLoopCutoff: hitLoopCutoff,
+                    suppressionReason: suppression,
+                    decodeMs: decMs,
+                    usedBeamRescore: false
+                )
             }
 
+            // Beam search decoding using pooled MLState slots with minimal-copy cloning on fork
+            ensureBeamStates(count: activeBeamSize)
+            var initialRawLogits = [Float](repeating: 0, count: Self.vocabSize)
+            convertLogits(stepLogits, into: &initialRawLogits)
+
+            var beams: [V2BeamHypothesis] = [
+                V2BeamHypothesis(
+                    slot: 0,
+                    tokens: [],
+                    activeTrieNodes: [],
+                    biasedScore: 0.0,
+                    rawLogProbSum: 0.0,
+                    firstTokenLogProb: 0.0,
+                    minTokenLogProb: 0.0,
+                    finished: false,
+                    hitLoopCutoff: false,
+                    lastRawLogits: initialRawLogits
+                ),
+            ]
+
+            let expandK = activeBeamSize * 2
+            var decodePos = curPos
+            for step in 0..<decodeCap {
+                var candidates: [V2BeamHypothesis] = []
+                candidates.reserveCapacity(beams.count * expandK)
+
+                for beam in beams {
+                    if beam.finished {
+                        candidates.append(beam)
+                        continue
+                    }
+                    logitsScratch = beam.lastRawLogits
+                    WhisperBeamScoring.maskLogits(&logitsScratch, tokenizer: tokenizer, isFirstStep: step == 0, vocabSize: Self.vocabSize)
+                    let (rawMax, rawLSE) = WhisperBeamScoring.computeMaxAndLogSumExp(logitsScratch)
+
+                    let topCands: [(token: Int, logProb: Float)]
+                    if let trieRef = activeTrie {
+                        biasedLogitsScratch = logitsScratch
+                        _ = trieRef.applyBias(
+                            to: &biasedLogitsScratch,
+                            activeNodes: beam.activeTrieNodes,
+                            rootBias: decodingOptions.trieRootBias,
+                            continuationBias: decodingOptions.trieContinuationBias,
+                            rootMargin: decodingOptions.trieRootPlausibilityMargin,
+                            continuationMargin: decodingOptions.trieContinuationPlausibilityMargin
+                        )
+                        let (bMax, bLSE) = WhisperBeamScoring.computeMaxAndLogSumExp(biasedLogitsScratch)
+                        topCands = WhisperBeamScoring.topKCandidates(logits: biasedLogitsScratch, maxVal: bMax, logSumExp: bLSE, k: expandK)
+                    } else {
+                        topCands = WhisperBeamScoring.topKCandidates(logits: logitsScratch, maxVal: rawMax, logSumExp: rawLSE, k: expandK)
+                    }
+
+                    for cand in topCands {
+                        let tok = cand.token
+                        let biasedLP = cand.logProb
+                        let rawLP = tok < Self.vocabSize && logitsScratch[tok].isFinite
+                            ? (logitsScratch[tok] - rawLSE)
+                            : -10.0
+
+                        if tok == WhisperBPETokenizer.eosTokenID {
+                            candidates.append(V2BeamHypothesis(
+                                slot: beam.slot,
+                                tokens: beam.tokens,
+                                activeTrieNodes: beam.activeTrieNodes,
+                                biasedScore: beam.biasedScore + biasedLP,
+                                rawLogProbSum: beam.rawLogProbSum,
+                                firstTokenLogProb: beam.firstTokenLogProb,
+                                minTokenLogProb: beam.minTokenLogProb,
+                                finished: true,
+                                hitLoopCutoff: beam.hitLoopCutoff,
+                                lastRawLogits: []
+                            ))
+                        } else {
+                            var newTokens = beam.tokens
+                            newTokens.append(tok)
+                            let hitLoop = WhisperHallucinationGuard.isRunawayTokenLoop(newTokens)
+                            let newFirst = (step == 0) ? rawLP : beam.firstTokenLogProb
+                            let newMin = (step == 0) ? rawLP : min(beam.minTokenLogProb, rawLP)
+                            let newNodes = activeTrie?.advance(activeNodes: beam.activeTrieNodes, with: tok) ?? []
+                            candidates.append(V2BeamHypothesis(
+                                slot: beam.slot,
+                                tokens: newTokens,
+                                activeTrieNodes: newNodes,
+                                biasedScore: beam.biasedScore + biasedLP,
+                                rawLogProbSum: beam.rawLogProbSum + Double(rawLP),
+                                firstTokenLogProb: newFirst,
+                                minTokenLogProb: newMin,
+                                finished: hitLoop,
+                                hitLoopCutoff: hitLoop,
+                                lastRawLogits: []
+                            ))
+                        }
+                    }
+                }
+
+                candidates.sort { lhs, rhs in
+                    let lScore = WhisperBeamScoring.lengthNormalizedScore(
+                        score: lhs.biasedScore,
+                        tokenCount: max(1, lhs.tokens.count),
+                        lengthPenalty: decodingOptions.lengthPenalty
+                    )
+                    let rScore = WhisperBeamScoring.lengthNormalizedScore(
+                        score: rhs.biasedScore,
+                        tokenCount: max(1, rhs.tokens.count),
+                        lengthPenalty: decodingOptions.lengthPenalty
+                    )
+                    return lScore > rScore
+                }
+
+                var survivors = Array(candidates.prefix(activeBeamSize))
+                if survivors.allSatisfy(\.finished) || decodePos >= Self.maxDecSeq {
+                    beams = survivors
+                    break
+                }
+
+                // Minimal-copy MLState slot assignment
+                var slotUsed = [Bool](repeating: false, count: activeBeamSize)
+                var reusedParent = [Bool](repeating: false, count: activeBeamSize)
+                var pendingCopies: [(src: Int, dst: Int, survivorIndex: Int)] = []
+
+                for i in 0..<survivors.count where !survivors[i].finished {
+                    let parentSlot = survivors[i].slot
+                    if !reusedParent[parentSlot] {
+                        reusedParent[parentSlot] = true
+                        slotUsed[parentSlot] = true
+                    } else {
+                        pendingCopies.append((src: parentSlot, dst: -1, survivorIndex: i))
+                    }
+                }
+
+                var freeSlots: [Int] = (0..<activeBeamSize).filter { !slotUsed[$0] }
+                for copyIdx in 0..<pendingCopies.count {
+                    guard let dstSlot = freeSlots.popLast() else { break }
+                    let item = pendingCopies[copyIdx]
+                    Self.copyMLState(from: beamStates[item.src], to: beamStates[dstSlot])
+                    survivors[item.survivorIndex].slot = dstSlot
+                    slotUsed[dstSlot] = true
+                }
+
+                for i in 0..<survivors.count where !survivors[i].finished {
+                    let lastTok = survivors[i].tokens[survivors[i].tokens.count - 1]
+                    let logitsArr = try decodeStep(tokenID: lastTok, position: decodePos, usingState: beamStates[survivors[i].slot])
+                    var snap = [Float](repeating: 0, count: Self.vocabSize)
+                    convertLogits(logitsArr, into: &snap)
+                    survivors[i].lastRawLogits = snap
+                }
+                decodePos += 1
+                beams = survivors
+            }
+
+            let finishedClean = beams.filter { $0.finished && !$0.hitLoopCutoff }
+            let pool = finishedClean.isEmpty ? beams : finishedClean
+            let winner = pool.max { lhs, rhs in
+                WhisperBeamScoring.lengthNormalizedScore(
+                    score: lhs.biasedScore,
+                    tokenCount: max(1, lhs.tokens.count),
+                    lengthPenalty: decodingOptions.lengthPenalty
+                ) < WhisperBeamScoring.lengthNormalizedScore(
+                    score: rhs.biasedScore,
+                    tokenCount: max(1, rhs.tokens.count),
+                    lengthPenalty: decodingOptions.lengthPenalty
+                )
+            } ?? beams[0]
+
             let decMs = (CFAbsoluteTimeGetCurrent() - tDec0) * 1000.0
-            let decodedText = tokenizer.decode(generatedIDs).trimmingCharacters(in: .whitespacesAndNewlines)
-            let avgLogProb = generatedIDs.isEmpty ? 0.0 : Float(sumLogProb / Double(generatedIDs.count))
+            let decodedText = tokenizer.decode(winner.tokens).trimmingCharacters(in: .whitespacesAndNewlines)
+            let avgLogProb = winner.tokens.isEmpty ? 0.0 : Float(winner.rawLogProbSum / Double(winner.tokens.count))
             let compRatio = WhisperHallucinationGuard.compressionRatio(of: decodedText)
 
             let suppression = WhisperHallucinationGuard.suppressionReason(
@@ -1180,32 +1853,58 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                 noSpeechProb: noSpeechProb,
                 avgLogProb: avgLogProb,
                 compressionRatio: compRatio,
-                hitLoopCutoff: hitLoopCutoff,
+                hitLoopCutoff: winner.hitLoopCutoff,
                 noSpeechThreshold: configuration.noSpeechThreshold,
                 logProbThreshold: configuration.logProbThreshold,
                 compressionRatioThreshold: configuration.compressionRatioThreshold,
                 languageConfidence: langConfidence,
-                firstTokenLogProb: firstTokLP,
+                firstTokenLogProb: winner.firstTokenLogProb,
                 audioDurationSeconds: durationSec
             )
 
             return DecodedPassOutput(
                 rawText: decodedText,
                 detectedLanguage: detectedLangCode,
-                generatedTokenCount: generatedIDs.count,
+                generatedTokenCount: winner.tokens.count,
                 noSpeechProb: noSpeechProb,
                 languageConfidence: langConfidence,
-                firstTokenLogProb: firstTokLP,
+                firstTokenLogProb: winner.firstTokenLogProb,
+                minTokenLogProb: winner.minTokenLogProb,
                 avgLogProb: avgLogProb,
                 compressionRatio: compRatio,
-                hitLoopCutoff: hitLoopCutoff,
+                hitLoopCutoff: winner.hitLoopCutoff,
                 suppressionReason: suppression,
-                decodeMs: decMs
+                decodeMs: decMs,
+                usedBeamRescore: true
             )
         }
 
-        // Single clean context-free decoder pass on ANE (zero `<|startofprev|>` bias or leakage).
-        let finalPass = try runDecoderPass()
+        let finalPass: DecodedPassOutput
+        if decodingOptions.beamSize > 1, let confThreshold = decodingOptions.confidenceBeamThreshold {
+            let greedyPass = try runDecoderPass(activeBeamSize: 1)
+            if greedyPass.suppressionReason == nil && greedyPass.generatedTokenCount > 0 && greedyPass.minTokenLogProb < confThreshold {
+                let beamPass = try runDecoderPass(activeBeamSize: decodingOptions.beamSize)
+                finalPass = DecodedPassOutput(
+                    rawText: beamPass.rawText,
+                    detectedLanguage: beamPass.detectedLanguage,
+                    generatedTokenCount: beamPass.generatedTokenCount,
+                    noSpeechProb: beamPass.noSpeechProb,
+                    languageConfidence: beamPass.languageConfidence,
+                    firstTokenLogProb: beamPass.firstTokenLogProb,
+                    minTokenLogProb: beamPass.minTokenLogProb,
+                    avgLogProb: beamPass.avgLogProb,
+                    compressionRatio: beamPass.compressionRatio,
+                    hitLoopCutoff: beamPass.hitLoopCutoff,
+                    suppressionReason: beamPass.suppressionReason,
+                    decodeMs: greedyPass.decodeMs + beamPass.decodeMs,
+                    usedBeamRescore: true
+                )
+            } else {
+                finalPass = greedyPass
+            }
+        } else {
+            finalPass = try runDecoderPass(activeBeamSize: decodingOptions.beamSize)
+        }
 
         return WhisperANETranscriptionResult(
             text: finalPass.suppressionReason == nil ? finalPass.rawText : "",
@@ -1220,10 +1919,12 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
             noSpeechProb: finalPass.noSpeechProb,
             languageConfidence: finalPass.languageConfidence,
             firstTokenLogProb: finalPass.firstTokenLogProb,
+            minTokenLogProb: finalPass.minTokenLogProb,
             avgLogProb: finalPass.avgLogProb,
             compressionRatio: finalPass.compressionRatio,
             suppressedAsSilenceOrHallucination: finalPass.suppressionReason != nil,
-            suppressionReason: finalPass.suppressionReason
+            suppressionReason: finalPass.suppressionReason,
+            usedBeamRescore: finalPass.usedBeamRescore
         )
     }
 }
@@ -1250,6 +1951,7 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
     private let kvUpdateMaskArr: MLMultiArray
     private let paddingMaskArr: MLMultiArray
     private var logitsScratch: [Float]
+    private var biasedLogitsScratch: [Float]
     private let lock = NSLock()
 
     init(configuration: WhisperCoreMLANEConfiguration) throws {
@@ -1291,11 +1993,20 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
         self.kvUpdateMaskArr = try MLMultiArray(shape: [1, NSNumber(value: resolvedKVMaxLen)], dataType: .float16)
         self.paddingMaskArr = try MLMultiArray(shape: [1, NSNumber(value: resolvedKVMaxLen)], dataType: .float16)
         self.logitsScratch = [Float](repeating: 0, count: resolvedVocab)
+        self.biasedLogitsScratch = [Float](repeating: 0, count: resolvedVocab)
     }
 
     func transcribe(
         samples: [Float],
         configuration: WhisperCoreMLANEConfiguration
+    ) throws -> WhisperANETranscriptionResult {
+        try transcribe(samples: samples, configuration: configuration, decodingOptions: .default)
+    }
+
+    func transcribe(
+        samples: [Float],
+        configuration: WhisperCoreMLANEConfiguration,
+        decodingOptions: WhisperDecodingOptions
     ) throws -> WhisperANETranscriptionResult {
         lock.lock()
         defer { lock.unlock() }
@@ -1323,15 +2034,21 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
                 totalMs: (CFAbsoluteTimeGetCurrent() - tTotal0) * 1000.0,
                 generatedTokenCount: 0,
                 noSpeechProb: 1.0,
+                firstTokenLogProb: 0,
+                minTokenLogProb: 0,
                 avgLogProb: 0,
                 compressionRatio: 1.0,
                 suppressedAsSilenceOrHallucination: true,
-                suppressionReason: "pre_encoder_silence_energy_gate"
+                suppressionReason: "pre_encoder_silence_energy_gate",
+                usedBeamRescore: false
             )
         }
 
         // Apply speech-aware active-RMS normalization for quiet off-axis microphones without boosting silence.
         let effectiveSamples = AudioSignalProcessor.normalizeSpeechForASR(samples)
+        let trie = decodingOptions.trieBiasTerms.isEmpty
+            ? nil
+            : WhisperHotwordBiasTrie(terms: decodingOptions.trieBiasTerms, tokenizer: tokenizer)
 
         // Split long utterances (>30s) into 30s chunks cleanly.
         var chunkTexts: [String] = []
@@ -1343,9 +2060,11 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
         var maxNoSpeech: Float = 0
         var minLangConf: Float = 1.0
         var minFirstTokLP: Float = 0
+        var minTokenLP: Float = 0
         var minAvgLogProb: Float = 0
         var maxCompRatio = 1.0
         var suppressedAll = true
+        var anyBeamRescore = false
         var lastSuppression: String?
 
         var offset = 0
@@ -1354,7 +2073,9 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
             let slice = Array(effectiveSamples[offset..<end])
             let chunkRes = try transcribeSingleChunkLocked(
                 samples: slice,
-                configuration: configuration
+                configuration: configuration,
+                decodingOptions: decodingOptions,
+                trie: trie
             )
             totalMelMs += chunkRes.melMs
             totalEncMs += chunkRes.encoderMs
@@ -1366,8 +2087,10 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
             if chunkRes.generatedTokenCount > 0 {
                 minAvgLogProb = (minAvgLogProb == 0) ? chunkRes.avgLogProb : min(minAvgLogProb, chunkRes.avgLogProb)
                 minFirstTokLP = (minFirstTokLP == 0) ? chunkRes.firstTokenLogProb : min(minFirstTokLP, chunkRes.firstTokenLogProb)
+                minTokenLP = (minTokenLP == 0) ? chunkRes.minTokenLogProb : min(minTokenLP, chunkRes.minTokenLogProb)
             }
             maxCompRatio = max(maxCompRatio, chunkRes.compressionRatio)
+            anyBeamRescore = anyBeamRescore || chunkRes.usedBeamRescore
             if !chunkRes.suppressedAsSilenceOrHallucination && !chunkRes.text.isEmpty {
                 chunkTexts.append(chunkRes.text)
                 suppressedAll = false
@@ -1391,10 +2114,12 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
             noSpeechProb: maxNoSpeech,
             languageConfidence: minLangConf,
             firstTokenLogProb: minFirstTokLP,
+            minTokenLogProb: minTokenLP,
             avgLogProb: minAvgLogProb,
             compressionRatio: maxCompRatio,
             suppressedAsSilenceOrHallucination: suppressedAll,
-            suppressionReason: suppressedAll ? lastSuppression : nil
+            suppressionReason: suppressedAll ? lastSuppression : nil,
+            usedBeamRescore: anyBeamRescore
         )
     }
 
@@ -1405,16 +2130,33 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
         let noSpeechProb: Float
         let languageConfidence: Float
         let firstTokenLogProb: Float
+        let minTokenLogProb: Float
         let avgLogProb: Float
         let compressionRatio: Double
         let hitLoopCutoff: Bool
         let suppressionReason: String?
         let decodeMs: Double
+        let usedBeamRescore: Bool
+    }
+
+    private struct V1BeamHypothesis {
+        var slot: Int
+        var tokens: [Int]
+        var activeTrieNodes: [Int]
+        var biasedScore: Float
+        var rawLogProbSum: Double
+        var firstTokenLogProb: Float
+        var minTokenLogProb: Float
+        var finished: Bool
+        var hitLoopCutoff: Bool
+        var lastRawLogits: [Float]
     }
 
     private func transcribeSingleChunkLocked(
         samples: [Float],
-        configuration: WhisperCoreMLANEConfiguration
+        configuration: WhisperCoreMLANEConfiguration,
+        decodingOptions: WhisperDecodingOptions,
+        trie: WhisperHotwordBiasTrie?
     ) throws -> WhisperANETranscriptionResult {
         let tChunk0 = CFAbsoluteTimeGetCurrent()
         let durationSec = Double(samples.count) / 16_000.0
@@ -1447,7 +2189,14 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
         }
         let encMs = (CFAbsoluteTimeGetCurrent() - tEnc0) * 1000.0
 
-        func runDecoderPass() throws -> DecodedPassOutput {
+        let activeTrie: WhisperHotwordBiasTrie? = (trie?.isEmpty == false) ? trie : nil
+        let promptIDs = WhisperBeamScoring.buildPromptTokenIDs(
+            terms: decodingOptions.promptTerms,
+            tokenizer: tokenizer,
+            maxTokens: min(configuration.maxPromptTokens, max(0, kvMaxLen - 32))
+        )
+
+        func runDecoderPass(activeBeamSize: Int) throws -> DecodedPassOutput {
             // 3. Reset KV caches & masks.
             let tDec0 = CFAbsoluteTimeGetCurrent()
             memset(keyCacheArr.dataPointer, 0, keyCacheArr.count * MemoryLayout<Float16>.stride)
@@ -1460,36 +2209,38 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
                 padPtr[i] = negInf
             }
             let updPtr = kvUpdateMaskArr.dataPointer.assumingMemoryBound(to: Float16.self)
-            let kCachePtr = keyCacheArr.dataPointer.assumingMemoryBound(to: Float16.self)
-            let vCachePtr = valueCacheArr.dataPointer.assumingMemoryBound(to: Float16.self)
             let kRowStride = keyCacheArr.strides[1].intValue
             let kColStride = keyCacheArr.strides[3].intValue
             let vRowStride = valueCacheArr.strides[1].intValue
             let vColStride = valueCacheArr.strides[3].intValue
 
-            var cachePos = 0
             var prevUpdatePos = -1
 
-            func decodeStep(tokenID: Int) throws -> MLMultiArray {
-                guard cachePos < kvMaxLen else {
+            func decodeStep(
+                tokenID: Int,
+                position: Int,
+                kCache: MLMultiArray,
+                vCache: MLMultiArray
+            ) throws -> MLMultiArray {
+                guard position < kvMaxLen else {
                     throw WhisperCoreMLANEError.inferenceFailed("KV cache exceeded max length \(kvMaxLen)")
                 }
                 inputIDsArr.dataPointer.assumingMemoryBound(to: Int32.self)[0] = Int32(tokenID)
-                cacheLenArr.dataPointer.assumingMemoryBound(to: Int32.self)[0] = Int32(cachePos)
+                cacheLenArr.dataPointer.assumingMemoryBound(to: Int32.self)[0] = Int32(position)
 
                 if prevUpdatePos >= 0 {
                     updPtr[prevUpdatePos] = Float16(0.0)
                 }
-                updPtr[cachePos] = Float16(1.0)
-                padPtr[cachePos] = Float16(0.0)
-                prevUpdatePos = cachePos
+                updPtr[position] = Float16(1.0)
+                padPtr[position] = Float16(0.0)
+                prevUpdatePos = position
 
                 let out = try decoderModel.prediction(from: MLDictionaryFeatureProvider(dictionary: [
                     "input_ids": MLFeatureValue(multiArray: inputIDsArr),
                     "cache_length": MLFeatureValue(multiArray: cacheLenArr),
                     "encoder_output_embeds": MLFeatureValue(multiArray: encoderEmbeds),
-                    "key_cache": MLFeatureValue(multiArray: keyCacheArr),
-                    "value_cache": MLFeatureValue(multiArray: valueCacheArr),
+                    "key_cache": MLFeatureValue(multiArray: kCache),
+                    "value_cache": MLFeatureValue(multiArray: vCache),
                     "kv_cache_update_mask": MLFeatureValue(multiArray: kvUpdateMaskArr),
                     "decoder_key_padding_mask": MLFeatureValue(multiArray: paddingMaskArr),
                 ]))
@@ -1501,23 +2252,23 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
                     throw WhisperCoreMLANEError.inferenceFailed("TextDecoder.mlmodelc missing logits or KV updates")
                 }
 
-                // Copy updated column into persistent KV cache at column `cachePos`.
+                let kCachePtr = kCache.dataPointer.assumingMemoryBound(to: Float16.self)
+                let vCachePtr = vCache.dataPointer.assumingMemoryBound(to: Float16.self)
                 let kUpdPtr = kUpdArr.dataPointer.assumingMemoryBound(to: Float16.self)
                 let vUpdPtr = vUpdArr.dataPointer.assumingMemoryBound(to: Float16.self)
                 let kUpdStride = kUpdArr.strides[1].intValue
                 let vUpdStride = vUpdArr.strides[1].intValue
-                let colOffsetK = cachePos * kColStride
-                let colOffsetV = cachePos * vColStride
+                let colOffsetK = position * kColStride
+                let colOffsetV = position * vColStride
                 for c in 0..<kvDim {
                     kCachePtr[c * kRowStride + colOffsetK] = kUpdPtr[c * kUpdStride]
                     vCachePtr[c * vRowStride + colOffsetV] = vUpdPtr[c * vUpdStride]
                 }
 
-                cachePos += 1
                 return logitsArr
             }
 
-            func convertLogitsToFloat(_ logitsArr: MLMultiArray) {
+            func convertLogitsToFloat(_ logitsArr: MLMultiArray, into dstArray: inout [Float]) {
                 let srcPtr = logitsArr.dataPointer.assumingMemoryBound(to: Float16.self)
                 let stride = logitsArr.strides.last?.intValue ?? 1
                 if stride == 1 {
@@ -1527,7 +2278,7 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
                         width: vImagePixelCount(vocabSize),
                         rowBytes: vocabSize * MemoryLayout<Float16>.stride
                     )
-                    logitsScratch.withUnsafeMutableBufferPointer { dst in
+                    dstArray.withUnsafeMutableBufferPointer { dst in
                         var dstBuf = vImage_Buffer(
                             data: dst.baseAddress!,
                             height: 1,
@@ -1538,14 +2289,25 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
                     }
                 } else {
                     for i in 0..<vocabSize {
-                        logitsScratch[i] = Float(srcPtr[i * stride])
+                        dstArray[i] = Float(srcPtr[i * stride])
                     }
                 }
             }
 
-            // 4. Clean context-free `<|startoftranscript|>` + language detection + `<|transcribe|>` + `<|notimestamps|>`.
-            let sotLogits = try decodeStep(tokenID: WhisperBPETokenizer.sotTokenID)
-            convertLogitsToFloat(sotLogits)
+            var cachePos = 0
+            if !promptIDs.isEmpty {
+                _ = try decodeStep(tokenID: WhisperBPETokenizer.startOfPrevTokenID, position: cachePos, kCache: keyCacheArr, vCache: valueCacheArr)
+                cachePos += 1
+                for pid in promptIDs {
+                    _ = try decodeStep(tokenID: pid, position: cachePos, kCache: keyCacheArr, vCache: valueCacheArr)
+                    cachePos += 1
+                }
+            }
+
+            // 4. `<|startoftranscript|>` + language detection + `<|transcribe|>` + `<|notimestamps|>`.
+            let sotLogits = try decodeStep(tokenID: WhisperBPETokenizer.sotTokenID, position: cachePos, kCache: keyCacheArr, vCache: valueCacheArr)
+            cachePos += 1
+            convertLogitsToFloat(sotLogits, into: &logitsScratch)
 
             let sotNoSpeechProb = Self.softmaxProbability(at: WhisperBPETokenizer.noSpeechTokenID, logits: logitsScratch)
             let (detectedLangID, langConfidence) = WhisperHallucinationGuard.detectLanguageAndConfidence(
@@ -1569,17 +2331,21 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
                     noSpeechProb: sotNoSpeechProb,
                     languageConfidence: langConfidence,
                     firstTokenLogProb: 0,
+                    minTokenLogProb: 0,
                     avgLogProb: 0,
                     compressionRatio: 1.0,
                     hitLoopCutoff: false,
                     suppressionReason: String(format: "sot_no_speech_fast_exit(%.2f)", sotNoSpeechProb),
-                    decodeMs: (CFAbsoluteTimeGetCurrent() - tDec0) * 1000.0
+                    decodeMs: (CFAbsoluteTimeGetCurrent() - tDec0) * 1000.0,
+                    usedBeamRescore: false
                 )
             }
 
-            _ = try decodeStep(tokenID: langTokenID)
-            let transcribeLogits = try decodeStep(tokenID: WhisperBPETokenizer.transcribeTokenID)
-            convertLogitsToFloat(transcribeLogits)
+            _ = try decodeStep(tokenID: langTokenID, position: cachePos, kCache: keyCacheArr, vCache: valueCacheArr)
+            cachePos += 1
+            let transcribeLogits = try decodeStep(tokenID: WhisperBPETokenizer.transcribeTokenID, position: cachePos, kCache: keyCacheArr, vCache: valueCacheArr)
+            cachePos += 1
+            convertLogitsToFloat(transcribeLogits, into: &logitsScratch)
             let postTranscribeNoSpeechProb = Self.softmaxProbability(at: WhisperBPETokenizer.noSpeechTokenID, logits: logitsScratch)
             let noSpeechProb = max(sotNoSpeechProb, postTranscribeNoSpeechProb)
 
@@ -1591,62 +2357,286 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
                     noSpeechProb: noSpeechProb,
                     languageConfidence: langConfidence,
                     firstTokenLogProb: 0,
+                    minTokenLogProb: 0,
                     avgLogProb: 0,
                     compressionRatio: 1.0,
                     hitLoopCutoff: false,
                     suppressionReason: String(format: "no_speech_fast_exit(%.2f)", noSpeechProb),
-                    decodeMs: (CFAbsoluteTimeGetCurrent() - tDec0) * 1000.0
+                    decodeMs: (CFAbsoluteTimeGetCurrent() - tDec0) * 1000.0,
+                    usedBeamRescore: false
                 )
             }
 
-            var stepLogits = try decodeStep(tokenID: WhisperBPETokenizer.noTimestampsTokenID)
-
-            // 6. Autoregressive greedy decode loop on ANE with vectorized suppression, log-prob tracking, and loop cutoff.
-            var generatedIDs: [Int] = []
-            var sumLogProb: Double = 0
-            var firstTokLP: Float = 0
-            var hitLoopCutoff = false
+            var stepLogits = try decodeStep(tokenID: WhisperBPETokenizer.noTimestampsTokenID, position: cachePos, kCache: keyCacheArr, vCache: valueCacheArr)
+            cachePos += 1
             let decodeCap = min(configuration.maxTokens, max(1, kvMaxLen - cachePos - 1))
 
-            for step in 0..<decodeCap {
-                convertLogitsToFloat(stepLogits)
+            if activeBeamSize <= 1 {
+                var generatedIDs: [Int] = []
+                var activeTrieNodes: [Int] = []
+                var sumLogProb: Double = 0
+                var firstTokLP: Float = 0
+                var minTokLP: Float = 0
+                var hitLoopCutoff = false
 
-                // Mask suppressed special tokens and all timestamp tokens (>= 50365) in text-only mode.
-                for sid in tokenizer.suppressTokens where sid < vocabSize {
-                    logitsScratch[sid] = -.greatestFiniteMagnitude
-                }
-                if step == 0 {
-                    for sid in tokenizer.beginSuppressTokens where sid < vocabSize {
-                        logitsScratch[sid] = -.greatestFiniteMagnitude
+                for step in 0..<decodeCap {
+                    convertLogitsToFloat(stepLogits, into: &logitsScratch)
+                    WhisperBeamScoring.maskLogits(&logitsScratch, tokenizer: tokenizer, isFirstStep: step == 0, vocabSize: vocabSize)
+                    let (_, rawLSE) = WhisperBeamScoring.computeMaxAndLogSumExp(logitsScratch)
+
+                    let nextTok: Int
+                    if let trieRef = activeTrie {
+                        biasedLogitsScratch = logitsScratch
+                        _ = trieRef.applyBias(
+                            to: &biasedLogitsScratch,
+                            activeNodes: activeTrieNodes,
+                            rootBias: decodingOptions.trieRootBias,
+                            continuationBias: decodingOptions.trieContinuationBias,
+                            rootMargin: decodingOptions.trieRootPlausibilityMargin,
+                            continuationMargin: decodingOptions.trieContinuationPlausibilityMargin
+                        )
+                        (nextTok, _) = Self.argmaxWithLogProb(biasedLogitsScratch)
+                    } else {
+                        (nextTok, _) = Self.argmaxWithLogProb(logitsScratch)
                     }
-                }
-                if WhisperBPETokenizer.firstTimestampTokenID < vocabSize {
-                    for tid in WhisperBPETokenizer.firstTimestampTokenID..<vocabSize {
-                        logitsScratch[tid] = -.greatestFiniteMagnitude
+                    let rawLogProb = nextTok < vocabSize && logitsScratch[nextTok].isFinite
+                        ? (logitsScratch[nextTok] - rawLSE)
+                        : -10.0
+
+                    if nextTok == WhisperBPETokenizer.eosTokenID { break }
+                    if step == 0 {
+                        firstTokLP = rawLogProb
+                        minTokLP = rawLogProb
+                    } else if rawLogProb < minTokLP {
+                        minTokLP = rawLogProb
                     }
+                    generatedIDs.append(nextTok)
+                    sumLogProb += Double(rawLogProb)
+                    if let trieRef = activeTrie {
+                        activeTrieNodes = trieRef.advance(activeNodes: activeTrieNodes, with: nextTok)
+                    }
+                    if WhisperHallucinationGuard.isRunawayTokenLoop(generatedIDs) {
+                        hitLoopCutoff = true
+                        break
+                    }
+                    if cachePos >= kvMaxLen { break }
+                    stepLogits = try decodeStep(tokenID: nextTok, position: cachePos, kCache: keyCacheArr, vCache: valueCacheArr)
+                    cachePos += 1
                 }
 
-                let (nextTok, logProb) = Self.argmaxWithLogProb(logitsScratch)
-                if nextTok == WhisperBPETokenizer.eosTokenID {
-                    break
-                }
-                if step == 0 { firstTokLP = logProb }
-                generatedIDs.append(nextTok)
-                sumLogProb += Double(logProb)
+                let decMs = (CFAbsoluteTimeGetCurrent() - tDec0) * 1000.0
+                let decodedText = tokenizer.decode(generatedIDs).trimmingCharacters(in: .whitespacesAndNewlines)
+                let avgLogProb = generatedIDs.isEmpty ? 0.0 : Float(sumLogProb / Double(generatedIDs.count))
+                let compRatio = WhisperHallucinationGuard.compressionRatio(of: decodedText)
 
-                if WhisperHallucinationGuard.isRunawayTokenLoop(generatedIDs) {
-                    hitLoopCutoff = true
-                    break
-                }
-                if cachePos >= kvMaxLen {
-                    break
-                }
-                stepLogits = try decodeStep(tokenID: nextTok)
+                let suppression = WhisperHallucinationGuard.suppressionReason(
+                    text: decodedText,
+                    noSpeechProb: noSpeechProb,
+                    avgLogProb: avgLogProb,
+                    compressionRatio: compRatio,
+                    hitLoopCutoff: hitLoopCutoff,
+                    noSpeechThreshold: configuration.noSpeechThreshold,
+                    logProbThreshold: configuration.logProbThreshold,
+                    compressionRatioThreshold: configuration.compressionRatioThreshold,
+                    languageConfidence: langConfidence,
+                    firstTokenLogProb: firstTokLP,
+                    audioDurationSeconds: durationSec
+                )
+
+                return DecodedPassOutput(
+                    rawText: decodedText,
+                    detectedLanguage: detectedLangCode,
+                    generatedTokenCount: generatedIDs.count,
+                    noSpeechProb: noSpeechProb,
+                    languageConfidence: langConfidence,
+                    firstTokenLogProb: firstTokLP,
+                    minTokenLogProb: minTokLP,
+                    avgLogProb: avgLogProb,
+                    compressionRatio: compRatio,
+                    hitLoopCutoff: hitLoopCutoff,
+                    suppressionReason: suppression,
+                    decodeMs: decMs,
+                    usedBeamRescore: false
+                )
             }
 
+            // Beam search with cloned KV cache buffers
+            var kPool: [MLMultiArray] = [keyCacheArr]
+            var vPool: [MLMultiArray] = [valueCacheArr]
+            for _ in 1..<activeBeamSize {
+                let kc = try MLMultiArray(shape: [1, NSNumber(value: kvDim), 1, NSNumber(value: kvMaxLen)], dataType: .float16)
+                let vc = try MLMultiArray(shape: [1, NSNumber(value: kvDim), 1, NSNumber(value: kvMaxLen)], dataType: .float16)
+                kPool.append(kc)
+                vPool.append(vc)
+            }
+
+            var initialRawLogits = [Float](repeating: 0, count: vocabSize)
+            convertLogitsToFloat(stepLogits, into: &initialRawLogits)
+
+            var beams: [V1BeamHypothesis] = [
+                V1BeamHypothesis(
+                    slot: 0,
+                    tokens: [],
+                    activeTrieNodes: [],
+                    biasedScore: 0.0,
+                    rawLogProbSum: 0.0,
+                    firstTokenLogProb: 0.0,
+                    minTokenLogProb: 0.0,
+                    finished: false,
+                    hitLoopCutoff: false,
+                    lastRawLogits: initialRawLogits
+                ),
+            ]
+            let expandK = activeBeamSize * 2
+            var decodePos = cachePos
+
+            for step in 0..<decodeCap {
+                var candidates: [V1BeamHypothesis] = []
+                candidates.reserveCapacity(beams.count * expandK)
+
+                for beam in beams {
+                    if beam.finished {
+                        candidates.append(beam)
+                        continue
+                    }
+                    logitsScratch = beam.lastRawLogits
+                    WhisperBeamScoring.maskLogits(&logitsScratch, tokenizer: tokenizer, isFirstStep: step == 0, vocabSize: vocabSize)
+                    let (rawMax, rawLSE) = WhisperBeamScoring.computeMaxAndLogSumExp(logitsScratch)
+
+                    let topCands: [(token: Int, logProb: Float)]
+                    if let trieRef = activeTrie {
+                        biasedLogitsScratch = logitsScratch
+                        _ = trieRef.applyBias(
+                            to: &biasedLogitsScratch,
+                            activeNodes: beam.activeTrieNodes,
+                            rootBias: decodingOptions.trieRootBias,
+                            continuationBias: decodingOptions.trieContinuationBias,
+                            rootMargin: decodingOptions.trieRootPlausibilityMargin,
+                            continuationMargin: decodingOptions.trieContinuationPlausibilityMargin
+                        )
+                        let (bMax, bLSE) = WhisperBeamScoring.computeMaxAndLogSumExp(biasedLogitsScratch)
+                        topCands = WhisperBeamScoring.topKCandidates(logits: biasedLogitsScratch, maxVal: bMax, logSumExp: bLSE, k: expandK)
+                    } else {
+                        topCands = WhisperBeamScoring.topKCandidates(logits: logitsScratch, maxVal: rawMax, logSumExp: rawLSE, k: expandK)
+                    }
+
+                    for cand in topCands {
+                        let tok = cand.token
+                        let biasedLP = cand.logProb
+                        let rawLP = tok < vocabSize && logitsScratch[tok].isFinite
+                            ? (logitsScratch[tok] - rawLSE)
+                            : -10.0
+
+                        if tok == WhisperBPETokenizer.eosTokenID {
+                            candidates.append(V1BeamHypothesis(
+                                slot: beam.slot,
+                                tokens: beam.tokens,
+                                activeTrieNodes: beam.activeTrieNodes,
+                                biasedScore: beam.biasedScore + biasedLP,
+                                rawLogProbSum: beam.rawLogProbSum,
+                                firstTokenLogProb: beam.firstTokenLogProb,
+                                minTokenLogProb: beam.minTokenLogProb,
+                                finished: true,
+                                hitLoopCutoff: beam.hitLoopCutoff,
+                                lastRawLogits: []
+                            ))
+                        } else {
+                            var newTokens = beam.tokens
+                            newTokens.append(tok)
+                            let hitLoop = WhisperHallucinationGuard.isRunawayTokenLoop(newTokens)
+                            let newFirst = (step == 0) ? rawLP : beam.firstTokenLogProb
+                            let newMin = (step == 0) ? rawLP : min(beam.minTokenLogProb, rawLP)
+                            let newNodes = activeTrie?.advance(activeNodes: beam.activeTrieNodes, with: tok) ?? []
+                            candidates.append(V1BeamHypothesis(
+                                slot: beam.slot,
+                                tokens: newTokens,
+                                activeTrieNodes: newNodes,
+                                biasedScore: beam.biasedScore + biasedLP,
+                                rawLogProbSum: beam.rawLogProbSum + Double(rawLP),
+                                firstTokenLogProb: newFirst,
+                                minTokenLogProb: newMin,
+                                finished: hitLoop,
+                                hitLoopCutoff: hitLoop,
+                                lastRawLogits: []
+                            ))
+                        }
+                    }
+                }
+
+                candidates.sort { lhs, rhs in
+                    WhisperBeamScoring.lengthNormalizedScore(
+                        score: lhs.biasedScore,
+                        tokenCount: max(1, lhs.tokens.count),
+                        lengthPenalty: decodingOptions.lengthPenalty
+                    ) > WhisperBeamScoring.lengthNormalizedScore(
+                        score: rhs.biasedScore,
+                        tokenCount: max(1, rhs.tokens.count),
+                        lengthPenalty: decodingOptions.lengthPenalty
+                    )
+                }
+
+                var survivors = Array(candidates.prefix(activeBeamSize))
+                if survivors.allSatisfy(\.finished) || decodePos >= kvMaxLen {
+                    beams = survivors
+                    break
+                }
+
+                var slotUsed = [Bool](repeating: false, count: activeBeamSize)
+                var reusedParent = [Bool](repeating: false, count: activeBeamSize)
+                var pendingCopies: [(src: Int, survivorIndex: Int)] = []
+
+                for i in 0..<survivors.count where !survivors[i].finished {
+                    let parentSlot = survivors[i].slot
+                    if !reusedParent[parentSlot] {
+                        reusedParent[parentSlot] = true
+                        slotUsed[parentSlot] = true
+                    } else {
+                        pendingCopies.append((src: parentSlot, survivorIndex: i))
+                    }
+                }
+
+                var freeSlots: [Int] = (0..<activeBeamSize).filter { !slotUsed[$0] }
+                for item in pendingCopies {
+                    guard let dstSlot = freeSlots.popLast() else { break }
+                    WhisperBeamScoring.copyFloat16Array(from: kPool[item.src], to: kPool[dstSlot])
+                    WhisperBeamScoring.copyFloat16Array(from: vPool[item.src], to: vPool[dstSlot])
+                    survivors[item.survivorIndex].slot = dstSlot
+                    slotUsed[dstSlot] = true
+                }
+
+                for i in 0..<survivors.count where !survivors[i].finished {
+                    let lastTok = survivors[i].tokens[survivors[i].tokens.count - 1]
+                    let logitsArr = try decodeStep(
+                        tokenID: lastTok,
+                        position: decodePos,
+                        kCache: kPool[survivors[i].slot],
+                        vCache: vPool[survivors[i].slot]
+                    )
+                    var snap = [Float](repeating: 0, count: vocabSize)
+                    convertLogitsToFloat(logitsArr, into: &snap)
+                    survivors[i].lastRawLogits = snap
+                }
+                decodePos += 1
+                beams = survivors
+            }
+
+            let finishedClean = beams.filter { $0.finished && !$0.hitLoopCutoff }
+            let pool = finishedClean.isEmpty ? beams : finishedClean
+            let winner = pool.max { lhs, rhs in
+                WhisperBeamScoring.lengthNormalizedScore(
+                    score: lhs.biasedScore,
+                    tokenCount: max(1, lhs.tokens.count),
+                    lengthPenalty: decodingOptions.lengthPenalty
+                ) < WhisperBeamScoring.lengthNormalizedScore(
+                    score: rhs.biasedScore,
+                    tokenCount: max(1, rhs.tokens.count),
+                    lengthPenalty: decodingOptions.lengthPenalty
+                )
+            } ?? beams[0]
+
             let decMs = (CFAbsoluteTimeGetCurrent() - tDec0) * 1000.0
-            let decodedText = tokenizer.decode(generatedIDs).trimmingCharacters(in: .whitespacesAndNewlines)
-            let avgLogProb = generatedIDs.isEmpty ? 0.0 : Float(sumLogProb / Double(generatedIDs.count))
+            let decodedText = tokenizer.decode(winner.tokens).trimmingCharacters(in: .whitespacesAndNewlines)
+            let avgLogProb = winner.tokens.isEmpty ? 0.0 : Float(winner.rawLogProbSum / Double(winner.tokens.count))
             let compRatio = WhisperHallucinationGuard.compressionRatio(of: decodedText)
 
             let suppression = WhisperHallucinationGuard.suppressionReason(
@@ -1654,31 +2644,58 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
                 noSpeechProb: noSpeechProb,
                 avgLogProb: avgLogProb,
                 compressionRatio: compRatio,
-                hitLoopCutoff: hitLoopCutoff,
+                hitLoopCutoff: winner.hitLoopCutoff,
                 noSpeechThreshold: configuration.noSpeechThreshold,
                 logProbThreshold: configuration.logProbThreshold,
                 compressionRatioThreshold: configuration.compressionRatioThreshold,
                 languageConfidence: langConfidence,
-                firstTokenLogProb: firstTokLP,
+                firstTokenLogProb: winner.firstTokenLogProb,
                 audioDurationSeconds: durationSec
             )
 
             return DecodedPassOutput(
                 rawText: decodedText,
                 detectedLanguage: detectedLangCode,
-                generatedTokenCount: generatedIDs.count,
+                generatedTokenCount: winner.tokens.count,
                 noSpeechProb: noSpeechProb,
                 languageConfidence: langConfidence,
-                firstTokenLogProb: firstTokLP,
+                firstTokenLogProb: winner.firstTokenLogProb,
+                minTokenLogProb: winner.minTokenLogProb,
                 avgLogProb: avgLogProb,
                 compressionRatio: compRatio,
-                hitLoopCutoff: hitLoopCutoff,
+                hitLoopCutoff: winner.hitLoopCutoff,
                 suppressionReason: suppression,
-                decodeMs: decMs
+                decodeMs: decMs,
+                usedBeamRescore: true
             )
         }
 
-        let finalPass = try runDecoderPass()
+        let finalPass: DecodedPassOutput
+        if decodingOptions.beamSize > 1, let confThreshold = decodingOptions.confidenceBeamThreshold {
+            let greedyPass = try runDecoderPass(activeBeamSize: 1)
+            if greedyPass.suppressionReason == nil && greedyPass.generatedTokenCount > 0 && greedyPass.minTokenLogProb < confThreshold {
+                let beamPass = try runDecoderPass(activeBeamSize: decodingOptions.beamSize)
+                finalPass = DecodedPassOutput(
+                    rawText: beamPass.rawText,
+                    detectedLanguage: beamPass.detectedLanguage,
+                    generatedTokenCount: beamPass.generatedTokenCount,
+                    noSpeechProb: beamPass.noSpeechProb,
+                    languageConfidence: beamPass.languageConfidence,
+                    firstTokenLogProb: beamPass.firstTokenLogProb,
+                    minTokenLogProb: beamPass.minTokenLogProb,
+                    avgLogProb: beamPass.avgLogProb,
+                    compressionRatio: beamPass.compressionRatio,
+                    hitLoopCutoff: beamPass.hitLoopCutoff,
+                    suppressionReason: beamPass.suppressionReason,
+                    decodeMs: greedyPass.decodeMs + beamPass.decodeMs,
+                    usedBeamRescore: true
+                )
+            } else {
+                finalPass = greedyPass
+            }
+        } else {
+            finalPass = try runDecoderPass(activeBeamSize: decodingOptions.beamSize)
+        }
 
         return WhisperANETranscriptionResult(
             text: finalPass.suppressionReason == nil ? finalPass.rawText : "",
@@ -1693,10 +2710,12 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
             noSpeechProb: finalPass.noSpeechProb,
             languageConfidence: finalPass.languageConfidence,
             firstTokenLogProb: finalPass.firstTokenLogProb,
+            minTokenLogProb: finalPass.minTokenLogProb,
             avgLogProb: finalPass.avgLogProb,
             compressionRatio: finalPass.compressionRatio,
             suppressedAsSilenceOrHallucination: finalPass.suppressionReason != nil,
-            suppressionReason: finalPass.suppressionReason
+            suppressionReason: finalPass.suppressionReason,
+            usedBeamRescore: finalPass.usedBeamRescore
         )
     }
 
@@ -2001,9 +3020,10 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
         vad.currentNoiseFloorEstimate
     }
 
-    /// Transcribes raw 16 kHz mono Float32 samples directly on ANE (`0% GPU`, context-free).
+    /// Transcribes raw 16 kHz mono Float32 samples directly on ANE (`0% GPU`).
     public func transcribe(
-        samples: [Float]
+        samples: [Float],
+        decodingOptions: WhisperDecodingOptions = .default
     ) async throws -> WhisperANETranscriptionResult {
         guard !samples.isEmpty else {
             throw WhisperCoreMLANEError.emptyAudio
@@ -2011,18 +3031,19 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
         let engine = try await waitForLoadedEngine()
         let cfg = self.configuration
         return try await Task.detached(priority: .userInitiated) {
-            try engine.transcribe(samples: samples, configuration: cfg)
+            try engine.transcribe(samples: samples, configuration: cfg, decodingOptions: decodingOptions)
         }.value
     }
 
-    /// Transcribes a 16 kHz mono Int16 RIFF/WAVE file or buffer directly on ANE (`0% GPU`, context-free).
+    /// Transcribes a 16 kHz mono Int16 RIFF/WAVE file or buffer directly on ANE (`0% GPU`).
     public func transcribe(
-        wavData: Data
+        wavData: Data,
+        decodingOptions: WhisperDecodingOptions = .default
     ) async throws -> WhisperANETranscriptionResult {
         guard let samples = WhisperMelSpectrogramExtractor.decodePCM16WAVToMono16k(wavData) else {
             throw WhisperCoreMLANEError.invalidWAVData
         }
-        return try await transcribe(samples: samples)
+        return try await transcribe(samples: samples, decodingOptions: decodingOptions)
     }
 
     public func transcribeOfflineWAV(url: URL, contextualVocabulary: [String]) async throws -> String {

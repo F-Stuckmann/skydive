@@ -118,6 +118,62 @@ public enum EvalMetricsMath {
         let idx = Int((Double(sorted.count - 1) * min(max(p, 0), 1)).rounded())
         return sorted[idx]
     }
+
+    /// Computes normalized Word Error Rate (Levenshtein edit distance over normalized words / reference count).
+    public static func wordErrorRate(predicted: String, expected: String) -> Double {
+        let predWords = TranscriptConsensusAnalyzer.normalizeForComparison(predicted, mode: .normalizedWords)
+            .split(separator: " ")
+            .map(String.init)
+        let expWords = TranscriptConsensusAnalyzer.normalizeForComparison(expected, mode: .normalizedWords)
+            .split(separator: " ")
+            .map(String.init)
+
+        if expWords.isEmpty && predWords.isEmpty { return 0.0 }
+        if expWords.isEmpty { return 1.0 }
+        if predWords.isEmpty { return 1.0 }
+
+        let m = expWords.count
+        let n = predWords.count
+        var prev = Array(0...n)
+        var curr = [Int](repeating: 0, count: n + 1)
+
+        for i in 1...m {
+            curr[0] = i
+            let eWord = expWords[i - 1]
+            for j in 1...n {
+                let cost = (eWord == predWords[j - 1]) ? 0 : 1
+                curr[j] = min(
+                    prev[j] + 1,      // deletion
+                    curr[j - 1] + 1,  // insertion
+                    prev[j - 1] + cost // substitution
+                )
+            }
+            swap(&prev, &curr)
+        }
+        return Double(prev[n]) / Double(m)
+    }
+
+    /// Checks whole-word normalized phrase recall for each target term inside `predicted`.
+    public static func termRecall(
+        predicted: String,
+        targetTerms: [String]
+    ) -> (matched: Int, total: Int, rate: Double) {
+        let normalizedTerms = targetTerms
+            .map { TranscriptConsensusAnalyzer.normalizeForComparison($0, mode: .normalizedWords) }
+            .filter { !$0.isEmpty }
+        guard !normalizedTerms.isEmpty else {
+            return (matched: 0, total: 0, rate: 1.0)
+        }
+        let normPred = TranscriptConsensusAnalyzer.normalizeForComparison(predicted, mode: .normalizedWords)
+        let paddedPred = " \(normPred) "
+        var matched = 0
+        for term in normalizedTerms {
+            if paddedPred.contains(" \(term) ") {
+                matched += 1
+            }
+        }
+        return (matched: matched, total: normalizedTerms.count, rate: Double(matched) / Double(normalizedTerms.count))
+    }
 }
 
 /// Evaluates `StochasticSpeechRefiner` strictly in isolation from FSM/OS actuators.

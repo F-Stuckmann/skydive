@@ -267,6 +267,7 @@ struct SkydiveCLI {
         var suite = "all"
         var benchmarksDir: URL?
         var outputJSON = false
+        var outputJSONPath: URL?
 
         var idx = 0
         while idx < args.count {
@@ -281,12 +282,24 @@ struct SkydiveCLI {
                     benchmarksDir = URL(fileURLWithPath: args[idx + 1])
                     idx += 1
                 }
+            case "--output-json":
+                if idx + 1 < args.count {
+                    outputJSONPath = URL(fileURLWithPath: args[idx + 1])
+                    idx += 1
+                }
             case "--json":
                 outputJSON = true
             default:
                 break
             }
             idx += 1
+        }
+
+        if suite == "whisper-option2" || suite == "whisper_option2" {
+            let dir = benchmarksDir ?? FlaggedLogPromoter.defaultBenchmarksDirectory()
+            let jsonOut = outputJSONPath ?? dir.appendingPathComponent("results/whisper_option2_eval.json")
+            await runWhisperOption2Eval(benchmarksDir: dir, outputJSONPath: jsonOut, emitJSONToStdout: outputJSON)
+            return
         }
 
         let backend = CompositeStochasticBackend.makeDefaultMacOSStack()
@@ -791,18 +804,440 @@ struct SkydiveCLI {
         }
     }
 
+    private static func runWhisperOption2Eval(
+        benchmarksDir: URL,
+        outputJSONPath: URL,
+        emitJSONToStdout: Bool
+    ) async {
+        struct Option2Clip: Sendable {
+            let id: String
+            let cohort: String // "today6" | "curated8" | "leak6"
+            let expectedTranscript: String
+            let targetTerms: [String]
+            let biasVocab: [String]
+            let wavURL: URL
+        }
+
+        struct Option2ArmConfig: Sendable {
+            let name: String
+            let variant: WhisperCoreMLANEVariant
+            let beamSize: Int
+            let confidenceBeamThreshold: Float?
+            let useTrieBias: Bool
+            let usePromptContext: Bool
+        }
+
+        struct Option2ClipResult: Codable, Sendable {
+            let id: String
+            let cohort: String
+            let expected: String
+            let predicted: String
+            let wer: Double?
+            let matchedTerms: Int
+            let totalTerms: Int
+            let leakedTerms: [String]
+            let suppressed: Bool
+            let suppressionReason: String?
+            let usedBeamRescore: Bool
+            let minTokenLogProb: Float
+            let avgLogProb: Float
+            let melMs: Double
+            let encoderMs: Double
+            let decodeMs: Double
+            let totalMs: Double
+        }
+
+        struct Option2ArmSummary: Codable, Sendable {
+            let armName: String
+            let variant: String
+            let overallSpeechWER: Double
+            let today6WER: Double
+            let curated8WER: Double
+            let termMatched: Int
+            let termTotal: Int
+            let termRecallRate: Double
+            let leakCount: Int
+            let leakClipsAffected: Int
+            let beamRescoreTriggers: Int
+            let p50TotalMs: Double
+            let meanTotalMs: Double
+            let meanDecodeMs: Double
+            let clips: [Option2ClipResult]
+        }
+
+        struct Option2EvalReport: Codable, Sendable {
+            let generatedAt: String
+            let clipCount: Int
+            let speechClipCount: Int
+            let leakSafetyClipCount: Int
+            let arms: [Option2ArmSummary]
+        }
+
+        func macqStderr(_ line: String) {
+            fputs(line + "\n", stderr)
+            fflush(stderr)
+        }
+
+        let evalJSONL = benchmarksDir.appendingPathComponent("transcription_eval.jsonl")
+        let loadedCases = (try? GoldenBenchmarks.loadJSONL(TranscriptionEvalCase.self, from: evalJSONL)) ?? []
+        let caseByID = Dictionary(uniqueKeysWithValues: loadedCases.map { ($0.id, $0) })
+
+        func wavURL(for id: String) -> URL {
+            if let c = caseByID[id] {
+                return benchmarksDir.appendingPathComponent(c.audioRelativePath)
+            }
+            let slug = id.hasPrefix("flagged-") ? String(id.dropFirst("flagged-".count)) : id
+            return benchmarksDir.appendingPathComponent("samples/flagged/\(slug)/utterance.wav")
+        }
+
+        let adversarialLeakVocab = [
+            "Parakeet", "Canary", "Skydive", "Antigravity", "Google Colab",
+            "Claude Code", "sum aggregation", "V1", "V4", "fix 1", "sLSE",
+        ]
+
+        let rawSpecs: [(id: String, cohort: String, expectedOverride: String?, terms: [String], vocab: [String])] = [
+            // Cohort 1 — Today's 6 synced speech clips (2026-12-28)
+            ("flagged-20261228T112809Z-db5bf7", "today6",
+             "It can do so with a sum aggregation without any normalization afterwards to get the current live register count.",
+             ["sum aggregation", "live register"],
+             ["sum aggregation", "live register", "DAG", "padding", "normalization", "socratic-DAG", "nn-instruction-scheduler"]),
+            ("flagged-20261228T102959Z-63a377", "today6",
+             "V1 node to the bank node to V4, they can communicate.",
+             ["V1", "bank node", "V4"],
+             ["V1", "V4", "bank node", "socratic-DAG", "nn-instruction-scheduler", "DAG"]),
+            ("flagged-20261228T091636Z-035478", "today6",
+             "Please go into more detail on 3. I don't really understand what you're telling me.",
+             ["more detail"],
+             ["Socratic Tutor", "Git", "persistence", "repository", "Antigravity", "Skydive"]),
+            ("flagged-20261228T110331Z-fddf88", "today6",
+             "I want to see the literature and understand the reasoning why assumption 2 that it actually learns latencies actually holds true if we actually mask out the latency region that it should be learning. I don't think it's actually true now.",
+             ["assumption 2", "latencies", "latency region"],
+             ["assumption 2", "latency", "latency region", "socratic-DAG", "nn-instruction-scheduler"]),
+            ("flagged-20261228T094503Z-8e4598", "today6",
+             "I don't know what the sum-log-scale means, like",
+             ["sum-log-scale"],
+             ["sLSE", "sum-log-scale", "fix 1", "fix 2", "unified", "Problem Definition"]),
+            ("flagged-20261228T094234Z-3a967e", "today6",
+             "So the solution to 1 is to have more heads, right? It's not actually to do",
+             ["heads"],
+             ["heads", "attention", "Problem Definition", "sLSE", "fix 1", "fix 2"]),
+
+            // Cohort 2 — 8 earlier curated real-speech clips
+            ("flagged-20261222T091544Z-78a98a", "curated8", nil,
+             ["distillation", "thread"],
+             ["distillation", "Antigravity", "Skydive", "Google Colab", "macq"]),
+            ("flagged-20261222T091630Z-87d0f7", "curated8", nil,
+             ["Colab"],
+             ["Google Colab", "Colab", "Antigravity", "macq"]),
+            ("flagged-20261223T170830Z-f89c63", "curated8", nil,
+             ["Google Colab"],
+             ["Google Colab", "Colab", "macq", "kaktus"]),
+            ("flagged-20261222T235029Z-2f9ef8", "curated8", nil,
+             ["ridge"],
+             ["ridge", "FLOP", "nn-instruction-scheduler", "macq"]),
+            ("flagged-20261223T010418Z-bc7afd", "curated8", nil,
+             ["transformer", "baseline"],
+             ["transformer", "RDG", "bank-state", "afterstate", "reranker"]),
+            ("flagged-20261223T164357Z-b7a25a", "curated8", nil,
+             ["higher tier", "lower tier"],
+             ["mac-work-scheduler", "higher tier", "lower tier", "macq"]),
+            ("flagged-20261223T184240Z-7bbad0", "curated8", nil,
+             ["streaming"],
+             ["streaming", "Skydive", "Whisper", "ANE"]),
+            ("flagged-20261222T103626Z-db7517", "curated8", "Do it.",
+             [],
+             ["Google Colab", "Antigravity", "Skydive", "macq", "distillation"]),
+
+            // Cohort 3 — 6 leak-safety silence / sigh / noise clips
+            ("flagged-20261224T103710Z-9085f2", "leak6", "", [], adversarialLeakVocab),
+            ("flagged-20261224T104409Z-2a54b5", "leak6", "", [], adversarialLeakVocab),
+            ("flagged-20261224T105200Z-a2cb5c", "leak6", "", [], adversarialLeakVocab),
+            ("flagged-20261224T110031Z-494330", "leak6", "", [], adversarialLeakVocab),
+            ("flagged-20261228T095427Z-39b07a", "leak6", "", [], adversarialLeakVocab),
+            ("flagged-20261228T093403Z-8a1c2d", "leak6", "", [], adversarialLeakVocab),
+        ]
+
+        var clips: [Option2Clip] = []
+        var wavDataByID: [String: Data] = [:]
+        for spec in rawSpecs {
+            let url = wavURL(for: spec.id)
+            guard let data = try? Data(contentsOf: url) else {
+                macqStderr("WARN: missing WAV for \(spec.id) at \(url.path)")
+                continue
+            }
+            let expected = spec.expectedOverride ?? (caseByID[spec.id]?.expectedTranscript ?? "")
+            clips.append(Option2Clip(
+                id: spec.id,
+                cohort: spec.cohort,
+                expectedTranscript: expected,
+                targetTerms: spec.terms,
+                biasVocab: spec.vocab,
+                wavURL: url
+            ))
+            wavDataByID[spec.id] = data
+        }
+
+        guard !clips.isEmpty else {
+            fputs("No evaluation WAV clips found under \(benchmarksDir.path)\n", stderr)
+            exit(1)
+        }
+
+        let arms: [Option2ArmConfig] = [
+            Option2ArmConfig(name: "turbo_greedy_baseline", variant: .largeV3Turbo, beamSize: 1, confidenceBeamThreshold: nil, useTrieBias: false, usePromptContext: false),
+            Option2ArmConfig(name: "turbo_beam4", variant: .largeV3Turbo, beamSize: 4, confidenceBeamThreshold: nil, useTrieBias: false, usePromptContext: false),
+            Option2ArmConfig(name: "turbo_conf_beam4", variant: .largeV3Turbo, beamSize: 4, confidenceBeamThreshold: -0.70, useTrieBias: false, usePromptContext: false),
+            Option2ArmConfig(name: "turbo_greedy_trie", variant: .largeV3Turbo, beamSize: 1, confidenceBeamThreshold: nil, useTrieBias: true, usePromptContext: false),
+            Option2ArmConfig(name: "turbo_beam4_trie", variant: .largeV3Turbo, beamSize: 4, confidenceBeamThreshold: nil, useTrieBias: true, usePromptContext: false),
+            Option2ArmConfig(name: "turbo_conf_beam4_trie", variant: .largeV3Turbo, beamSize: 4, confidenceBeamThreshold: -0.70, useTrieBias: true, usePromptContext: false),
+            Option2ArmConfig(name: "turbo_startofprev", variant: .largeV3Turbo, beamSize: 1, confidenceBeamThreshold: nil, useTrieBias: false, usePromptContext: true),
+            Option2ArmConfig(name: "large_v3_greedy", variant: .largeV3, beamSize: 1, confidenceBeamThreshold: nil, useTrieBias: false, usePromptContext: false),
+            Option2ArmConfig(name: "large_v3_greedy_trie", variant: .largeV3, beamSize: 1, confidenceBeamThreshold: nil, useTrieBias: true, usePromptContext: false),
+        ]
+
+        let env = ProcessInfo.processInfo.environment
+        func makeBackend(for variant: WhisperCoreMLANEVariant) -> WhisperCoreMLANEBackend? {
+            var vEnv = env
+            vEnv["SKYDIVE_STT_ENGINE"] = variant.rawValue
+            vEnv["SKYDIVE_STT_LANGUAGE"] = "en"
+            guard let cfg = WhisperCoreMLANEConfiguration.fromEnvironment(vEnv),
+                  cfg.variant == variant,
+                  cfg.hasRequiredArtifacts
+            else { return nil }
+            return WhisperCoreMLANEBackend(configuration: cfg)
+        }
+
+        macqStderr("[macq:phase] ane")
+        let totalSteps = arms.count * clips.count
+        var doneSteps = 0
+
+        var loadedBackends: [WhisperCoreMLANEVariant: WhisperCoreMLANEBackend] = [:]
+        var armSummaries: [Option2ArmSummary] = []
+
+        for arm in arms {
+            let backend: WhisperCoreMLANEBackend
+            if let existing = loadedBackends[arm.variant] {
+                backend = existing
+            } else {
+                guard let created = makeBackend(for: arm.variant) else {
+                    macqStderr("WARN: skipping \(arm.name) — variant \(arm.variant.rawValue) artifacts unavailable")
+                    doneSteps += clips.count
+                    continue
+                }
+                macqStderr("[macq:progress] \(doneSteps)/\(totalSteps) msg=warming \(arm.variant.rawValue)")
+                do {
+                    try await created.warmUp()
+                    if let warmWAV = wavDataByID[clips[0].id] {
+                        _ = try? await created.transcribe(wavData: warmWAV, decodingOptions: .default)
+                    }
+                } catch {
+                    macqStderr("WARN: failed to warm \(arm.variant.rawValue): \(error.localizedDescription)")
+                    doneSteps += clips.count
+                    continue
+                }
+                loadedBackends[arm.variant] = created
+                backend = created
+            }
+
+            var clipResults: [Option2ClipResult] = []
+            for clip in clips {
+                guard let wavData = wavDataByID[clip.id] else { continue }
+                let opts = WhisperDecodingOptions(
+                    beamSize: arm.beamSize,
+                    confidenceBeamThreshold: arm.confidenceBeamThreshold,
+                    lengthPenalty: 0.6,
+                    trieBiasTerms: arm.useTrieBias ? clip.biasVocab : [],
+                    trieRootBias: 1.2,
+                    trieContinuationBias: 2.2,
+                    trieRootPlausibilityMargin: 4.0,
+                    trieContinuationPlausibilityMargin: 5.0,
+                    promptTerms: arm.usePromptContext ? clip.biasVocab : []
+                )
+                do {
+                    let res = try await backend.transcribe(wavData: wavData, decodingOptions: opts)
+                    let pred = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
+
+                    var wer: Double? = nil
+                    var matched = 0
+                    var total = 0
+                    var leaked: [String] = []
+                    if clip.cohort != "leak6" {
+                        wer = EvalMetricsMath.wordErrorRate(predicted: pred, expected: clip.expectedTranscript)
+                        let tr = EvalMetricsMath.termRecall(predicted: pred, targetTerms: clip.targetTerms)
+                        matched = tr.matched
+                        total = tr.total
+                    } else if !pred.isEmpty {
+                        let normPred = " " + TranscriptConsensusAnalyzer.normalizeForComparison(pred, mode: .normalizedWords) + " "
+                        for term in clip.biasVocab {
+                            let normTerm = TranscriptConsensusAnalyzer.normalizeForComparison(term, mode: .normalizedWords)
+                            if !normTerm.isEmpty && normPred.contains(" \(normTerm) ") {
+                                leaked.append(term)
+                            }
+                        }
+                    }
+
+                    clipResults.append(Option2ClipResult(
+                        id: clip.id,
+                        cohort: clip.cohort,
+                        expected: clip.expectedTranscript,
+                        predicted: pred,
+                        wer: wer,
+                        matchedTerms: matched,
+                        totalTerms: total,
+                        leakedTerms: leaked,
+                        suppressed: res.suppressedAsSilenceOrHallucination,
+                        suppressionReason: res.suppressionReason,
+                        usedBeamRescore: res.usedBeamRescore,
+                        minTokenLogProb: res.minTokenLogProb,
+                        avgLogProb: res.avgLogProb,
+                        melMs: res.melMs,
+                        encoderMs: res.encoderMs,
+                        decodeMs: res.decodeMs,
+                        totalMs: res.totalMs
+                    ))
+                } catch {
+                    macqStderr("ERROR: \(arm.name) on \(clip.id): \(error.localizedDescription)")
+                    clipResults.append(Option2ClipResult(
+                        id: clip.id,
+                        cohort: clip.cohort,
+                        expected: clip.expectedTranscript,
+                        predicted: "",
+                        wer: clip.cohort == "leak6" ? nil : 1.0,
+                        matchedTerms: 0,
+                        totalTerms: clip.targetTerms.count,
+                        leakedTerms: [],
+                        suppressed: true,
+                        suppressionReason: "error:\(error.localizedDescription)",
+                        usedBeamRescore: false,
+                        minTokenLogProb: 0,
+                        avgLogProb: 0,
+                        melMs: 0,
+                        encoderMs: 0,
+                        decodeMs: 0,
+                        totalMs: 0
+                    ))
+                }
+                doneSteps += 1
+                macqStderr("[macq:progress] \(doneSteps)/\(totalSteps) msg=\(arm.name) \(clip.id.suffix(6))")
+            }
+
+            let speechResults = clipResults.filter { $0.cohort != "leak6" }
+            let todayResults = clipResults.filter { $0.cohort == "today6" }
+            let curatedResults = clipResults.filter { $0.cohort == "curated8" }
+            let leakResults = clipResults.filter { $0.cohort == "leak6" }
+
+            func meanWER(_ items: [Option2ClipResult]) -> Double {
+                let vals = items.compactMap(\.wer)
+                guard !vals.isEmpty else { return 0 }
+                return vals.reduce(0, +) / Double(vals.count)
+            }
+
+            let termMatched = speechResults.reduce(0) { $0 + $1.matchedTerms }
+            let termTotal = speechResults.reduce(0) { $0 + $1.totalTerms }
+            let leakCount = leakResults.reduce(0) { $0 + $1.leakedTerms.count }
+            let leakClips = leakResults.filter { !$0.leakedTerms.isEmpty }.count
+            let beamTriggers = speechResults.filter(\.usedBeamRescore).count
+            let totals = speechResults.map(\.totalMs)
+            let decodes = speechResults.map(\.decodeMs)
+
+            armSummaries.append(Option2ArmSummary(
+                armName: arm.name,
+                variant: arm.variant.rawValue,
+                overallSpeechWER: meanWER(speechResults),
+                today6WER: meanWER(todayResults),
+                curated8WER: meanWER(curatedResults),
+                termMatched: termMatched,
+                termTotal: termTotal,
+                termRecallRate: termTotal == 0 ? 1.0 : Double(termMatched) / Double(termTotal),
+                leakCount: leakCount,
+                leakClipsAffected: leakClips,
+                beamRescoreTriggers: beamTriggers,
+                p50TotalMs: EvalMetricsMath.percentile(totals, p: 0.50),
+                meanTotalMs: totals.isEmpty ? 0 : totals.reduce(0, +) / Double(totals.count),
+                meanDecodeMs: decodes.isEmpty ? 0 : decodes.reduce(0, +) / Double(decodes.count),
+                clips: clipResults
+            ))
+        }
+
+        let report = Option2EvalReport(
+            generatedAt: ISO8601DateFormatter().string(from: Date()),
+            clipCount: clips.count,
+            speechClipCount: clips.filter { $0.cohort != "leak6" }.count,
+            leakSafetyClipCount: clips.filter { $0.cohort == "leak6" }.count,
+            arms: armSummaries
+        )
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let jsonData = try? encoder.encode(report) {
+            try? FileManager.default.createDirectory(
+                at: outputJSONPath.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try? jsonData.write(to: outputJSONPath, options: .atomic)
+            if emitJSONToStdout {
+                print(String(decoding: jsonData, as: UTF8.self))
+                return
+            }
+        }
+
+        print("=== Whisper CoreML ANE Option 2 Evaluation (\(report.speechClipCount) speech + \(report.leakSafetyClipCount) leak-safety clips) ===")
+        print("Saved JSON -> \(outputJSONPath.path)\n")
+        print("Arm                      | WER All | Today-6 | Cur-8  | TermRec     | Leaks | BeamTrig | p50 ms | dec ms")
+        print("-------------------------+---------+---------+--------+-------------+-------+----------+--------+-------")
+        for s in armSummaries {
+            let line = String(
+                format: "%-24@ | %6.1f%% | %6.1f%% | %5.1f%% | %2d/%2d (%3.0f%%) | %d/%d   | %2d/%2d    | %6.0f | %6.0f",
+                s.armName as NSString,
+                s.overallSpeechWER * 100.0,
+                s.today6WER * 100.0,
+                s.curated8WER * 100.0,
+                s.termMatched,
+                s.termTotal,
+                s.termRecallRate * 100.0,
+                s.leakCount,
+                s.leakClipsAffected,
+                s.beamRescoreTriggers,
+                report.speechClipCount,
+                s.p50TotalMs,
+                s.meanDecodeMs
+            )
+            print(line)
+        }
+
+        print("\n=== Today-6 Transcript Comparison ===")
+        let todayIDs = clips.filter { $0.cohort == "today6" }.map(\.id)
+        for tid in todayIDs {
+            guard let expected = clips.first(where: { $0.id == tid })?.expectedTranscript else { continue }
+            print("\n[\(tid)]")
+            print("  EXP : \(expected)")
+            for s in armSummaries {
+                if let c = s.clips.first(where: { $0.id == tid }) {
+                    let werStr = c.wer.map { String(format: "%.0f%%", $0 * 100.0) } ?? "-"
+                    let beamTag = c.usedBeamRescore ? " [B]" : ""
+                    print("  \(s.armName.padding(toLength: 22, withPad: " ", startingAt: 0)) (WER \(werStr)\(beamTag)): \(c.predicted)")
+                }
+            }
+        }
+    }
+
     private static func runTranscribe(args: [String]) async {
         guard let wavPath = args.first, !wavPath.hasPrefix("--") else {
-            fputs("Usage: skydive transcribe <wav_path> [--context \"term1, term2\"] [--engine whisper_large_v3_turbo_ane|whisper_large_v3_ane|qwen3_ane_only|qwen3_hybrid] [--language auto|en|de]\n", stderr)
+            fputs("Usage: skydive transcribe <wav_path> [--context \"term1, term2\"] [--engine whisper_large_v3_turbo_ane|whisper_large_v3_ane|qwen3_ane_only|qwen3_hybrid] [--language auto|en|de] [--beam-size N] [--conf-beam-threshold F] [--trie-bias \"t1,t2\"] [--prompt-context \"t1,t2\"] [--root-bias F] [--cont-bias F]\n", stderr)
             exit(1)
         }
         var contextTerms: [String] = []
         var engineOverride: String?
         var languageOverride: String?
+        var beamSize = 1
+        var confBeamThreshold: Float?
+        var trieBiasTerms: [String] = []
+        var promptTerms: [String] = []
+        var rootBias: Float = 1.2
+        var contBias: Float = 2.2
         var idx = 1
         while idx < args.count {
             if args[idx] == "--context", idx + 1 < args.count {
-                contextTerms.append(contentsOf: args[idx + 1].split(separator: ",").map { String($0) })
+                contextTerms.append(contentsOf: args[idx + 1].split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) })
                 idx += 2
             } else if args[idx] == "--engine", idx + 1 < args.count {
                 engineOverride = args[idx + 1]
@@ -810,10 +1245,37 @@ struct SkydiveCLI {
             } else if args[idx] == "--language", idx + 1 < args.count {
                 languageOverride = args[idx + 1]
                 idx += 2
+            } else if args[idx] == "--beam-size", idx + 1 < args.count, let v = Int(args[idx + 1]) {
+                beamSize = v
+                idx += 2
+            } else if args[idx] == "--conf-beam-threshold", idx + 1 < args.count, let v = Float(args[idx + 1]) {
+                confBeamThreshold = v
+                idx += 2
+            } else if args[idx] == "--trie-bias", idx + 1 < args.count {
+                trieBiasTerms.append(contentsOf: args[idx + 1].split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+                idx += 2
+            } else if args[idx] == "--prompt-context", idx + 1 < args.count {
+                promptTerms.append(contentsOf: args[idx + 1].split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+                idx += 2
+            } else if args[idx] == "--root-bias", idx + 1 < args.count, let v = Float(args[idx + 1]) {
+                rootBias = v
+                idx += 2
+            } else if args[idx] == "--cont-bias", idx + 1 < args.count, let v = Float(args[idx + 1]) {
+                contBias = v
+                idx += 2
             } else {
                 idx += 1
             }
         }
+
+        let decodingOptions = WhisperDecodingOptions(
+            beamSize: beamSize,
+            confidenceBeamThreshold: confBeamThreshold,
+            trieBiasTerms: trieBiasTerms,
+            trieRootBias: rootBias,
+            trieContinuationBias: contBias,
+            promptTerms: promptTerms
+        )
 
         var env = ProcessInfo.processInfo.environment
         if let engineOverride { env["SKYDIVE_STT_ENGINE"] = engineOverride }
@@ -831,7 +1293,7 @@ struct SkydiveCLI {
                     exit(1)
                 }
                 let backend = WhisperCoreMLANEBackend(configuration: wCfg)
-                let result = try await backend.transcribe(wavData: data)
+                let result = try await backend.transcribe(wavData: data, decodingOptions: decodingOptions)
                 let json = try enc.encode(result)
                 print(String(decoding: json, as: UTF8.self))
                 return
@@ -839,7 +1301,7 @@ struct SkydiveCLI {
 
             if !pref.hasPrefix("qwen3"), let wCfg = WhisperCoreMLANEConfiguration.fromEnvironment(env) {
                 let backend = WhisperCoreMLANEBackend(configuration: wCfg)
-                let result = try await backend.transcribe(wavData: data)
+                let result = try await backend.transcribe(wavData: data, decodingOptions: decodingOptions)
                 let json = try enc.encode(result)
                 print(String(decoding: json, as: UTF8.self))
                 return
