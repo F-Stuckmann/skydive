@@ -52,6 +52,7 @@ fi
 
 echo "Packaging ${APP_BUNDLE}..."
 mkdir -p "${MACOS_DIR}"
+rm -f "${MACOS_DIR}/skydive-app"
 cp -f "${BIN_PATH}" "${MACOS_DIR}/skydive-app"
 chmod +x "${MACOS_DIR}/skydive-app"
 
