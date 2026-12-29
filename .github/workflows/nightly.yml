@@ -41,6 +41,7 @@ jobs:
         with:
           tag_name: nightly
           name: Skydive Head (Nightly)
+          body: "Automated Head (Nightly) build for commit ${{ github.sha }}."
           prerelease: true
           make_latest: false
           generate_release_notes: false

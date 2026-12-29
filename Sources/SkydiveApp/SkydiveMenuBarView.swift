@@ -1168,25 +1168,19 @@ public struct SkydiveMenuBarView: View {
     }
 
     private var updatesAndModelsSection: some View {
-        let shouldExpand = showUpdatesAndModels
+        let shouldExpandModels = showUpdatesAndModels
             || viewModel.hasMissingDefaultModels
-            || viewModel.hasAvailableUpdate
-            || viewModel.isCheckingOrUpdating
             || viewModel.isDownloadingModels
-            || viewModel.updateProgress.phase == .failed
         let missingCount = viewModel.modelStatuses.filter { !$0.isInstalled }.count
 
         return VStack(alignment: .leading, spacing: 8) {
-            Button {
-                withAnimation(.easeInOut(duration: 0.15)) {
-                    showUpdatesAndModels.toggle()
-                }
-            } label: {
+            // Always-visible App Update block with Releases / Head (Nightly) toggle
+            VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
-                    Image(systemName: viewModel.hasAvailableUpdate ? "arrow.down.circle.fill" : "shippingbox")
+                    Image(systemName: viewModel.hasAvailableUpdate ? "arrow.down.circle.fill" : "arrow.triangle.2.circlepath.circle")
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(viewModel.hasAvailableUpdate || missingCount > 0 ? Color.accentColor : Color.secondary)
-                    Text("Updates & Default Models")
+                        .foregroundStyle(viewModel.hasAvailableUpdate ? Color.accentColor : Color.secondary)
+                    Text("App Update")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.primary)
                     Spacer()
@@ -1197,7 +1191,88 @@ public struct SkydiveMenuBarView: View {
                             .padding(.vertical, 1)
                             .background(Color.accentColor.opacity(0.16), in: Capsule())
                             .foregroundStyle(Color.accentColor)
-                    } else if missingCount > 0 {
+                    } else {
+                        Text(viewModel.appVersionDetailString)
+                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+
+                Picker(
+                    "Update Channel",
+                    selection: Binding(
+                        get: { viewModel.updateChannel },
+                        set: { newChannel in
+                            guard newChannel != viewModel.updateChannel else { return }
+                            onSelectUpdateChannel(newChannel)
+                        }
+                    )
+                ) {
+                    Text("Releases").tag(UpdateChannel.releases)
+                    Text("Head (Nightly)").tag(UpdateChannel.head)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .controlSize(.small)
+                .disabled(viewModel.isCheckingOrUpdating)
+
+                if viewModel.isCheckingOrUpdating {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            ProgressView(value: max(0.05, viewModel.updateProgress.fractionCompleted))
+                                .controlSize(.small)
+                            Button("Cancel") {
+                                onCancelUpdate()
+                            }
+                            .buttonStyle(.borderless)
+                            .font(.system(size: 9))
+                            .foregroundStyle(.secondary)
+                        }
+                        Text(viewModel.updateProgress.message)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                } else {
+                    HStack(spacing: 6) {
+                        Text(viewModel.updateProgress.message)
+                            .font(.system(size: 10))
+                            .foregroundStyle(viewModel.updateProgress.phase == .failed ? Color.red : Color.secondary)
+                            .lineLimit(2)
+                        Spacer(minLength: 4)
+                        Button {
+                            onCheckAndUpdate()
+                        } label: {
+                            Label(
+                                viewModel.hasAvailableUpdate ? "Install Update" : "Check & Update",
+                                systemImage: "arrow.down.circle"
+                            )
+                            .font(.system(size: 10, weight: .semibold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.mini)
+                        .tint(viewModel.hasAvailableUpdate ? .accentColor : .secondary)
+                    }
+                }
+            }
+            .padding(8)
+            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+
+            // Collapsible Default Local Models section
+            Button {
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    showUpdatesAndModels.toggle()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "shippingbox")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(missingCount > 0 ? Color.orange : Color.secondary)
+                    Text("Default Local Models")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    if missingCount > 0 {
                         Text("\(missingCount) missing")
                             .font(.system(size: 9, weight: .semibold))
                             .padding(.horizontal, 5)
@@ -1205,11 +1280,11 @@ public struct SkydiveMenuBarView: View {
                             .background(Color.orange.opacity(0.16), in: Capsule())
                             .foregroundStyle(Color.orange)
                     } else {
-                        Text(viewModel.appVersionDetailString)
-                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        Text("Ready")
+                            .font(.system(size: 10, weight: .medium))
                             .foregroundStyle(.secondary)
                     }
-                    Image(systemName: shouldExpand ? "chevron.up" : "chevron.down")
+                    Image(systemName: shouldExpandModels ? "chevron.up" : "chevron.down")
                         .font(.system(size: 9, weight: .semibold))
                         .foregroundStyle(.secondary)
                 }
@@ -1217,164 +1292,86 @@ public struct SkydiveMenuBarView: View {
             }
             .buttonStyle(.plain)
 
-            if shouldExpand {
-                VStack(alignment: .leading, spacing: 8) {
-                    // Simplified App Update Row
-                    VStack(alignment: .leading, spacing: 6) {
+            if shouldExpandModels {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Spacer()
+                        Button("Open Folder") {
+                            onOpenModelsFolder()
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.system(size: 10, weight: .medium))
+                    }
+
+                    ForEach(viewModel.modelStatuses) { item in
                         HStack(spacing: 6) {
-                            Text("App Update")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Text(viewModel.appVersionDetailString)
-                                .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                                .foregroundStyle(.tertiary)
-                        }
-
-                        Picker(
-                            "Update Channel",
-                            selection: Binding(
-                                get: { viewModel.updateChannel },
-                                set: { newChannel in
-                                    guard newChannel != viewModel.updateChannel else { return }
-                                    onSelectUpdateChannel(newChannel)
-                                }
-                            )
-                        ) {
-                            Text("Releases").tag(UpdateChannel.releases)
-                            Text("Head (Nightly)").tag(UpdateChannel.head)
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                        .controlSize(.small)
-                        .disabled(viewModel.isCheckingOrUpdating)
-
-                        if viewModel.isCheckingOrUpdating {
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(spacing: 6) {
-                                    ProgressView(value: max(0.05, viewModel.updateProgress.fractionCompleted))
-                                        .controlSize(.small)
-                                    Button("Cancel") {
-                                        onCancelUpdate()
-                                    }
-                                    .buttonStyle(.borderless)
+                            Circle()
+                                .fill(item.isInstalled ? Color.green : Color.orange)
+                                .frame(width: 6, height: 6)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(item.descriptor.displayName)
+                                    .font(.system(size: 10, weight: .medium))
+                                    .lineLimit(1)
+                                Text(item.isInstalled ? "Installed" : "Missing · ~\(item.descriptor.approximateDownloadMB) MB")
                                     .font(.system(size: 9))
-                                    .foregroundStyle(.secondary)
-                                }
-                                Text(viewModel.updateProgress.message)
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(2)
+                                    .foregroundStyle(.tertiary)
                             }
-                        } else {
-                            HStack(spacing: 6) {
-                                Text(viewModel.updateProgress.message)
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(viewModel.updateProgress.phase == .failed ? Color.red : Color.secondary)
-                                    .lineLimit(2)
-                                Spacer(minLength: 4)
-                                Button {
-                                    onCheckAndUpdate()
-                                } label: {
-                                    Label(
-                                        viewModel.hasAvailableUpdate ? "Install Update" : "Check & Update",
-                                        systemImage: "arrow.down.circle"
-                                    )
-                                    .font(.system(size: 10, weight: .semibold))
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.mini)
-                                .tint(viewModel.hasAvailableUpdate ? .accentColor : .secondary)
+                            Spacer()
+                            if item.isInstalled {
+                                Text("Ready")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(.secondary)
                             }
                         }
                     }
 
-                    Divider()
-
-                    // Default Models Rows
-                    VStack(alignment: .leading, spacing: 5) {
-                        HStack {
-                            Text("Default Local Models")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Button("Open Folder") {
-                                onOpenModelsFolder()
-                            }
-                            .buttonStyle(.borderless)
-                            .font(.system(size: 10, weight: .medium))
-                        }
-
-                        ForEach(viewModel.modelStatuses) { item in
+                    if viewModel.isDownloadingModels, let prog = viewModel.activeModelDownload {
+                        VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 6) {
-                                Circle()
-                                    .fill(item.isInstalled ? Color.green : Color.orange)
-                                    .frame(width: 6, height: 6)
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(item.descriptor.displayName)
-                                        .font(.system(size: 10, weight: .medium))
-                                        .lineLimit(1)
-                                    Text(item.isInstalled ? "Installed" : "Missing · ~\(item.descriptor.approximateDownloadMB) MB")
-                                        .font(.system(size: 9))
-                                        .foregroundStyle(.tertiary)
+                                ProgressView(value: prog.fractionCompleted)
+                                    .controlSize(.small)
+                                Button("Cancel") {
+                                    onCancelModelDownload()
                                 }
-                                Spacer()
-                                if item.isInstalled {
-                                    Text("Ready")
-                                        .font(.system(size: 9, weight: .semibold))
-                                        .foregroundStyle(.secondary)
-                                }
+                                .buttonStyle(.borderless)
+                                .font(.system(size: 9))
+                                .foregroundStyle(.secondary)
                             }
+                            Text("\(prog.message) (\(Int(prog.fractionCompleted * 100))%)")
+                                .font(.system(size: 9))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
                         }
-
-                        if viewModel.isDownloadingModels, let prog = viewModel.activeModelDownload {
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(spacing: 6) {
-                                    ProgressView(value: prog.fractionCompleted)
-                                        .controlSize(.small)
-                                    Button("Cancel") {
-                                        onCancelModelDownload()
-                                    }
-                                    .buttonStyle(.borderless)
-                                    .font(.system(size: 9))
-                                    .foregroundStyle(.secondary)
+                    } else {
+                        if let err = viewModel.modelDownloadError, !err.isEmpty {
+                            Text(err)
+                                .font(.system(size: 9))
+                                .foregroundStyle(.red)
+                                .lineLimit(2)
+                        }
+                        HStack {
+                            Spacer()
+                            if missingCount > 0 {
+                                let missingIDs = viewModel.modelStatuses.filter { !$0.isInstalled }.map(\.id)
+                                let estMB = StartupModelPromptPolicy.estimatedDownloadMB(for: missingIDs)
+                                let estGBLabel = String(format: "%.1f GB", Double(estMB) / 1000.0)
+                                Button {
+                                    onDownloadDefaultModels(false)
+                                } label: {
+                                    Label("Download Default Models (~\(estGBLabel))", systemImage: "arrow.down.to.line")
+                                        .font(.system(size: 10, weight: .semibold))
                                 }
-                                Text("\(prog.message) (\(Int(prog.fractionCompleted * 100))%)")
-                                    .font(.system(size: 9))
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(2)
-                            }
-                        } else {
-                            if let err = viewModel.modelDownloadError, !err.isEmpty {
-                                Text(err)
-                                    .font(.system(size: 9))
-                                    .foregroundStyle(.red)
-                                    .lineLimit(2)
-                            }
-                            HStack {
-                                Spacer()
-                                if missingCount > 0 {
-                                    let missingIDs = viewModel.modelStatuses.filter { !$0.isInstalled }.map(\.id)
-                                    let estMB = StartupModelPromptPolicy.estimatedDownloadMB(for: missingIDs)
-                                    let estGBLabel = String(format: "%.1f GB", Double(estMB) / 1000.0)
-                                    Button {
-                                        onDownloadDefaultModels(false)
-                                    } label: {
-                                        Label("Download Default Models (~\(estGBLabel))", systemImage: "arrow.down.to.line")
-                                            .font(.system(size: 10, weight: .semibold))
-                                    }
-                                    .buttonStyle(.borderedProminent)
-                                    .controlSize(.mini)
-                                } else {
-                                    Button {
-                                        onDownloadDefaultModels(true)
-                                    } label: {
-                                        Label("Re-download Defaults", systemImage: "arrow.down.to.line")
-                                            .font(.system(size: 10, weight: .semibold))
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.mini)
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.mini)
+                            } else {
+                                Button {
+                                    onDownloadDefaultModels(true)
+                                } label: {
+                                    Label("Re-download Defaults", systemImage: "arrow.down.to.line")
+                                        .font(.system(size: 10, weight: .semibold))
                                 }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
                             }
                         }
                     }

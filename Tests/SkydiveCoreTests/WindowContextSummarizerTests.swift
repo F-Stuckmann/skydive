@@ -311,23 +311,39 @@ final class WindowContextSummarizerTests: XCTestCase {
         XCTAssertEqual(pushed2.last?.prompt, "Checking Google Colab worker status via macq.")
     }
 
-    func testMetalDecodeBackendConfigurationForContextSummarizerEdgeCases() {
+    func testMetalDecodeBackendConfigurationForContextSummarizerEdgeCases() throws {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent("skydive-ctx-cfg-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        let fakeBin = tmpDir.appendingPathComponent("qwen3_metal_single_encoder")
+        try Data("#!/bin/sh\n".utf8).write(to: fakeBin)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeBin.path)
+
+        let fakeTok = tmpDir.appendingPathComponent("tokenizer.json")
+        try Data("{}".utf8).write(to: fakeTok)
+
         // Explicit nonexistent override returns nil cleanly
         let missing = MetalDecodeBackendConfiguration.forContextSummarizer(environment: [
+            "SKYDIVE_METAL_DECODE_BIN": fakeBin.path,
+            "SKYDIVE_CONTEXT_LLM_TOKENIZER": fakeTok.path,
             "SKYDIVE_CONTEXT_LLM_WEIGHTS": "/nonexistent/context-weights.bin",
         ])
         XCTAssertNil(missing)
 
-        // Explicit existing override resolves cleanly
-        let tmpFile = FileManager.default.temporaryDirectory
-            .appendingPathComponent("skydive-ctx-weights-\(UUID().uuidString).bin")
-        FileManager.default.createFile(atPath: tmpFile.path, contents: Data([0x01]))
-        defer { try? FileManager.default.removeItem(at: tmpFile) }
+        // Explicit existing override resolves cleanly without depending on local developer artifacts
+        let tmpFile = tmpDir.appendingPathComponent("context-weights.bin")
+        try Data([0x01]).write(to: tmpFile)
 
         let resolved = MetalDecodeBackendConfiguration.forContextSummarizer(environment: [
+            "SKYDIVE_METAL_DECODE_BIN": fakeBin.path,
+            "SKYDIVE_CONTEXT_LLM_TOKENIZER": fakeTok.path,
             "SKYDIVE_CONTEXT_LLM_WEIGHTS": tmpFile.path,
         ])
         XCTAssertEqual(resolved?.weightsPath, tmpFile.path)
+        XCTAssertEqual(resolved?.binaryPath, fakeBin.path)
+        XCTAssertEqual(resolved?.tokenizerPath, fakeTok.path)
     }
 
     func testWindowContextBudgetClampingPersistenceAndDynamicSizingEdgeCases() async {
