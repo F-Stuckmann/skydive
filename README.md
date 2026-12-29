@@ -27,14 +27,17 @@ A local-model, voice-first macOS desktop agent inspired by OpenAI Skydive — bu
 Install the latest Skydive release bundle (`.app`, `skydive` CLI, `qwen3_metal_single_encoder` helper, and default local models **Whisper Large v3 Turbo ANE** + **Qwen3-1.7B-4bit Metal+ANE**):
 
 ```bash
-# One-line standalone install (verifies SHA-256 and downloads default local models)
+# One-line standalone install — Releases (default; verifies SHA-256 and downloads default local models)
 curl -fsSL https://github.com/F-Stuckmann/skydive/releases/latest/download/install.sh | bash
+
+# Or install Head (Nightly), which always tracks master HEAD
+curl -fsSL https://github.com/F-Stuckmann/skydive/releases/download/nightly/install.sh | bash -s -- --channel head
 
 # Or build a local release bundle (.zip, .dmg, install.sh, SHA256SUMS.txt)
 ./scripts/build_release_bundle.sh
 ```
 
-Once installed, pick **Releases** or **Head (Nightly)** under **Updates & Default Models** in the Menu Bar popover (updates install automatically when a newer version is available, over public HTTPS with no GitHub login or `git` required), or run via CLI:
+Pick between two mutually exclusive channels under **Updates & Default Models** in the Menu Bar popover — **Releases** (tagged `v*` GitHub releases) or **Head (Nightly)** (always tracks `master` `HEAD`, auto-rebuilt on every push to `master` with automatic source-build fallback when Xcode Command Line Tools are installed) — updates install automatically over public HTTPS with no GitHub login or `git` required. You can also switch or check via CLI:
 
 ```bash
 skydive version

@@ -3356,6 +3356,7 @@ struct SkydiveCLI {
         var checkOnly = false
         var force = false
         var channel = UpdateChannel.resolveCurrent()
+        var explicitChannel = false
         var idx = 0
         while idx < args.count {
             switch args[idx] {
@@ -3367,6 +3368,7 @@ struct SkydiveCLI {
                 if idx + 1 < args.count {
                     if let parsed = UpdateChannel.parse(args[idx + 1]) {
                         channel = parsed
+                        explicitChannel = true
                     } else {
                         fputs("Unknown channel '\(args[idx + 1])'. Expected: releases | head | nightly\n", stderr)
                         exit(1)
@@ -3377,8 +3379,10 @@ struct SkydiveCLI {
                 if idx + 1 < args.count {
                     if let pref = UpdateSourcePreference(rawValue: args[idx + 1].lowercased()) {
                         channel = pref.resolvedChannel()
+                        explicitChannel = (pref != .auto)
                     } else if let parsed = UpdateChannel.parse(args[idx + 1]) {
                         channel = parsed
+                        explicitChannel = true
                     }
                     idx += 1
                 }
@@ -3386,6 +3390,10 @@ struct SkydiveCLI {
                 break
             }
             idx += 1
+        }
+
+        if explicitChannel && !checkOnly {
+            UpdateChannel.persist(channel)
         }
 
         let manager = SkydiveUpdateManager()

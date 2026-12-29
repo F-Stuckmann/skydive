@@ -9,6 +9,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-nightly:
     runs-on: macos-26
@@ -36,16 +40,23 @@ jobs:
         working-directory: dist/release/nightly
         run: shasum -a 256 -c SHA256SUMS.txt
 
+      - name: Point nightly tag to HEAD
+        run: |
+          git tag -f nightly "${{ github.sha }}"
+          git push -f origin refs/tags/nightly
+
       - name: Publish Nightly prerelease
         uses: softprops/action-gh-release@v2
         with:
           tag_name: nightly
+          target_commitish: ${{ github.sha }}
           name: Skydive Head (Nightly)
-          body: "Automated Head (Nightly) build for commit ${{ github.sha }}."
+          body: "Automated Head (Nightly) build for commit ${{ github.sha }} (https://github.com/${{ github.repository }}/commit/${{ github.sha }})."
           prerelease: true
           make_latest: false
           generate_release_notes: false
           files: |
             dist/release/nightly/Skydive-nightly-macos-arm64.zip
+            dist/release/nightly/install.sh
             dist/release/nightly/SHA256SUMS.txt
             dist/release/nightly/nightly.json

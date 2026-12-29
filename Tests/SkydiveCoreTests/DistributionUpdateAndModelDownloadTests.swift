@@ -662,7 +662,23 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        XCTAssertEqual(UpdateChannel.loadPersisted(defaults: defaults), .releases)
+        XCTAssertEqual(UpdateChannel.loadPersisted(defaults: defaults, buildInfo: SkydiveBuildInfo(version: "0.3.2", buildNumber: "2", updateChannel: .releases)), .releases)
+        // When unset in UserDefaults, falls back to the running bundle's built-in updateChannel.
+        XCTAssertEqual(
+            UpdateChannel.loadPersisted(
+                defaults: defaults,
+                buildInfo: SkydiveBuildInfo(version: "0.3.2", buildNumber: "2", updateChannel: .head)
+            ),
+            .head
+        )
+        UpdateChannel.persist(.releases, defaults: defaults)
+        XCTAssertEqual(
+            UpdateChannel.loadPersisted(
+                defaults: defaults,
+                buildInfo: SkydiveBuildInfo(version: "0.3.2", buildNumber: "2", updateChannel: .head)
+            ),
+            .releases
+        )
         UpdateChannel.persist(.head, defaults: defaults)
         XCTAssertEqual(UpdateChannel.loadPersisted(defaults: defaults), .head)
         // Env override takes precedence over persisted setting.
@@ -739,6 +755,18 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
         XCTAssertEqual(GitHubPublicParsers.parseLatestCommit(fromAtomFeed: commitURLAtom)?.shortSHA, "abcdef1")
         XCTAssertNil(GitHubPublicParsers.parseLatestCommit(fromAtomFeed: ""))
         XCTAssertNil(GitHubPublicParsers.parseLatestCommit(fromAtomFeed: "<feed></feed>"))
+
+        // Release-body "commit <sha>" extraction
+        XCTAssertEqual(
+            GitHubPublicParsers.extractCommitSHA(fromText: "Automated Head (Nightly) build for commit a1b2c3d4e5f67890a1b2c3d4e5f67890a1b2c3d4."),
+            "a1b2c3d4e5f67890a1b2c3d4e5f67890a1b2c3d4"
+        )
+        XCTAssertEqual(
+            GitHubPublicParsers.extractCommitSHA(fromText: "Commit   ABCDEF1"),
+            "abcdef1"
+        )
+        XCTAssertNil(GitHubPublicParsers.extractCommitSHA(fromText: "commit 12345"))
+        XCTAssertNil(GitHubPublicParsers.extractCommitSHA(fromText: "commit not-a-sha"))
 
         XCTAssertEqual(
             GitHubPublicParsers.selectPreferredMacOSZipName(from: [
@@ -841,12 +869,48 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
         XCTAssertFalse(checkSame.hasUpdate)
 
         let aheadUpdater = SkydiveUpdateManager(
-            buildInfo: SkydiveBuildInfo(version: "0.4.0", buildNumber: "2"),
+            buildInfo: SkydiveBuildInfo(version: "0.4.0", buildNumber: "2", updateChannel: .releases),
             transport: ghTransport,
             shell: MockShellRunner()
         )
         let checkAhead = try await aheadUpdater.checkForUpdates(channel: .releases)
         XCTAssertFalse(checkAhead.hasUpdate)
+
+        // Switching from a Head (Nightly) build back to Releases installs the latest Release
+        // even when Head's VERSION equals or exceeds the Release tag.
+        let headEqualSwitchUpdater = SkydiveUpdateManager(
+            buildInfo: SkydiveBuildInfo(version: "0.3.0", buildNumber: "2", updateChannel: .head),
+            transport: ghTransport,
+            shell: MockShellRunner()
+        )
+        let checkHeadEqualSwitch = try await headEqualSwitchUpdater.checkForUpdates(channel: .releases)
+        if case .releaseArchive(let ch, let tag, _, _, _, _) = checkHeadEqualSwitch.strategy {
+            XCTAssertEqual(ch, .releases)
+            XCTAssertEqual(tag, "v0.3.0")
+        } else {
+            XCTFail("Expected .releaseArchive when switching from .head (equal version) to .releases")
+        }
+
+        let headAheadSwitchUpdater = SkydiveUpdateManager(
+            buildInfo: SkydiveBuildInfo(version: "0.4.0", buildNumber: "2", updateChannel: .head),
+            transport: ghTransport,
+            shell: MockShellRunner()
+        )
+        let checkHeadAheadSwitch = try await headAheadSwitchUpdater.checkForUpdates(channel: .releases)
+        if case .releaseArchive(let ch, let tag, _, _, _, _) = checkHeadAheadSwitch.strategy {
+            XCTAssertEqual(ch, .releases)
+            XCTAssertEqual(tag, "v0.3.0")
+        } else {
+            XCTFail("Expected .releaseArchive when switching from .head (ahead version) to .releases")
+        }
+
+        let releasesSameUpdater = SkydiveUpdateManager(
+            buildInfo: SkydiveBuildInfo(version: "0.3.0", buildNumber: "2", updateChannel: .releases),
+            transport: ghTransport,
+            shell: MockShellRunner()
+        )
+        let checkReleasesSame = try await releasesSameUpdater.checkForUpdates(channel: .releases)
+        XCTAssertFalse(checkReleasesSame.hasUpdate)
 
         // 3. Prerelease version upgrades to stable release of same core version
         let preUpdater = SkydiveUpdateManager(
@@ -1035,6 +1099,12 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
         )
         XCTAssertEqual(outcome, .relaunchScheduled(targetAppPath: targetApp.path))
         let buildCall = try XCTUnwrap(recordedShell.calls.first(where: { $0.executable == "/bin/bash" }))
+        XCTAssertTrue(buildCall.arguments.contains("--release-bundle"))
+        if let signIdx = buildCall.arguments.firstIndex(of: "--sign-identity"), signIdx + 1 < buildCall.arguments.count {
+            XCTAssertEqual(buildCall.arguments[signIdx + 1], "local")
+        } else {
+            XCTFail("Missing --sign-identity local argument")
+        }
         XCTAssertTrue(buildCall.arguments.contains("--no-launch-agent"))
         XCTAssertTrue(buildCall.arguments.contains("--commit"))
         XCTAssertTrue(buildCall.arguments.contains("a1b2c3d"))
@@ -1049,7 +1119,46 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
             XCTFail("Missing --install-dir argument")
         }
 
-        // 5. No nightly release + no Swift toolchain -> throws clear .noUpdateSourceAvailable
+        // 5. Stale nightly behind HEAD + no Swift toolchain -> MUST throw (never serve stale nightly)
+        let staleNoToolchainUpdater = SkydiveUpdateManager(
+            buildInfo: SkydiveBuildInfo(version: "0.3.1", buildNumber: "2", gitCommit: "1111111"),
+            transport: MockGitHubTransport(
+                latestRelease: nil,
+                nightlyManifest: staleNightly,
+                headCommit: headCommit,
+                fileData: [:],
+                dataByURL: [:]
+            ),
+            shell: MockShellRunner(swiftToolchainAvailable: false)
+        )
+        do {
+            _ = try await staleNoToolchainUpdater.checkForUpdates(channel: .head)
+            XCTFail("Expected noUpdateSourceAvailable when nightly is behind HEAD and no Swift toolchain is installed")
+        } catch let err as SkydiveUpdateError {
+            if case .noUpdateSourceAvailable(let detail) = err {
+                XCTAssertTrue(detail.contains("1111111"), "Expected stale nightly commit in message: \(detail)")
+                XCTAssertTrue(detail.contains("a1b2c3d"), "Expected HEAD commit in message: \(detail)")
+            } else {
+                XCTFail("Wrong error: \(err)")
+            }
+        }
+
+        // 6. Stale nightly behind HEAD + no Swift toolchain, but installed commit already matches HEAD -> .upToDate
+        let alreadyHeadStaleNightlyUpdater = SkydiveUpdateManager(
+            buildInfo: SkydiveBuildInfo(version: "0.3.1", buildNumber: "2", gitCommit: "a1b2c3d"),
+            transport: MockGitHubTransport(
+                latestRelease: nil,
+                nightlyManifest: staleNightly,
+                headCommit: headCommit,
+                fileData: [:],
+                dataByURL: [:]
+            ),
+            shell: MockShellRunner(swiftToolchainAvailable: false)
+        )
+        let alreadyHeadPlan = try await alreadyHeadStaleNightlyUpdater.checkForUpdates(channel: .head)
+        XCTAssertFalse(alreadyHeadPlan.hasUpdate)
+
+        // 7. No nightly release + no Swift toolchain -> throws clear .noUpdateSourceAvailable
         let noSourceUpdater = SkydiveUpdateManager(
             buildInfo: SkydiveBuildInfo(version: "0.3.1", buildNumber: "2", gitCommit: "1111111"),
             transport: MockGitHubTransport(
@@ -1067,6 +1176,29 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
         } catch let err as SkydiveUpdateError {
             if case .noUpdateSourceAvailable = err {} else { XCTFail("Wrong error: \(err)") }
         }
+    }
+
+    func testNightlyWorkflowAndInstallScriptHeadContract() throws {
+        let testFileURL = URL(fileURLWithPath: #filePath)
+        let repoRoot = testFileURL.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+
+        let workflow = try String(contentsOf: repoRoot.appendingPathComponent(".github/workflows/nightly.yml"), encoding: .utf8)
+        XCTAssertTrue(workflow.contains("concurrency:"))
+        XCTAssertTrue(workflow.contains("cancel-in-progress: true"))
+        XCTAssertTrue(workflow.contains("git tag -f nightly"))
+        XCTAssertTrue(workflow.contains("git push -f origin refs/tags/nightly"))
+        XCTAssertTrue(workflow.contains("target_commitish:"))
+        XCTAssertTrue(workflow.contains("dist/release/nightly/install.sh"))
+        XCTAssertTrue(workflow.contains("dist/release/nightly/nightly.json"))
+
+        let installScript = try String(contentsOf: repoRoot.appendingPathComponent("scripts/install.sh"), encoding: .utf8)
+        XCTAssertTrue(installScript.contains("--channel"))
+        XCTAssertTrue(installScript.contains("TAG=\"nightly\""))
+        XCTAssertTrue(installScript.contains("releases/download/nightly/nightly.json"))
+        XCTAssertTrue(installScript.contains("com.skydive.macos.updateChannel"))
+
+        let releaseScript = try String(contentsOf: repoRoot.appendingPathComponent("scripts/build_release_bundle.sh"), encoding: .utf8)
+        XCTAssertTrue(releaseScript.contains("--commit \"${SHORT_COMMIT}\""))
     }
 
     func testSwapScriptBuilderSafetyAndLiveShellPipeDeadlockResistance() async throws {
