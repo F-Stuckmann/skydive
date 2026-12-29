@@ -81,7 +81,7 @@ public struct DefaultModelDescriptor: Codable, Sendable, Equatable, Identifiable
         id: .whisperLargeV3TurboANE,
         displayName: "Whisper Large v3 Turbo V2 (Draft · ANE)",
         roleSummary: "Default fast draft encoder/decoder · speculative pair · 0% GPU",
-        approximateDownloadMB: 705,
+        approximateDownloadMB: 1550,
         requiredRelativeFiles: [
             "MelSpectrogram.mlmodelc",
             "TextDecoder_v2.mlmodelc",
@@ -96,7 +96,7 @@ public struct DefaultModelDescriptor: Codable, Sendable, Equatable, Identifiable
         id: .whisperLargeV3ANE,
         displayName: "Whisper Large v3 Full V2 (Verifier · ANE)",
         roleSummary: "Default lossless 32L verifier · 99 languages · 0% GPU",
-        approximateDownloadMB: 1610,
+        approximateDownloadMB: 2950,
         requiredRelativeFiles: [
             "MelSpectrogram.mlmodelc",
             "AudioEncoder_v2.mlmodelc",
@@ -382,6 +382,10 @@ public struct SkydiveModelManager: Sendable {
     public static let whisperV2ReleaseTag = "models-v2"
     public static let whisperTurboV2ArchiveName = "whisper-large-v3-turbo-ane-v2.tar.gz"
     public static let whisperLargeV3V2ArchiveName = "whisper-large-v3-ane-v2.tar.gz"
+    public static let whisperTurboHFRepo = "openai/whisper-large-v3-turbo"
+    public static let whisperLargeV3HFRepo = "openai/whisper-large-v3"
+    public static let whisperMelCoreMLRepo = "argmaxinc/whisperkit-coreml"
+    public static let whisperMelCoreMLSubdir = "openai_whisper-large-v3-v20240930_turbo_632MB/MelSpectrogram.mlmodelc"
     public static let whisperTokenizerRepo = "openai/whisper-large-v3-turbo"
     public static let qwen3InstructRepo = "mlx-community/Qwen3-1.7B-4bit"
 
@@ -389,17 +393,23 @@ public struct SkydiveModelManager: Sendable {
     private let environment: [String: String]
     private let bundle: Bundle
     private let llmLayout: Qwen3Q4ModelLayout
+    private let whisperTurboLayout: WhisperV2ModelLayout
+    private let whisperLargeV3Layout: WhisperV2ModelLayout
 
     public init(
         transport: any ModelDownloadTransport = URLSessionModelDownloadTransport(),
         environment: [String: String] = ProcessInfo.processInfo.environment,
         bundle: Bundle = .main,
-        llmLayout: Qwen3Q4ModelLayout = .qwen3_1_7B
+        llmLayout: Qwen3Q4ModelLayout = .qwen3_1_7B,
+        whisperTurboLayout: WhisperV2ModelLayout = .largeV3Turbo,
+        whisperLargeV3Layout: WhisperV2ModelLayout = .largeV3
     ) {
         self.transport = transport
         self.environment = environment
         self.bundle = bundle
         self.llmLayout = llmLayout
+        self.whisperTurboLayout = whisperTurboLayout
+        self.whisperLargeV3Layout = whisperLargeV3Layout
     }
 
     public var modelsDirectory: URL {
@@ -556,8 +566,11 @@ public struct SkydiveModelManager: Sendable {
                     modelID: .whisperLargeV3TurboANE,
                     displayName: descriptor.displayName,
                     envOverrideKey: "SKYDIVE_WHISPER_TURBO_V2_URL",
+                    hfSourceOverrideKey: "SKYDIVE_WHISPER_TURBO_HF_REPO",
+                    defaultHFSourceRepo: Self.whisperTurboHFRepo,
                     hfSubdir: "whisper-large-v3-turbo-ane",
                     defaultArchiveName: Self.whisperTurboV2ArchiveName,
+                    layout: whisperTurboLayout,
                     stagingDir: stagingDir,
                     targetDir: modelsDirectory.appendingPathComponent(id.rawValue, isDirectory: true),
                     headers: headers,
@@ -568,8 +581,11 @@ public struct SkydiveModelManager: Sendable {
                     modelID: .whisperLargeV3ANE,
                     displayName: descriptor.displayName,
                     envOverrideKey: "SKYDIVE_WHISPER_LARGE_V3_V2_URL",
+                    hfSourceOverrideKey: "SKYDIVE_WHISPER_LARGE_V3_HF_REPO",
+                    defaultHFSourceRepo: Self.whisperLargeV3HFRepo,
                     hfSubdir: "whisper-large-v3-ane",
                     defaultArchiveName: Self.whisperLargeV3V2ArchiveName,
+                    layout: whisperLargeV3Layout,
                     stagingDir: stagingDir,
                     targetDir: modelsDirectory.appendingPathComponent(id.rawValue, isDirectory: true),
                     headers: headers,
@@ -650,14 +666,17 @@ public struct SkydiveModelManager: Sendable {
         modelID: DefaultModelID,
         displayName: String,
         envOverrideKey: String,
+        hfSourceOverrideKey: String,
+        defaultHFSourceRepo: String,
         hfSubdir: String,
         defaultArchiveName: String,
+        layout: WhisperV2ModelLayout,
         stagingDir: URL,
         targetDir: URL,
         headers: [String: String],
         onProgress: @escaping @Sendable (ModelDownloadProgress) -> Void
     ) async throws {
-        // 1. Optional direct Hugging Face V2 repo override (`SKYDIVE_WHISPER_V2_HF_REPO`).
+        // 1. Optional direct Hugging Face precompiled V2 repo override (`SKYDIVE_WHISPER_V2_HF_REPO`).
         if let hfRepo = environment["SKYDIVE_WHISPER_V2_HF_REPO"]?
             .trimmingCharacters(in: .whitespacesAndNewlines),
            !hfRepo.isEmpty
@@ -747,56 +766,204 @@ public struct SkydiveModelManager: Sendable {
             return
         }
 
-        // 2. Direct archive URL override or default GitHub Release asset (`models-v2`).
-        let repo = SkydiveBuildInfo.current(bundle: bundle, environment: environment).gitHubRepository
-        let archiveURLString: String
+        // 2. Optional direct archive URL override (`SKYDIVE_WHISPER_*_V2_URL`).
         if let rawOverride = environment[envOverrideKey]?.trimmingCharacters(in: .whitespacesAndNewlines),
            !rawOverride.isEmpty
         {
-            archiveURLString = rawOverride
-        } else {
-            archiveURLString = "https://github.com/\(repo)/releases/download/\(Self.whisperV2ReleaseTag)/\(defaultArchiveName)"
-        }
-        guard let archiveURL = URL(string: archiveURLString) else {
-            throw ModelDownloadError.invalidManifest("Invalid Whisper V2 archive URL: \(archiveURLString)")
-        }
+            guard let archiveURL = URL(string: rawOverride) else {
+                throw ModelDownloadError.invalidManifest("Invalid Whisper V2 archive URL: \(rawOverride)")
+            }
 
-        let tmpArchive = modelsDirectory.appendingPathComponent(".archive-\(UUID().uuidString)-\(archiveURL.lastPathComponent)")
-        defer { try? FileManager.default.removeItem(at: tmpArchive) }
+            let tmpArchive = modelsDirectory.appendingPathComponent(".archive-\(UUID().uuidString)-\(archiveURL.lastPathComponent)")
+            defer { try? FileManager.default.removeItem(at: tmpArchive) }
 
-        onProgress(ModelDownloadProgress(
-            modelID: modelID,
-            phase: .downloading,
-            fractionCompleted: 0.04,
-            message: "Downloading \(displayName)..."
-        ))
-        try await transport.downloadFile(from: archiveURL, to: tmpArchive, headers: headers) { done, total in
-            let ratio = total.map { $0 > 0 ? min(1.0, Double(done) / Double($0)) : 0 } ?? 0
             onProgress(ModelDownloadProgress(
                 modelID: modelID,
                 phase: .downloading,
-                fractionCompleted: 0.04 + ratio * 0.80,
+                fractionCompleted: 0.04,
+                message: "Downloading \(displayName)..."
+            ))
+            try await transport.downloadFile(from: archiveURL, to: tmpArchive, headers: headers) { done, total in
+                let ratio = total.map { $0 > 0 ? min(1.0, Double(done) / Double($0)) : 0 } ?? 0
+                onProgress(ModelDownloadProgress(
+                    modelID: modelID,
+                    phase: .downloading,
+                    fractionCompleted: 0.04 + ratio * 0.80,
+                    bytesDownloaded: done,
+                    totalBytes: total,
+                    message: "Downloading \(displayName)..."
+                ))
+            }
+            try verifyNonEmptyAndChecksum(
+                fileURL: tmpArchive,
+                relativePath: archiveURL.lastPathComponent,
+                expectedSHA256: nil,
+                modelID: modelID,
+                fraction: 0.86,
+                onProgress: onProgress
+            )
+
+            onProgress(ModelDownloadProgress(
+                modelID: modelID,
+                phase: .packing,
+                fractionCompleted: 0.88,
+                message: "Extracting \(displayName)..."
+            ))
+            try Self.extractArchiveSafely(archiveURL: tmpArchive, into: stagingDir)
+
+            onProgress(ModelDownloadProgress(
+                modelID: modelID,
+                phase: .installing,
+                fractionCompleted: 0.98,
+                message: "Installing \(displayName)..."
+            ))
+            try Self.atomicReplaceDirectory(stagingDir: stagingDir, targetDir: targetDir)
+            return
+        }
+
+        // 3. Default: official Hugging Face Whisper repo + pure-Swift CoreML V2 conversion (low RAM & low disk).
+        let sourceRepo: String
+        if let rawSource = environment[hfSourceOverrideKey]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawSource.isEmpty
+        {
+            sourceRepo = rawSource
+        } else {
+            sourceRepo = defaultHFSourceRepo
+        }
+
+        onProgress(ModelDownloadProgress(
+            modelID: modelID,
+            phase: .listing,
+            fractionCompleted: 0.02,
+            message: "Checking \(sourceRepo) manifest..."
+        ))
+
+        // 3a. Tokenizer + best-effort config files
+        let tokDst = stagingDir.appendingPathComponent("tokenizer.json")
+        let primaryTokURL = URL(string: "https://huggingface.co/\(sourceRepo)/resolve/main/tokenizer.json")!
+        do {
+            try await transport.downloadFile(from: primaryTokURL, to: tokDst, headers: headers) { _, _ in }
+        } catch {
+            let fallbackTokURL = URL(string: "https://huggingface.co/\(Self.whisperTokenizerRepo)/resolve/main/tokenizer.json")!
+            try await transport.downloadFile(from: fallbackTokURL, to: tokDst, headers: headers) { _, _ in }
+        }
+        try verifyNonEmptyAndChecksum(
+            fileURL: tokDst,
+            relativePath: "tokenizer.json",
+            expectedSHA256: nil,
+            modelID: modelID,
+            fraction: 0.03,
+            onProgress: onProgress
+        )
+
+        for metaFile in ["config.json", "generation_config.json"] {
+            if let metaURL = URL(string: "https://huggingface.co/\(sourceRepo)/resolve/main/\(metaFile)") {
+                let dst = stagingDir.appendingPathComponent(metaFile)
+                try? await transport.downloadFile(from: metaURL, to: dst, headers: headers) { _, _ in }
+            }
+        }
+
+        // 3b. Lightweight CoreML MelSpectrogram.mlmodelc (~386 KB) from argmaxinc/whisperkit-coreml
+        let melTreeURL = URL(string: "https://huggingface.co/api/models/\(Self.whisperMelCoreMLRepo)/tree/main/\(Self.whisperMelCoreMLSubdir)?recursive=true")!
+        let (melTreeData, melTreeStatus) = try await transport.fetchData(from: melTreeURL, headers: headers)
+        guard (200...299).contains(melTreeStatus) else {
+            throw ModelDownloadError.httpError(statusCode: melTreeStatus, url: melTreeURL.absoluteString)
+        }
+        let melEntries = try Self.parseHuggingFaceTree(data: melTreeData)
+        guard !melEntries.isEmpty else {
+            throw ModelDownloadError.invalidManifest("No files found in \(Self.whisperMelCoreMLRepo)/\(Self.whisperMelCoreMLSubdir)")
+        }
+        let melPrefix = Self.whisperMelCoreMLSubdir + "/"
+        let melDstDir = stagingDir.appendingPathComponent("MelSpectrogram.mlmodelc", isDirectory: true)
+        for entry in melEntries {
+            if Task.isCancelled { throw ModelDownloadError.cancelled }
+            guard entry.path.hasPrefix(melPrefix) else { continue }
+            let rel = String(entry.path.dropFirst(melPrefix.count))
+            try Self.validateRelativePath(rel)
+            let fileURL = URL(string: "https://huggingface.co/\(Self.whisperMelCoreMLRepo)/resolve/main/\(Self.encodeURLPath(entry.path))")!
+            let dst = melDstDir.appendingPathComponent(rel)
+            try await transport.downloadFile(from: fileURL, to: dst, headers: headers) { _, _ in }
+            try verifyNonEmptyAndChecksum(
+                fileURL: dst,
+                relativePath: "MelSpectrogram.mlmodelc/\(rel)",
+                expectedSHA256: entry.lfsSHA256,
+                modelID: modelID,
+                fraction: 0.05,
+                onProgress: onProgress
+            )
+        }
+
+        // 3c. Upstream Whisper safetensors (supports model.safetensors or weights.safetensors for MLX repos)
+        let repoTreeURL = URL(string: "https://huggingface.co/api/models/\(sourceRepo)/tree/main")!
+        let (repoTreeData, repoTreeStatus) = try await transport.fetchData(from: repoTreeURL, headers: headers)
+        var safetensorsFileName = "model.safetensors"
+        var safetensorsSHA256: String?
+        var safetensorsSize: Int64?
+        if (200...299).contains(repoTreeStatus),
+           let entries = try? Self.parseHuggingFaceTree(data: repoTreeData)
+        {
+            if let modelSF = entries.first(where: { $0.path == "model.safetensors" }) {
+                safetensorsFileName = modelSF.path
+                safetensorsSHA256 = modelSF.lfsSHA256
+                safetensorsSize = modelSF.size > 0 ? modelSF.size : nil
+            } else if let weightsSF = entries.first(where: { $0.path == "weights.safetensors" }) {
+                safetensorsFileName = weightsSF.path
+                safetensorsSHA256 = weightsSF.lfsSHA256
+                safetensorsSize = weightsSF.size > 0 ? weightsSF.size : nil
+            }
+        }
+
+        let safetensorsDst = stagingDir.appendingPathComponent("model.safetensors")
+        let safetensorsURL = URL(string: "https://huggingface.co/\(sourceRepo)/resolve/main/\(Self.encodeURLPath(safetensorsFileName))")!
+        let expectedSize = safetensorsSize
+        onProgress(ModelDownloadProgress(
+            modelID: modelID,
+            phase: .downloading,
+            fractionCompleted: 0.06,
+            totalBytes: expectedSize,
+            message: "Downloading \(sourceRepo)/\(safetensorsFileName)..."
+        ))
+        try await transport.downloadFile(from: safetensorsURL, to: safetensorsDst, headers: headers) { done, total in
+            let denom = max(1, total ?? expectedSize ?? 1)
+            let ratio = min(1.0, Double(done) / Double(denom))
+            onProgress(ModelDownloadProgress(
+                modelID: modelID,
+                phase: .downloading,
+                fractionCompleted: 0.06 + ratio * 0.66,
                 bytesDownloaded: done,
-                totalBytes: total,
+                totalBytes: total ?? expectedSize,
                 message: "Downloading \(displayName)..."
             ))
         }
         try verifyNonEmptyAndChecksum(
-            fileURL: tmpArchive,
-            relativePath: archiveURL.lastPathComponent,
-            expectedSHA256: nil,
+            fileURL: safetensorsDst,
+            relativePath: safetensorsFileName,
+            expectedSHA256: safetensorsSHA256,
             modelID: modelID,
-            fraction: 0.86,
+            fraction: 0.73,
             onProgress: onProgress
         )
 
+        // 3d. Convert safetensors -> V2 CoreML ANE bundle in pure Swift (low RAM) and delete raw safetensors immediately.
         onProgress(ModelDownloadProgress(
             modelID: modelID,
             phase: .packing,
-            fractionCompleted: 0.88,
-            message: "Extracting \(displayName)..."
+            fractionCompleted: 0.74,
+            message: "Converting \(displayName) for Apple Neural Engine..."
         ))
-        try Self.extractArchiveSafely(archiveURL: tmpArchive, into: stagingDir)
+        try WhisperSafetensorsToCoreMLV2Converter.convert(
+            safetensorsURL: safetensorsDst,
+            outputDirectory: stagingDir,
+            layout: layout
+        ) { frac, msg in
+            onProgress(ModelDownloadProgress(
+                modelID: modelID,
+                phase: .packing,
+                fractionCompleted: 0.74 + frac * 0.22,
+                message: msg
+            ))
+        }
+        try? FileManager.default.removeItem(at: safetensorsDst)
 
         onProgress(ModelDownloadProgress(
             modelID: modelID,

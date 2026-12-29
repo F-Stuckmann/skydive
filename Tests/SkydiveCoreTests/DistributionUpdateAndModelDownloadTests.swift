@@ -422,7 +422,7 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
         )
         XCTAssertEqual(
             StartupModelPromptPolicy.estimatedDownloadMB(for: [.whisperLargeV3TurboANE, .whisperLargeV3ANE, .qwen3Instruct1_7BQ4, .whisperLargeV3TurboANE]),
-            705 + 1610 + 950
+            1550 + 2950 + 950
         )
 
         // Partially missing
@@ -486,6 +486,146 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
         // Unselected LLM & Large-v3 must NOT have been downloaded into modelsDir.
         XCTAssertFalse(FileManager.default.fileExists(atPath: modelsDir.appendingPathComponent("qwen3-1.7b-4bit").path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: modelsDir.appendingPathComponent("whisper-large-v3-ane").path))
+    }
+
+    func testDefaultWhisperDownloadUsesOfficialHuggingFaceReposAndDeletesSafetensors() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let modelsDir = dir.appendingPathComponent("models", isDirectory: true)
+        let turboLayout = WhisperV2ModelLayout(
+            variantName: "large-v3-turbo",
+            nMels: 4, dModel: 8, dFF: 16, nHeads: 2,
+            encLayers: 1, decLayers: 1, audioFrames: 4,
+            vocabSize: 8, maxDecSeq: 6, maxSourcePositions: 8,
+            prefillT: 4, verifyT: 0, stackedState: false
+        )
+        let largeLayout = WhisperV2ModelLayout(
+            variantName: "large-v3",
+            nMels: 4, dModel: 8, dFF: 16, nHeads: 2,
+            encLayers: 1, decLayers: 2, audioFrames: 4,
+            vocabSize: 8, maxDecSeq: 6, maxSourcePositions: 8,
+            prefillT: 4, verifyT: 2, stackedState: true
+        )
+
+        let turboSFURL = dir.appendingPathComponent("turbo.safetensors")
+        try WhisperSafetensorsToCoreMLV2ConverterTests.writeSyntheticWhisperSafetensors(to: turboSFURL, layout: turboLayout, style: .huggingFaceF16)
+        let turboSFData = try Data(contentsOf: turboSFURL)
+        let turboSFHash = SHA256.hash(data: turboSFData).map { String(format: "%02x", $0) }.joined()
+
+        let largeSFURL = dir.appendingPathComponent("large.safetensors")
+        try WhisperSafetensorsToCoreMLV2ConverterTests.writeSyntheticWhisperSafetensors(to: largeSFURL, layout: largeLayout, style: .huggingFaceF16)
+        let largeSFData = try Data(contentsOf: largeSFURL)
+        let largeSFHash = SHA256.hash(data: largeSFData).map { String(format: "%02x", $0) }.joined()
+
+        let melTree = """
+        [
+          {"type":"file","path":"\(SkydiveModelManager.whisperMelCoreMLSubdir)/model.mil","size":3}
+        ]
+        """
+        let turboTree = """
+        [
+          {"type":"file","path":"model.safetensors","size":\(turboSFData.count),"lfs":{"oid":"\(turboSFHash)"}}
+        ]
+        """
+        let largeTree = """
+        [
+          {"type":"file","path":"model.safetensors","size":\(largeSFData.count),"lfs":{"oid":"\(largeSFHash)"}}
+        ]
+        """
+
+        let transport = MockModelDownloadTransport(
+            jsonResponses: [
+                "argmaxinc/whisperkit-coreml/tree/main/\(SkydiveModelManager.whisperMelCoreMLSubdir)": (Data(melTree.utf8), 200),
+                "openai/whisper-large-v3-turbo/tree/main": (Data(turboTree.utf8), 200),
+                "openai/whisper-large-v3/tree/main": (Data(largeTree.utf8), 200),
+            ],
+            fileResponses: [
+                "MelSpectrogram.mlmodelc/model.mil": Data("mel".utf8),
+                "openai/whisper-large-v3-turbo/resolve/main/tokenizer.json": Data("{}".utf8),
+                "openai/whisper-large-v3-turbo/resolve/main/config.json": Data("{}".utf8),
+                "openai/whisper-large-v3-turbo/resolve/main/generation_config.json": Data("{}".utf8),
+                "openai/whisper-large-v3-turbo/resolve/main/model.safetensors": turboSFData,
+                "openai/whisper-large-v3/resolve/main/tokenizer.json": Data("{}".utf8),
+                "openai/whisper-large-v3/resolve/main/config.json": Data("{}".utf8),
+                "openai/whisper-large-v3/resolve/main/generation_config.json": Data("{}".utf8),
+                "openai/whisper-large-v3/resolve/main/model.safetensors": largeSFData,
+            ]
+        )
+
+        // No SKYDIVE_WHISPER_V2_HF_REPO or archive URL overrides set -> exercises true default path.
+        let env = [
+            "SKYDIVE_MODELS_DIR": modelsDir.path,
+            "SKYDIVE_REPO_ROOT": dir.appendingPathComponent("no-repo").path,
+        ]
+        let manager = SkydiveModelManager(
+            transport: transport,
+            environment: env,
+            whisperTurboLayout: turboLayout,
+            whisperLargeV3Layout: largeLayout
+        )
+
+        let turboStatus = try await manager.downloadModel(.whisperLargeV3TurboANE, force: true)
+        XCTAssertTrue(turboStatus.isInstalled, "Missing: \(turboStatus.missingFiles)")
+        XCTAssertEqual(turboStatus.resolvedSource, .userModelsStore)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: modelsDir.appendingPathComponent("whisper-large-v3-turbo-ane/model.safetensors").path))
+
+        let largeStatus = try await manager.downloadModel(.whisperLargeV3ANE, force: true)
+        XCTAssertTrue(largeStatus.isInstalled, "Missing: \(largeStatus.missingFiles)")
+        XCTAssertEqual(largeStatus.resolvedSource, .userModelsStore)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: modelsDir.appendingPathComponent("whisper-large-v3-ane/model.safetensors").path))
+
+        // Assert zero requests ever went to GitHub releases/download/models-v2/
+        let allURLs = transport.requestedURLs
+        XCTAssertFalse(allURLs.contains { $0.contains("releases/download/models-v2") }, "Unexpected GitHub models-v2 URL: \(allURLs)")
+        XCTAssertTrue(allURLs.contains { $0.contains("huggingface.co/openai/whisper-large-v3-turbo/resolve/main/model.safetensors") })
+        XCTAssertTrue(allURLs.contains { $0.contains("huggingface.co/openai/whisper-large-v3/resolve/main/model.safetensors") })
+        XCTAssertTrue(allURLs.contains { $0.contains("huggingface.co/argmaxinc/whisperkit-coreml/") })
+
+        // SHA-256 mismatch aborts cleanly and leaves zero .staging-* dirs
+        let badTree = """
+        [
+          {"type":"file","path":"model.safetensors","size":\(turboSFData.count),"lfs":{"oid":"0000000000000000000000000000000000000000000000000000000000000000"}}
+        ]
+        """
+        let badTransport = MockModelDownloadTransport(
+            jsonResponses: [
+                "argmaxinc/whisperkit-coreml/tree/main/\(SkydiveModelManager.whisperMelCoreMLSubdir)": (Data(melTree.utf8), 200),
+                "openai/whisper-large-v3-turbo/tree/main": (Data(badTree.utf8), 200),
+            ],
+            fileResponses: [
+                "MelSpectrogram.mlmodelc/model.mil": Data("mel".utf8),
+                "openai/whisper-large-v3-turbo/resolve/main/tokenizer.json": Data("{}".utf8),
+                "openai/whisper-large-v3-turbo/resolve/main/model.safetensors": turboSFData,
+            ]
+        )
+        let badManager = SkydiveModelManager(transport: badTransport, environment: env, whisperTurboLayout: turboLayout)
+        do {
+            _ = try await badManager.downloadModel(.whisperLargeV3TurboANE, force: true)
+            XCTFail("Expected checksum mismatch")
+        } catch let err as ModelDownloadError {
+            if case .checksumMismatch = err {} else { XCTFail("Wrong error: \(err)") }
+        }
+        let leftoverStaging = (try? FileManager.default.contentsOfDirectory(atPath: modelsDir.path))?
+            .filter { $0.hasPrefix(".staging-") } ?? []
+        XCTAssertTrue(leftoverStaging.isEmpty, "Staging directory leaked: \(leftoverStaging)")
+    }
+
+    func testBuildAppBundleScriptUsesSeparateSwiftBuildProductInvocations() throws {
+        let testFileURL = URL(fileURLWithPath: #filePath)
+        let repoRoot = testFileURL.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let scriptURL = repoRoot.appendingPathComponent("scripts/build_app_bundle.sh")
+        let contents = try String(contentsOf: scriptURL, encoding: .utf8)
+        let swiftBuildLines = contents
+            .components(separatedBy: .newlines)
+            .filter { $0.contains("swift build") }
+        XCTAssertFalse(swiftBuildLines.isEmpty)
+        for line in swiftBuildLines {
+            let productFlagCount = line.components(separatedBy: "--product").count - 1
+            XCTAssertLessThanOrEqual(productFlagCount, 1, "Multiple --product flags on one swift build line: \(line)")
+        }
+        XCTAssertTrue(swiftBuildLines.contains { $0.contains("--product skydive-app") })
+        XCTAssertTrue(swiftBuildLines.contains { $0.contains("--product skydive") && !$0.contains("--product skydive-app") })
     }
 
     // MARK: - 6. SkydiveUpdateManager & DetachedAppSwapScriptBuilder
@@ -730,11 +870,18 @@ private final class MockModelDownloadTransport: ModelDownloadTransport, @uncheck
     let fileResponses: [String: Data]
     private let lock = NSLock()
     private var _downloadCallCount = 0
+    private var _requestedURLs: [String] = []
 
     var downloadCallCount: Int {
         lock.lock()
         defer { lock.unlock() }
         return _downloadCallCount
+    }
+
+    var requestedURLs: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _requestedURLs
     }
 
     init(jsonResponses: [String: (Data, Int)], fileResponses: [String: Data]) {
@@ -743,6 +890,7 @@ private final class MockModelDownloadTransport: ModelDownloadTransport, @uncheck
     }
 
     func fetchData(from url: URL, headers: [String: String]) async throws -> (Data, Int) {
+        lock.withLock { _requestedURLs.append(url.absoluteString) }
         for (key, value) in jsonResponses where url.absoluteString.contains(key) {
             return value
         }
@@ -755,7 +903,10 @@ private final class MockModelDownloadTransport: ModelDownloadTransport, @uncheck
         headers: [String: String],
         onProgress: @escaping @Sendable (Int64, Int64?) -> Void
     ) async throws {
-        lock.withLock { _downloadCallCount += 1 }
+        lock.withLock {
+            _downloadCallCount += 1
+            _requestedURLs.append(url.absoluteString)
+        }
         guard let (_, data) = fileResponses.first(where: { url.absoluteString.contains($0.key) }) else {
             throw ModelDownloadError.httpError(statusCode: 404, url: url.absoluteString)
         }

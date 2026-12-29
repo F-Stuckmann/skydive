@@ -82,7 +82,8 @@ if [[ -z "${CI:-}" ]] && command -v macq >/dev/null 2>&1; then
   macq "${MACQ_LANE}" --harness antigravity --label "skydive_app_${CONFIG}" -- swift build -c "${CONFIG}" --product skydive-app
   macq "${MACQ_LANE}" --harness antigravity --label "skydive_cli_${CONFIG}" -- swift build -c "${CONFIG}" --product skydive
 else
-  swift build -c "${CONFIG}" --product skydive-app --product skydive
+  swift build -c "${CONFIG}" --product skydive-app
+  swift build -c "${CONFIG}" --product skydive
 fi
 
 APP_BIN_PATH="${REPO_ROOT}/.build/${CONFIG}/skydive-app"
