@@ -160,49 +160,280 @@ final class WhisperCoreMLANEBackendTests: XCTestCase {
         XCTAssertEqual(clickLang.bestLanguageTokenID, 50259)
         XCTAssertLessThan(clickLang.confidence, 0.50)
 
-        // Even when noSpeechProb == 0 (distilled Whisper v3 Turbo), low language confidence + weak token prob is suppressed
-        let clickSuppressed = WhisperHallucinationGuard.suppressionReason(
-            text: "Okay.",
-            noSpeechProb: 0.0,
-            avgLogProb: -0.45,
-            compressionRatio: 1.0,
-            hitLoopCutoff: false,
-            languageConfidence: 0.42,
-            firstTokenLogProb: -1.1,
-            audioDurationSeconds: 1.1
-        )
-        XCTAssertNotNil(clickSuppressed)
+        // Structural fix: diffuse languageConfidence alone MUST NOT reject real speech at ANY duration
+        for dur in [0.9, 1.1, 1.59, 2.24] {
+            XCTAssertNil(
+                WhisperHallucinationGuard.suppressionReason(
+                    text: "Open the build script and check line eighty five.",
+                    noSpeechProb: 0.02,
+                    avgLogProb: -0.88,
+                    compressionRatio: 1.1,
+                    hitLoopCutoff: false,
+                    languageConfidence: 0.46,
+                    firstTokenLogProb: -0.95,
+                    audioDurationSeconds: dur,
+                    step0EOSProb: 0.02
+                ),
+                "Low languageConfidence must not suppress real speech at duration \(dur)s"
+            )
+            XCTAssertNil(
+                WhisperHallucinationGuard.suppressionReason(
+                    text: "git push",
+                    noSpeechProb: 0.01,
+                    avgLogProb: -0.45,
+                    compressionRatio: 1.0,
+                    hitLoopCutoff: false,
+                    languageConfidence: 0.42,
+                    firstTokenLogProb: -0.60,
+                    audioDurationSeconds: dur,
+                    step0EOSProb: 0.01
+                ),
+                "Low languageConfidence must not suppress short command at duration \(dur)s"
+            )
+        }
 
-        // Classic phantom ("Thank you.") on low-confidence click is suppressed even with good avgLogProb
-        let phantomSuppressed = WhisperHallucinationGuard.suppressionReason(
-            text: "Thank you.",
-            noSpeechProb: 0.0,
-            avgLogProb: -0.36,
-            compressionRatio: 1.0,
-            hitLoopCutoff: false,
-            languageConfidence: 0.56,
-            firstTokenLogProb: -0.98,
-            audioDurationSeconds: 1.0
+        // Whisper-native step-0 <|endoftext|> probability suppresses non-speech structurally
+        XCTAssertTrue(
+            WhisperHallucinationGuard.suppressionReason(
+                text: "Okay.",
+                noSpeechProb: 0.0,
+                avgLogProb: -0.20,
+                compressionRatio: 1.0,
+                hitLoopCutoff: false,
+                languageConfidence: 0.99,
+                audioDurationSeconds: 2.0,
+                step0EOSProb: 0.75
+            )?.contains("whisper_step0_eos") == true
         )
-        XCTAssertNotNil(phantomSuppressed)
+        XCTAssertTrue(
+            WhisperHallucinationGuard.suppressionReason(
+                text: "Okay.",
+                noSpeechProb: 0.0,
+                avgLogProb: -0.60,
+                compressionRatio: 1.0,
+                hitLoopCutoff: false,
+                languageConfidence: 0.99,
+                audioDurationSeconds: 2.0,
+                step0EOSProb: 0.55
+            )?.contains("whisper_step0_eos") == true
+        )
+        XCTAssertNil(
+            WhisperHallucinationGuard.suppressionReason(
+                text: "Open the project",
+                noSpeechProb: 0.0,
+                avgLogProb: -0.20,
+                compressionRatio: 1.0,
+                hitLoopCutoff: false,
+                languageConfidence: 0.99,
+                audioDurationSeconds: 2.0,
+                step0EOSProb: 0.55
+            )
+        )
+        XCTAssertNil(
+            WhisperHallucinationGuard.suppressionReason(
+                text: "Open the project",
+                noSpeechProb: 0.0,
+                avgLogProb: -0.45,
+                compressionRatio: 1.0,
+                hitLoopCutoff: false,
+                languageConfidence: 0.99,
+                audioDurationSeconds: 2.0,
+                step0EOSProb: 0.02
+            )
+        )
 
-        // Clearly spoken genuine "Thank you." (high langConfidence + confident first token) MUST pass
-        let realThankYou = WhisperHallucinationGuard.suppressionReason(
-            text: "Thank you.",
-            noSpeechProb: 0.01,
-            avgLogProb: -0.18,
-            compressionRatio: 1.0,
-            hitLoopCutoff: false,
-            languageConfidence: 0.98,
-            firstTokenLogProb: -0.15,
-            audioDurationSeconds: 1.2
+        // Known silence/click phantoms ("Thank you.") are suppressed strictly via Whisper's native
+        // speech/decoding signals (step0EOSProb / noSpeechProb / firstTokenLogProb / avgLogProb)
+        XCTAssertTrue(
+            WhisperHallucinationGuard.suppressionReason(
+                text: "Thank you.",
+                noSpeechProb: 0.0,
+                avgLogProb: -0.25,
+                compressionRatio: 1.0,
+                hitLoopCutoff: false,
+                languageConfidence: 0.99,
+                firstTokenLogProb: -0.20,
+                audioDurationSeconds: 1.0,
+                step0EOSProb: 0.35
+            )?.contains("whisper_non_speech_phantom") == true
         )
-        XCTAssertNil(realThankYou)
+        XCTAssertTrue(
+            WhisperHallucinationGuard.suppressionReason(
+                text: "Thank you.",
+                noSpeechProb: 0.45,
+                avgLogProb: -0.25,
+                compressionRatio: 1.0,
+                hitLoopCutoff: false,
+                languageConfidence: 0.99,
+                firstTokenLogProb: -0.20,
+                audioDurationSeconds: 1.0,
+                step0EOSProb: 0.0
+            )?.contains("whisper_non_speech_phantom") == true
+        )
+        XCTAssertTrue(
+            WhisperHallucinationGuard.suppressionReason(
+                text: "Thank you.",
+                noSpeechProb: 0.0,
+                avgLogProb: -0.36,
+                compressionRatio: 1.0,
+                hitLoopCutoff: false,
+                languageConfidence: 0.99,
+                firstTokenLogProb: -0.98,
+                audioDurationSeconds: 1.0,
+                step0EOSProb: 0.0
+            )?.contains("whisper_non_speech_phantom") == true
+        )
+
+        // Genuine spoken "Thank you." passes even with low languageConfidence
+        XCTAssertNil(
+            WhisperHallucinationGuard.suppressionReason(
+                text: "Thank you.",
+                noSpeechProb: 0.01,
+                avgLogProb: -0.18,
+                compressionRatio: 1.0,
+                hitLoopCutoff: false,
+                languageConfidence: 0.45,
+                firstTokenLogProb: -0.15,
+                audioDurationSeconds: 1.2,
+                step0EOSProb: 0.01
+            )
+        )
 
         // Punctuation-only / empty phantom detection
         XCTAssertTrue(WhisperHallucinationGuard.isKnownNonSpeechPhantom("..."))
         XCTAssertTrue(WhisperHallucinationGuard.isKnownNonSpeechPhantom("Thank you!"))
         XCTAssertFalse(WhisperHallucinationGuard.isKnownNonSpeechPhantom("Deploy the ANE backend"))
+
+        // Other hallucination/silence guards MUST still suppress at 2.24 s
+        XCTAssertTrue(
+            WhisperHallucinationGuard.suppressionReason(
+                text: "Open the project",
+                noSpeechProb: 0.82,
+                avgLogProb: -0.30,
+                compressionRatio: 1.0,
+                hitLoopCutoff: false,
+                languageConfidence: 0.46,
+                audioDurationSeconds: 2.24
+            )?.contains("high_no_speech_prob") == true
+        )
+        XCTAssertTrue(
+            WhisperHallucinationGuard.suppressionReason(
+                text: "Open the project",
+                noSpeechProb: 0.02,
+                avgLogProb: -1.45,
+                compressionRatio: 1.0,
+                hitLoopCutoff: false,
+                languageConfidence: 0.90,
+                audioDurationSeconds: 2.24
+            )?.contains("very_low_avg_logprob") == true
+        )
+        XCTAssertTrue(
+            WhisperHallucinationGuard.suppressionReason(
+                text: String(repeating: "Loop test ", count: 30),
+                noSpeechProb: 0.02,
+                avgLogProb: -0.20,
+                compressionRatio: 3.0,
+                hitLoopCutoff: false,
+                languageConfidence: 0.90,
+                audioDurationSeconds: 2.24
+            )?.contains("high_compression_ratio") == true
+        )
+        XCTAssertEqual(
+            WhisperHallucinationGuard.suppressionReason(
+                text: "Open the project",
+                noSpeechProb: 0.02,
+                avgLogProb: -0.20,
+                compressionRatio: 1.0,
+                hitLoopCutoff: true,
+                languageConfidence: 0.90,
+                audioDurationSeconds: 2.24
+            ),
+            "repetition_loop_cutoff"
+        )
+    }
+
+    func testWhisperBeamScoringCapturesUnmaskedStep0EOSProb() throws {
+        let tokURL = repoRootURL().appendingPathComponent("experiments/models/whisper-large-v3-ane/tokenizer.json")
+        guard FileManager.default.fileExists(atPath: tokURL.path) else {
+            throw XCTSkip("Local Whisper tokenizer.json not present in experiments/models/whisper-large-v3-ane")
+        }
+        let tokenizer = try WhisperBPETokenizer(tokenizerURL: tokURL)
+        let vocab = WhisperBPETokenizer.vocabSize
+
+        // EOS dominates on step 0 -> returns > 0.90 AND still masks EOS out afterwards
+        var eosLogits = [Float](repeating: -10.0, count: vocab)
+        eosLogits[WhisperBPETokenizer.eosTokenID] = 10.0
+        eosLogits[100] = 2.0
+        let highEOS = WhisperBeamScoring.maskLogits(&eosLogits, tokenizer: tokenizer, isFirstStep: true, vocabSize: vocab)
+        XCTAssertGreaterThan(highEOS, 0.90)
+        XCTAssertEqual(eosLogits[WhisperBPETokenizer.eosTokenID], -.greatestFiniteMagnitude, "EOS must still be masked out on step 0 after sampling its probability")
+
+        // Speech token dominates on step 0 -> returns < 0.01
+        var speechLogits = [Float](repeating: -10.0, count: vocab)
+        speechLogits[WhisperBPETokenizer.eosTokenID] = 1.0
+        speechLogits[100] = 10.0
+        let lowEOS = WhisperBeamScoring.maskLogits(&speechLogits, tokenizer: tokenizer, isFirstStep: true, vocabSize: vocab)
+        XCTAssertLessThan(lowEOS, 0.01)
+
+        // Subsequent steps (isFirstStep: false) always return 0.0 and leave EOS unmasked
+        var step2Logits = [Float](repeating: -10.0, count: vocab)
+        step2Logits[WhisperBPETokenizer.eosTokenID] = 10.0
+        let step2EOS = WhisperBeamScoring.maskLogits(&step2Logits, tokenizer: tokenizer, isFirstStep: false, vocabSize: vocab)
+        XCTAssertEqual(step2EOS, 0.0)
+        XCTAssertEqual(step2Logits[WhisperBPETokenizer.eosTokenID], 10.0)
+    }
+
+    func testSuppressedWhisperTranscriptIsLoggedWithRejectedText() async throws {
+        final class MockSuppressedRunner: WhisperANERunnerProtocol, @unchecked Sendable {
+            func transcribe(
+                samples: [Float],
+                configuration: WhisperCoreMLANEConfiguration
+            ) throws -> WhisperANETranscriptionResult {
+                WhisperANETranscriptionResult(
+                    text: "",
+                    variant: .largeV3Turbo,
+                    detectedLanguage: "en",
+                    audioDurationSeconds: 1.2,
+                    melMs: 1,
+                    encoderMs: 1,
+                    decodeMs: 1,
+                    totalMs: 3,
+                    generatedTokenCount: 5,
+                    noSpeechProb: 0.01,
+                    step0EOSProb: 0.84,
+                    languageConfidence: 0.46,
+                    firstTokenLogProb: -0.90,
+                    avgLogProb: -0.88,
+                    compressionRatio: 1.0,
+                    suppressedAsSilenceOrHallucination: true,
+                    suppressionReason: "whisper_step0_eos(eos=0.84,lp=-0.88)",
+                    suppressedText: "Audible rejected phrase"
+                )
+            }
+        }
+
+        let tempLogURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-suppressed-log-\(UUID().uuidString).log")
+        let previousLogURL = SkydiveRuntimeLogger.shared.currentLogFileURL
+        SkydiveRuntimeLogger.shared.configure(logFileURL: tempLogURL, enabled: true)
+        defer {
+            SkydiveRuntimeLogger.shared.configure(logFileURL: previousLogURL, enabled: false)
+            try? FileManager.default.removeItem(at: tempLogURL)
+        }
+
+        let cfg = WhisperCoreMLANEConfiguration(variant: .largeV3Turbo, modelDirectory: "/tmp/mock-whisper")
+        let backend = WhisperCoreMLANEBackend(configuration: cfg, preloadedEngine: MockSuppressedRunner())
+        let samples = [Float](repeating: 0.02, count: 19_200)
+        await backend.debugProcessPendingUtterance(samples: samples, handler: { _ in })
+
+        let lines = SkydiveRuntimeLogger.shared.recentLines(limit: 40)
+        let matching = lines.first {
+            $0.contains("[stt.whisper]")
+                && $0.contains("suppressed reason=whisper_step0_eos")
+                && $0.contains("eos=0.84")
+                && $0.contains("text=\"Audible rejected phrase\"")
+        }
+        XCTAssertNotNil(matching, "Expected suppressed log line to include rejected text and eos; got: \(lines)")
     }
 
     // MARK: - 3. Pure-Swift Whisper BPE Tokenizer Edge Cases (Multilingual UTF-8 + Language Codes)

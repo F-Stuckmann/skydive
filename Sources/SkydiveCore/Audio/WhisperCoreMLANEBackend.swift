@@ -648,6 +648,7 @@ public struct WhisperANETranscriptionResult: Codable, Sendable, Equatable {
     public let totalMs: Double
     public let generatedTokenCount: Int
     public let noSpeechProb: Float
+    public let step0EOSProb: Float
     public let languageConfidence: Float
     public let firstTokenLogProb: Float
     public let minTokenLogProb: Float
@@ -655,6 +656,7 @@ public struct WhisperANETranscriptionResult: Codable, Sendable, Equatable {
     public let compressionRatio: Double
     public let suppressedAsSilenceOrHallucination: Bool
     public let suppressionReason: String?
+    public let suppressedText: String?
     public let usedBeamRescore: Bool
     public let generatedTokenIDs: [Int]
     public let speculativeStats: WhisperSpeculativeDecodeStats?
@@ -670,6 +672,7 @@ public struct WhisperANETranscriptionResult: Codable, Sendable, Equatable {
         totalMs: Double,
         generatedTokenCount: Int,
         noSpeechProb: Float,
+        step0EOSProb: Float = 0.0,
         languageConfidence: Float = 1.0,
         firstTokenLogProb: Float = 0.0,
         minTokenLogProb: Float = 0.0,
@@ -677,6 +680,7 @@ public struct WhisperANETranscriptionResult: Codable, Sendable, Equatable {
         compressionRatio: Double,
         suppressedAsSilenceOrHallucination: Bool = false,
         suppressionReason: String? = nil,
+        suppressedText: String? = nil,
         usedBeamRescore: Bool = false,
         generatedTokenIDs: [Int] = [],
         speculativeStats: WhisperSpeculativeDecodeStats? = nil
@@ -691,6 +695,7 @@ public struct WhisperANETranscriptionResult: Codable, Sendable, Equatable {
         self.totalMs = totalMs
         self.generatedTokenCount = generatedTokenCount
         self.noSpeechProb = noSpeechProb
+        self.step0EOSProb = step0EOSProb
         self.languageConfidence = languageConfidence
         self.firstTokenLogProb = firstTokenLogProb
         self.minTokenLogProb = minTokenLogProb
@@ -698,9 +703,36 @@ public struct WhisperANETranscriptionResult: Codable, Sendable, Equatable {
         self.compressionRatio = compressionRatio
         self.suppressedAsSilenceOrHallucination = suppressedAsSilenceOrHallucination
         self.suppressionReason = suppressionReason
+        self.suppressedText = suppressedText
         self.usedBeamRescore = usedBeamRescore
         self.generatedTokenIDs = generatedTokenIDs
         self.speculativeStats = speculativeStats
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.text = try c.decode(String.self, forKey: .text)
+        self.variant = try c.decode(WhisperCoreMLANEVariant.self, forKey: .variant)
+        self.detectedLanguage = try c.decode(String.self, forKey: .detectedLanguage)
+        self.audioDurationSeconds = try c.decode(Double.self, forKey: .audioDurationSeconds)
+        self.melMs = try c.decode(Double.self, forKey: .melMs)
+        self.encoderMs = try c.decode(Double.self, forKey: .encoderMs)
+        self.decodeMs = try c.decode(Double.self, forKey: .decodeMs)
+        self.totalMs = try c.decode(Double.self, forKey: .totalMs)
+        self.generatedTokenCount = try c.decode(Int.self, forKey: .generatedTokenCount)
+        self.noSpeechProb = try c.decode(Float.self, forKey: .noSpeechProb)
+        self.step0EOSProb = try c.decodeIfPresent(Float.self, forKey: .step0EOSProb) ?? 0.0
+        self.languageConfidence = try c.decode(Float.self, forKey: .languageConfidence)
+        self.firstTokenLogProb = try c.decode(Float.self, forKey: .firstTokenLogProb)
+        self.minTokenLogProb = try c.decode(Float.self, forKey: .minTokenLogProb)
+        self.avgLogProb = try c.decode(Float.self, forKey: .avgLogProb)
+        self.compressionRatio = try c.decode(Double.self, forKey: .compressionRatio)
+        self.suppressedAsSilenceOrHallucination = try c.decode(Bool.self, forKey: .suppressedAsSilenceOrHallucination)
+        self.suppressionReason = try c.decodeIfPresent(String.self, forKey: .suppressionReason)
+        self.suppressedText = try c.decodeIfPresent(String.self, forKey: .suppressedText)
+        self.usedBeamRescore = try c.decode(Bool.self, forKey: .usedBeamRescore)
+        self.generatedTokenIDs = try c.decode([Int].self, forKey: .generatedTokenIDs)
+        self.speculativeStats = try c.decodeIfPresent(WhisperSpeculativeDecodeStats.self, forKey: .speculativeStats)
     }
 }
 
@@ -949,10 +981,11 @@ public enum WhisperHallucinationGuard {
         return false
     }
 
-    /// Evaluates post-decode silence & hallucination criteria using Whisper's own native signals
-    /// (`noSpeechProb`, `languageConfidence`, `firstTokenLogProb`, `avgLogProb`, `compressionRatio`,
-    /// and repetition loop cutoff); returns a suppression reason string if the transcript must be dropped,
-    /// or `nil` if valid speech.
+    /// Evaluates post-decode silence & hallucination criteria using Whisper's own canonical native signals
+    /// (`noSpeechProb`, `step0EOSProb`, `firstTokenLogProb`, `avgLogProb`, `compressionRatio`, and
+    /// repetition loop cutoff). Language-ID certainty (`languageConfidence`) is intentionally NOT used
+    /// to reject speech because bilingual/accented/technical speech legitimately splits probability mass
+    /// across multiple languages.
     public static func suppressionReason(
         text: String,
         noSpeechProb: Float,
@@ -964,7 +997,8 @@ public enum WhisperHallucinationGuard {
         compressionRatioThreshold: Double = 2.2,
         languageConfidence: Float = 1.0,
         firstTokenLogProb: Float = 0.0,
-        audioDurationSeconds: Double = 3.0
+        audioDurationSeconds: Double = 3.0,
+        step0EOSProb: Float = 0.0
     ) -> String? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return "empty_output" }
@@ -981,23 +1015,26 @@ public enum WhisperHallucinationGuard {
         if trimmed.count >= 32 && compressionRatio > compressionRatioThreshold {
             return String(format: "high_compression_ratio(%.2f)", compressionRatio)
         }
-        // Native Whisper language-ID speech confidence checks (critical for distilled v3-turbo where
-        // `<|nospeech|>` is near-zero on non-speech clicks/noise, while language confidence drops to ~0.4–0.65).
-        if languageConfidence < 0.50 && avgLogProb < -0.35 {
-            return String(format: "very_low_language_confidence(lc=%.2f,lp=%.2f)", languageConfidence, avgLogProb)
+        // Native Whisper step-0 `<|endoftext|>` signal captured BEFORE `beginSuppressTokens` masks 50257.
+        // Works structurally across both Large-v3 and distilled v3-Turbo (where `<|nospeech|>` can be near 0).
+        if step0EOSProb >= 0.70 || (step0EOSProb >= 0.50 && avgLogProb < -0.50) {
+            return String(format: "whisper_step0_eos(eos=%.2f,lp=%.2f)", step0EOSProb, avgLogProb)
         }
-        if languageConfidence < 0.68 && (firstTokenLogProb < -0.75 || avgLogProb < -0.55) {
-            return String(format: "low_speech_confidence_non_speech(lc=%.2f,ft=%.2f,lp=%.2f)", languageConfidence, firstTokenLogProb, avgLogProb)
-        }
-        // Known Whisper silence/click phantoms ("Thank you.", "Okay.", "You", etc.) rejected whenever
-        // Whisper's own confidence is weak, while preserving clear genuinely spoken "Thank you."
+        // Known Whisper silence/click phantoms ("Thank you.", "Okay.", "You", etc.) rejected strictly
+        // using Whisper's native speech/decoding signals (never language-ID certainty).
         if isKnownNonSpeechPhantom(trimmed) {
-            let weakConfidence = languageConfidence < 0.85
+            let weakSpeechSignal = noSpeechProb >= 0.40
+                || step0EOSProb >= 0.25
                 || firstTokenLogProb < -0.70
                 || avgLogProb < -0.60
-                || (audioDurationSeconds < 2.2 && languageConfidence < 0.92)
-            if weakConfidence {
-                return String(format: "whisper_non_speech_phantom(lc=%.2f,ft=%.2f,lp=%.2f)", languageConfidence, firstTokenLogProb, avgLogProb)
+            if weakSpeechSignal {
+                return String(
+                    format: "whisper_non_speech_phantom(ns=%.2f,eos=%.2f,ft=%.2f,lp=%.2f)",
+                    noSpeechProb,
+                    step0EOSProb,
+                    firstTokenLogProb,
+                    avgLogProb
+                )
             }
         }
         return nil
@@ -1300,25 +1337,33 @@ extension WhisperANERunnerProtocol {
 }
 
 internal enum WhisperBeamScoring {
+    @discardableResult
     static func maskLogits(
         _ logits: inout [Float],
         tokenizer: WhisperBPETokenizer,
         isFirstStep: Bool,
         vocabSize: Int
-    ) {
+    ) -> Float {
         for sid in tokenizer.suppressTokens where sid < vocabSize {
             logits[sid] = -.greatestFiniteMagnitude
-        }
-        if isFirstStep {
-            for sid in tokenizer.beginSuppressTokens where sid < vocabSize {
-                logits[sid] = -.greatestFiniteMagnitude
-            }
         }
         if WhisperBPETokenizer.firstTimestampTokenID < vocabSize {
             for tid in WhisperBPETokenizer.firstTimestampTokenID..<vocabSize {
                 logits[tid] = -.greatestFiniteMagnitude
             }
         }
+        var step0EOSProb: Float = 0.0
+        if isFirstStep {
+            let eosID = WhisperBPETokenizer.eosTokenID
+            if eosID < vocabSize, logits[eosID].isFinite {
+                let (_, lse) = computeMaxAndLogSumExp(logits)
+                step0EOSProb = Float(exp(Double(logits[eosID] - lse)))
+            }
+            for sid in tokenizer.beginSuppressTokens where sid < vocabSize {
+                logits[sid] = -.greatestFiniteMagnitude
+            }
+        }
+        return step0EOSProb
     }
 
     static func computeMaxAndLogSumExp(_ logits: [Float]) -> (maxVal: Float, logSumExp: Float) {
@@ -1786,6 +1831,7 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
             : WhisperHotwordBiasTrie(terms: decodingOptions.trieBiasTerms, tokenizer: tokenizer)
 
         var chunkTexts: [String] = []
+        var suppressedChunkTexts: [String] = []
         var totalMelMs = 0.0
         var totalEncMs = 0.0
         var totalDecMs = 0.0
@@ -1794,6 +1840,7 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
         var lastSpecStats: WhisperSpeculativeDecodeStats?
         var lastDetectedLang = configuration.language
         var maxNoSpeech: Float = 0
+        var maxStep0EOS: Float = 0
         var minLangConf: Float = 1.0
         var minFirstTokLP: Float = 0
         var minTokenLP: Float = 0
@@ -1824,6 +1871,7 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
             if let sp = chunkRes.speculativeStats { lastSpecStats = sp }
             lastDetectedLang = chunkRes.detectedLanguage
             maxNoSpeech = max(maxNoSpeech, chunkRes.noSpeechProb)
+            maxStep0EOS = max(maxStep0EOS, chunkRes.step0EOSProb)
             minLangConf = min(minLangConf, chunkRes.languageConfidence)
             if chunkRes.generatedTokenCount > 0 {
                 minAvgLogProb = (minAvgLogProb == 0) ? chunkRes.avgLogProb : min(minAvgLogProb, chunkRes.avgLogProb)
@@ -1837,6 +1885,9 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                 suppressedAll = false
             } else {
                 lastSuppression = chunkRes.suppressionReason
+                if let dropped = chunkRes.suppressedText, !dropped.isEmpty {
+                    suppressedChunkTexts.append(dropped)
+                }
             }
             offset = end
         }
@@ -1853,6 +1904,7 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
             totalMs: (CFAbsoluteTimeGetCurrent() - tTotal0) * 1000.0,
             generatedTokenCount: totalGenTokens,
             noSpeechProb: maxNoSpeech,
+            step0EOSProb: maxStep0EOS,
             languageConfidence: minLangConf,
             firstTokenLogProb: minFirstTokLP,
             minTokenLogProb: minTokenLP,
@@ -1860,6 +1912,7 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
             compressionRatio: maxCompRatio,
             suppressedAsSilenceOrHallucination: suppressedAll,
             suppressionReason: suppressedAll ? lastSuppression : nil,
+            suppressedText: (suppressedAll && !suppressedChunkTexts.isEmpty) ? suppressedChunkTexts.joined(separator: " ") : nil,
             usedBeamRescore: anyBeamRescore,
             generatedTokenIDs: allGenTokenIDs,
             speculativeStats: lastSpecStats
@@ -1872,6 +1925,7 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
         let generatedTokenCount: Int
         let generatedTokenIDs: [Int]
         let noSpeechProb: Float
+        let step0EOSProb: Float
         let languageConfidence: Float
         let firstTokenLogProb: Float
         let minTokenLogProb: Float
@@ -1882,6 +1936,42 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
         let decodeMs: Double
         let usedBeamRescore: Bool
         let speculativeStats: WhisperSpeculativeDecodeStats?
+
+        init(
+            rawText: String,
+            detectedLanguage: String,
+            generatedTokenCount: Int,
+            generatedTokenIDs: [Int],
+            noSpeechProb: Float,
+            step0EOSProb: Float = 0.0,
+            languageConfidence: Float,
+            firstTokenLogProb: Float,
+            minTokenLogProb: Float,
+            avgLogProb: Float,
+            compressionRatio: Double,
+            hitLoopCutoff: Bool,
+            suppressionReason: String?,
+            decodeMs: Double,
+            usedBeamRescore: Bool,
+            speculativeStats: WhisperSpeculativeDecodeStats?
+        ) {
+            self.rawText = rawText
+            self.detectedLanguage = detectedLanguage
+            self.generatedTokenCount = generatedTokenCount
+            self.generatedTokenIDs = generatedTokenIDs
+            self.noSpeechProb = noSpeechProb
+            self.step0EOSProb = step0EOSProb
+            self.languageConfidence = languageConfidence
+            self.firstTokenLogProb = firstTokenLogProb
+            self.minTokenLogProb = minTokenLogProb
+            self.avgLogProb = avgLogProb
+            self.compressionRatio = compressionRatio
+            self.hitLoopCutoff = hitLoopCutoff
+            self.suppressionReason = suppressionReason
+            self.decodeMs = decodeMs
+            self.usedBeamRescore = usedBeamRescore
+            self.speculativeStats = speculativeStats
+        }
     }
 
     private struct V2BeamHypothesis {
@@ -2026,14 +2116,9 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
             if let existing = cachedAutoLang {
                 return existing
             }
-            if let explicitID = tokenizer.resolveLanguageTokenID(configuration.language) {
-                let code = tokenizer.idToLanguageCode[explicitID] ?? configuration.language
-                let info = (langID: explicitID, langCode: code, confidence: Float(1.0), sotNoSpeechProb: Float(0.0))
-                cachedAutoLang = info
-                return info
-            }
-            // Run bare `[<|sot|>]` at position 0 BEFORE `<|startofprev|>` so prompt prose
-            // never corrupts Whisper's native language-ID certainty distribution.
+            // Always run bare `[<|sot|>]` at position 0 BEFORE `<|startofprev|>` so prompt prose
+            // never suppresses Whisper's native `<|nospeech|>` probability (even when an explicit
+            // language is configured) or corrupts auto language detection.
             let zeroVal = Float16(0.0)
             let oneVal = Float16(1.0)
             let negInf = Float16(-10000.0)
@@ -2067,8 +2152,16 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
             let (detectedLangID, confidence) = WhisperHallucinationGuard.detectLanguageAndConfidence(
                 fromSOTLogits: logitsScratch
             )
-            let code = tokenizer.idToLanguageCode[detectedLangID] ?? "en"
-            let info = (langID: detectedLangID, langCode: code, confidence: confidence, sotNoSpeechProb: sotNoSpeech)
+            let langID: Int
+            let code: String
+            if let explicitID = tokenizer.resolveLanguageTokenID(configuration.language) {
+                langID = explicitID
+                code = tokenizer.idToLanguageCode[explicitID] ?? configuration.language
+            } else {
+                langID = detectedLangID
+                code = tokenizer.idToLanguageCode[detectedLangID] ?? "en"
+            }
+            let info = (langID: langID, langCode: code, confidence: confidence, sotNoSpeechProb: sotNoSpeech)
             cachedAutoLang = info
             return info
         }
@@ -2246,6 +2339,7 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                 var sumLogProb: Double = 0
                 var firstTokLP: Float = 0
                 var minTokLP: Float = 0
+                var step0EOSProb: Float = 0
                 var hitLoopCutoff = false
 
                 var verifyCalls = 0
@@ -2308,12 +2402,16 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                     var batchTrieNodes = specTrieNodes
                     for i in 0..<batchLen {
                         convertLogits(vLogits, rowIndex: i, into: &logitsScratch)
-                        WhisperBeamScoring.maskLogits(
+                        let isFirst = isVeryFirstUtteranceStep && i == 0
+                        let eosProb = WhisperBeamScoring.maskLogits(
                             &logitsScratch,
                             tokenizer: tokenizer,
-                            isFirstStep: isVeryFirstUtteranceStep && i == 0,
+                            isFirstStep: isFirst,
                             vocabSize: Self.vocabSize
                         )
+                        if isFirst {
+                            step0EOSProb = eosProb
+                        }
                         let (_, rawLSE) = WhisperBeamScoring.computeMaxAndLogSumExp(logitsScratch)
                         let predTok: Int
                         if let trieRef = activeTrie {
@@ -2393,7 +2491,8 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                     compressionRatioThreshold: configuration.compressionRatioThreshold,
                     languageConfidence: langConfidence,
                     firstTokenLogProb: firstTokLP,
-                    audioDurationSeconds: durationSec
+                    audioDurationSeconds: durationSec,
+                    step0EOSProb: step0EOSProb
                 )
                 let specStats = WhisperSpeculativeDecodeStats(
                     verifyCalls: verifyCalls,
@@ -2409,6 +2508,7 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                     generatedTokenCount: generatedIDs.count,
                     generatedTokenIDs: generatedIDs,
                     noSpeechProb: noSpeechProb,
+                    step0EOSProb: step0EOSProb,
                     languageConfidence: langConfidence,
                     firstTokenLogProb: firstTokLP,
                     minTokenLogProb: minTokLP,
@@ -2433,11 +2533,13 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                 var sumLogProb: Double = 0
                 var firstTokLP: Float = 0
                 var minTokLP: Float = 0
+                var step0EOSProb: Float = 0
                 var hitLoopCutoff = false
 
                 for step in 0..<decodeCap {
                     convertLogits(stepLogits, into: &logitsScratch)
-                    WhisperBeamScoring.maskLogits(&logitsScratch, tokenizer: tokenizer, isFirstStep: step == 0, vocabSize: Self.vocabSize)
+                    let eosProb = WhisperBeamScoring.maskLogits(&logitsScratch, tokenizer: tokenizer, isFirstStep: step == 0, vocabSize: Self.vocabSize)
+                    if step == 0 { step0EOSProb = eosProb }
                     let (_, rawLSE) = WhisperBeamScoring.computeMaxAndLogSumExp(logitsScratch)
 
                     let nextTok: Int
@@ -2496,7 +2598,8 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                     compressionRatioThreshold: configuration.compressionRatioThreshold,
                     languageConfidence: langConfidence,
                     firstTokenLogProb: firstTokLP,
-                    audioDurationSeconds: durationSec
+                    audioDurationSeconds: durationSec,
+                    step0EOSProb: step0EOSProb
                 )
 
                 return DecodedPassOutput(
@@ -2505,6 +2608,7 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                     generatedTokenCount: generatedIDs.count,
                     generatedTokenIDs: generatedIDs,
                     noSpeechProb: noSpeechProb,
+                    step0EOSProb: step0EOSProb,
                     languageConfidence: langConfidence,
                     firstTokenLogProb: firstTokLP,
                     minTokenLogProb: minTokLP,
@@ -2523,6 +2627,7 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
             var initialRawLogits = [Float](repeating: 0, count: Self.vocabSize)
             convertLogits(stepLogits, into: &initialRawLogits)
 
+            var beamStep0EOSProb: Float = 0
             var beams: [V2BeamHypothesis] = [
                 V2BeamHypothesis(
                     slot: 0,
@@ -2550,7 +2655,8 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                         continue
                     }
                     logitsScratch = beam.lastRawLogits
-                    WhisperBeamScoring.maskLogits(&logitsScratch, tokenizer: tokenizer, isFirstStep: step == 0, vocabSize: Self.vocabSize)
+                    let eosProb = WhisperBeamScoring.maskLogits(&logitsScratch, tokenizer: tokenizer, isFirstStep: step == 0, vocabSize: Self.vocabSize)
+                    if step == 0 { beamStep0EOSProb = eosProb }
                     let (rawMax, rawLSE) = WhisperBeamScoring.computeMaxAndLogSumExp(logitsScratch)
 
                     let topCands: [(token: Int, logProb: Float)]
@@ -2698,7 +2804,8 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                 compressionRatioThreshold: configuration.compressionRatioThreshold,
                 languageConfidence: langConfidence,
                 firstTokenLogProb: winner.firstTokenLogProb,
-                audioDurationSeconds: durationSec
+                audioDurationSeconds: durationSec,
+                step0EOSProb: beamStep0EOSProb
             )
 
             return DecodedPassOutput(
@@ -2707,6 +2814,7 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                 generatedTokenCount: winner.tokens.count,
                 generatedTokenIDs: winner.tokens,
                 noSpeechProb: noSpeechProb,
+                step0EOSProb: beamStep0EOSProb,
                 languageConfidence: langConfidence,
                 firstTokenLogProb: winner.firstTokenLogProb,
                 minTokenLogProb: winner.minTokenLogProb,
@@ -2734,6 +2842,7 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                     generatedTokenCount: retryPass.generatedTokenCount,
                     generatedTokenIDs: retryPass.generatedTokenIDs,
                     noSpeechProb: retryPass.noSpeechProb,
+                    step0EOSProb: retryPass.step0EOSProb,
                     languageConfidence: retryPass.languageConfidence,
                     firstTokenLogProb: retryPass.firstTokenLogProb,
                     minTokenLogProb: retryPass.minTokenLogProb,
@@ -2760,6 +2869,7 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                     generatedTokenCount: beamPass.generatedTokenCount,
                     generatedTokenIDs: beamPass.generatedTokenIDs,
                     noSpeechProb: beamPass.noSpeechProb,
+                    step0EOSProb: beamPass.step0EOSProb,
                     languageConfidence: beamPass.languageConfidence,
                     firstTokenLogProb: beamPass.firstTokenLogProb,
                     minTokenLogProb: beamPass.minTokenLogProb,
@@ -2789,6 +2899,7 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
             totalMs: (CFAbsoluteTimeGetCurrent() - tChunk0) * 1000.0,
             generatedTokenCount: finalPass.generatedTokenCount,
             noSpeechProb: finalPass.noSpeechProb,
+            step0EOSProb: finalPass.step0EOSProb,
             languageConfidence: finalPass.languageConfidence,
             firstTokenLogProb: finalPass.firstTokenLogProb,
             minTokenLogProb: finalPass.minTokenLogProb,
@@ -2796,6 +2907,7 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
             compressionRatio: finalPass.compressionRatio,
             suppressedAsSilenceOrHallucination: finalPass.suppressionReason != nil,
             suppressionReason: finalPass.suppressionReason,
+            suppressedText: (finalPass.suppressionReason != nil && !finalPass.rawText.isEmpty) ? finalPass.rawText : nil,
             usedBeamRescore: finalPass.usedBeamRescore,
             generatedTokenIDs: finalPass.generatedTokenIDs,
             speculativeStats: finalPass.speculativeStats
@@ -2926,12 +3038,14 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
 
         // Split long utterances (>30s) into 30s chunks cleanly.
         var chunkTexts: [String] = []
+        var suppressedChunkTexts: [String] = []
         var totalMelMs = 0.0
         var totalEncMs = 0.0
         var totalDecMs = 0.0
         var totalGenTokens = 0
         var lastDetectedLang = configuration.language
         var maxNoSpeech: Float = 0
+        var maxStep0EOS: Float = 0
         var minLangConf: Float = 1.0
         var minFirstTokLP: Float = 0
         var minTokenLP: Float = 0
@@ -2957,6 +3071,7 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
             totalGenTokens += chunkRes.generatedTokenCount
             lastDetectedLang = chunkRes.detectedLanguage
             maxNoSpeech = max(maxNoSpeech, chunkRes.noSpeechProb)
+            maxStep0EOS = max(maxStep0EOS, chunkRes.step0EOSProb)
             minLangConf = min(minLangConf, chunkRes.languageConfidence)
             if chunkRes.generatedTokenCount > 0 {
                 minAvgLogProb = (minAvgLogProb == 0) ? chunkRes.avgLogProb : min(minAvgLogProb, chunkRes.avgLogProb)
@@ -2970,6 +3085,9 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
                 suppressedAll = false
             } else {
                 lastSuppression = chunkRes.suppressionReason
+                if let dropped = chunkRes.suppressedText, !dropped.isEmpty {
+                    suppressedChunkTexts.append(dropped)
+                }
             }
             offset = end
         }
@@ -2986,6 +3104,7 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
             totalMs: (CFAbsoluteTimeGetCurrent() - tTotal0) * 1000.0,
             generatedTokenCount: totalGenTokens,
             noSpeechProb: maxNoSpeech,
+            step0EOSProb: maxStep0EOS,
             languageConfidence: minLangConf,
             firstTokenLogProb: minFirstTokLP,
             minTokenLogProb: minTokenLP,
@@ -2993,6 +3112,7 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
             compressionRatio: maxCompRatio,
             suppressedAsSilenceOrHallucination: suppressedAll,
             suppressionReason: suppressedAll ? lastSuppression : nil,
+            suppressedText: (suppressedAll && !suppressedChunkTexts.isEmpty) ? suppressedChunkTexts.joined(separator: " ") : nil,
             usedBeamRescore: anyBeamRescore
         )
     }
@@ -3003,6 +3123,7 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
         let generatedTokenCount: Int
         let generatedTokenIDs: [Int]
         let noSpeechProb: Float
+        let step0EOSProb: Float
         let languageConfidence: Float
         let firstTokenLogProb: Float
         let minTokenLogProb: Float
@@ -3013,6 +3134,42 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
         let decodeMs: Double
         let usedBeamRescore: Bool
         let speculativeStats: WhisperSpeculativeDecodeStats?
+
+        init(
+            rawText: String,
+            detectedLanguage: String,
+            generatedTokenCount: Int,
+            generatedTokenIDs: [Int],
+            noSpeechProb: Float,
+            step0EOSProb: Float = 0.0,
+            languageConfidence: Float,
+            firstTokenLogProb: Float,
+            minTokenLogProb: Float,
+            avgLogProb: Float,
+            compressionRatio: Double,
+            hitLoopCutoff: Bool,
+            suppressionReason: String?,
+            decodeMs: Double,
+            usedBeamRescore: Bool,
+            speculativeStats: WhisperSpeculativeDecodeStats?
+        ) {
+            self.rawText = rawText
+            self.detectedLanguage = detectedLanguage
+            self.generatedTokenCount = generatedTokenCount
+            self.generatedTokenIDs = generatedTokenIDs
+            self.noSpeechProb = noSpeechProb
+            self.step0EOSProb = step0EOSProb
+            self.languageConfidence = languageConfidence
+            self.firstTokenLogProb = firstTokenLogProb
+            self.minTokenLogProb = minTokenLogProb
+            self.avgLogProb = avgLogProb
+            self.compressionRatio = compressionRatio
+            self.hitLoopCutoff = hitLoopCutoff
+            self.suppressionReason = suppressionReason
+            self.decodeMs = decodeMs
+            self.usedBeamRescore = usedBeamRescore
+            self.speculativeStats = speculativeStats
+        }
     }
 
     private struct V1BeamHypothesis {
@@ -3261,11 +3418,13 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
                 var sumLogProb: Double = 0
                 var firstTokLP: Float = 0
                 var minTokLP: Float = 0
+                var step0EOSProb: Float = 0
                 var hitLoopCutoff = false
 
                 for step in 0..<decodeCap {
                     convertLogitsToFloat(stepLogits, into: &logitsScratch)
-                    WhisperBeamScoring.maskLogits(&logitsScratch, tokenizer: tokenizer, isFirstStep: step == 0, vocabSize: vocabSize)
+                    let eosProb = WhisperBeamScoring.maskLogits(&logitsScratch, tokenizer: tokenizer, isFirstStep: step == 0, vocabSize: vocabSize)
+                    if step == 0 { step0EOSProb = eosProb }
                     let (_, rawLSE) = WhisperBeamScoring.computeMaxAndLogSumExp(logitsScratch)
 
                     let nextTok: Int
@@ -3324,7 +3483,8 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
                     compressionRatioThreshold: configuration.compressionRatioThreshold,
                     languageConfidence: langConfidence,
                     firstTokenLogProb: firstTokLP,
-                    audioDurationSeconds: durationSec
+                    audioDurationSeconds: durationSec,
+                    step0EOSProb: step0EOSProb
                 )
 
                 return DecodedPassOutput(
@@ -3333,6 +3493,7 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
                     generatedTokenCount: generatedIDs.count,
                     generatedTokenIDs: generatedIDs,
                     noSpeechProb: noSpeechProb,
+                    step0EOSProb: step0EOSProb,
                     languageConfidence: langConfidence,
                     firstTokenLogProb: firstTokLP,
                     minTokenLogProb: minTokLP,
@@ -3359,6 +3520,7 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
             var initialRawLogits = [Float](repeating: 0, count: vocabSize)
             convertLogitsToFloat(stepLogits, into: &initialRawLogits)
 
+            var beamStep0EOSProb: Float = 0
             var beams: [V1BeamHypothesis] = [
                 V1BeamHypothesis(
                     slot: 0,
@@ -3386,7 +3548,8 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
                         continue
                     }
                     logitsScratch = beam.lastRawLogits
-                    WhisperBeamScoring.maskLogits(&logitsScratch, tokenizer: tokenizer, isFirstStep: step == 0, vocabSize: vocabSize)
+                    let eosProb = WhisperBeamScoring.maskLogits(&logitsScratch, tokenizer: tokenizer, isFirstStep: step == 0, vocabSize: vocabSize)
+                    if step == 0 { beamStep0EOSProb = eosProb }
                     let (rawMax, rawLSE) = WhisperBeamScoring.computeMaxAndLogSumExp(logitsScratch)
 
                     let topCands: [(token: Int, logProb: Float)]
@@ -3536,7 +3699,8 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
                 compressionRatioThreshold: configuration.compressionRatioThreshold,
                 languageConfidence: langConfidence,
                 firstTokenLogProb: winner.firstTokenLogProb,
-                audioDurationSeconds: durationSec
+                audioDurationSeconds: durationSec,
+                step0EOSProb: beamStep0EOSProb
             )
 
             return DecodedPassOutput(
@@ -3545,6 +3709,7 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
                 generatedTokenCount: winner.tokens.count,
                 generatedTokenIDs: winner.tokens,
                 noSpeechProb: noSpeechProb,
+                step0EOSProb: beamStep0EOSProb,
                 languageConfidence: langConfidence,
                 firstTokenLogProb: winner.firstTokenLogProb,
                 minTokenLogProb: winner.minTokenLogProb,
@@ -3572,6 +3737,7 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
                     generatedTokenCount: retryPass.generatedTokenCount,
                     generatedTokenIDs: retryPass.generatedTokenIDs,
                     noSpeechProb: retryPass.noSpeechProb,
+                    step0EOSProb: retryPass.step0EOSProb,
                     languageConfidence: retryPass.languageConfidence,
                     firstTokenLogProb: retryPass.firstTokenLogProb,
                     minTokenLogProb: retryPass.minTokenLogProb,
@@ -3598,6 +3764,7 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
                     generatedTokenCount: beamPass.generatedTokenCount,
                     generatedTokenIDs: beamPass.generatedTokenIDs,
                     noSpeechProb: beamPass.noSpeechProb,
+                    step0EOSProb: beamPass.step0EOSProb,
                     languageConfidence: beamPass.languageConfidence,
                     firstTokenLogProb: beamPass.firstTokenLogProb,
                     minTokenLogProb: beamPass.minTokenLogProb,
@@ -3627,6 +3794,7 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
             totalMs: (CFAbsoluteTimeGetCurrent() - tChunk0) * 1000.0,
             generatedTokenCount: finalPass.generatedTokenCount,
             noSpeechProb: finalPass.noSpeechProb,
+            step0EOSProb: finalPass.step0EOSProb,
             languageConfidence: finalPass.languageConfidence,
             firstTokenLogProb: finalPass.firstTokenLogProb,
             minTokenLogProb: finalPass.minTokenLogProb,
@@ -3634,6 +3802,7 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
             compressionRatio: finalPass.compressionRatio,
             suppressedAsSilenceOrHallucination: finalPass.suppressionReason != nil,
             suppressionReason: finalPass.suppressionReason,
+            suppressedText: (finalPass.suppressionReason != nil && !finalPass.rawText.isEmpty) ? finalPass.rawText : nil,
             usedBeamRescore: finalPass.usedBeamRescore,
             generatedTokenIDs: finalPass.generatedTokenIDs,
             speculativeStats: finalPass.speculativeStats
@@ -4421,7 +4590,7 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
                 SkydiveRuntimeLogger.shared.info(
                     "stt.whisper",
                     String(
-                        format: "suppressed reason=%@ dur=%.2fs rms=%.4f peak=%.4f lang=%@(%.2f) ns=%.2f ft=%.2f lp=%.2f ms=%.0f",
+                        format: "suppressed reason=%@ dur=%.2fs rms=%.4f peak=%.4f lang=%@(%.2f) ns=%.2f eos=%.2f ft=%.2f lp=%.2f ms=%.0f text=\"%@\"",
                         reason,
                         result.audioDurationSeconds,
                         segRMS,
@@ -4429,9 +4598,11 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
                         result.detectedLanguage,
                         result.languageConfidence,
                         result.noSpeechProb,
+                        result.step0EOSProb,
                         result.firstTokenLogProb,
                         result.avgLogProb,
-                        result.totalMs
+                        result.totalMs,
+                        result.suppressedText ?? ""
                     )
                 )
             } else if !cleaned.isEmpty {

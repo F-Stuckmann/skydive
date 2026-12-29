@@ -825,16 +825,23 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
                 SkydiveRuntimeLogger.shared.info(
                     "stt.whisper_spec",
                     String(
-                        format: "suppressed reason=%@ release=%@ dur=%.2fs rms=%.4f floor=%.4f ms=%.0f waitSpecMs=%.0f pre=%@ drafts=%d",
+                        format: "suppressed reason=%@ release=%@ dur=%.2fs rms=%.4f floor=%.4f lang=%@(%.2f) ns=%.2f eos=%.2f ft=%.2f lp=%.2f ms=%.0f waitSpecMs=%.0f pre=%@ drafts=%d text=\"%@\"",
                         reason,
                         job.completionReason.rawValue,
                         result.audioDurationSeconds,
                         segRMS,
                         floorRMS,
+                        result.detectedLanguage,
+                        result.languageConfidence,
+                        result.noSpeechProb,
+                        result.step0EOSProb,
+                        result.firstTokenLogProb,
+                        result.avgLogProb,
                         result.totalMs,
                         waitSpecMs,
                         usablePreEncoded != nil ? "hit" : "miss",
-                        usableDraftTokens.count
+                        usableDraftTokens.count,
+                        result.suppressedText ?? ""
                     )
                 )
             } else if !cleaned.isEmpty {
