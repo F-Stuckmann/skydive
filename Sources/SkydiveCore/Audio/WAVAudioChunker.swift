@@ -68,6 +68,12 @@ public struct HysteresisVAD: Sendable {
     public private(set) var lastUtteranceTrailingSafeForPreEncode: Bool = true
     public private(set) var lastSpeechProbability: Float = 0
     public private(set) var lastCompletionReason: CompletionReason = .none
+    public private(set) var lastUtteranceHangoverMs: Double = 0
+
+    /// Returns and resets accumulated neural VAD frame timing statistics (frames, avgMs, maxMs).
+    public func consumeNeuralVADTimingStats() -> (frames: Int, avgMs: Double, maxMs: Double) {
+        neuralScorer?.consumeTimingStats() ?? (0, 0, 0)
+    }
 
     public init(
         onsetThreshold: Float = 0.008,
@@ -384,7 +390,9 @@ public struct HysteresisVAD: Sendable {
             }
 
             if silenceDuration >= hangoverSeconds || accumulatedDuration >= maxUtteranceSeconds {
-                lastCompletionReason = (silenceDuration >= hangoverSeconds) ? .hangover : .maxDuration
+                let completedByHangover = (silenceDuration >= hangoverSeconds)
+                lastCompletionReason = completedByHangover ? .hangover : .maxDuration
+                lastUtteranceHangoverMs = completedByHangover ? (silenceDuration * 1000.0) : 0.0
                 lastUtteranceTrailingSafeForPreEncode = !hasActivePreEncodeSnapshot
                     || maxTrailingSpeechProbSincePreEncode < neuralReleaseThreshold
                 let completed = speechBuffer
@@ -605,7 +613,9 @@ public struct HysteresisVAD: Sendable {
         }
 
         if silenceDuration >= hangoverSeconds || accumulatedDuration >= maxUtteranceSeconds {
-            lastCompletionReason = (silenceDuration >= hangoverSeconds) ? .hangover : .maxDuration
+            let completedByHangover = (silenceDuration >= hangoverSeconds)
+            lastCompletionReason = completedByHangover ? .hangover : .maxDuration
+            lastUtteranceHangoverMs = completedByHangover ? (silenceDuration * 1000.0) : 0.0
             let completionNoiseCeiling = max(0.004, max(releaseThreshold, estimatedNoiseFloor * 1.5) * 1.15)
             lastPreEncodeMaxTrailingRMS = hasActivePreEncodeSnapshot
                 ? min(preEncodeNoiseFloorCeiling, completionNoiseCeiling)
@@ -655,6 +665,7 @@ public struct HysteresisVAD: Sendable {
         let completed = speechBuffer
         reset()
         lastCompletionReason = .flushed
+        lastUtteranceHangoverMs = 0.0
         lastUtteranceTrailingSafeForPreEncode = false
         return completed
     }
@@ -701,6 +712,7 @@ public struct HysteresisVAD: Sendable {
         pendingSubFrameSamples.removeAll(keepingCapacity: false)
         speechBuffer.removeAll(keepingCapacity: false)
         lastCompletionReason = .none
+        lastUtteranceHangoverMs = 0.0
         neuralScorer?.resetState()
     }
 

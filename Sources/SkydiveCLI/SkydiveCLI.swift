@@ -34,6 +34,8 @@ struct SkydiveCLI {
             runExportFineTune(args: rest)
         case "logs":
             await runLogs(args: rest)
+        case "perf", "performance":
+            await runPerf(args: rest)
         case "harness":
             await runHarness(args: rest)
         case "gui":
@@ -3777,6 +3779,154 @@ struct SkydiveCLI {
         }
     }
 
+    // MARK: - Performance Telemetry & Diagnostics (`skydive perf ...`)
+
+    private static func runPerf(args: [String]) async {
+        let sub = args.first?.lowercased() ?? "summary"
+        let rest: [String]
+        if ["summary", "export", "tail", "snapshot", "clear", "help", "-h", "--help"].contains(sub) {
+            rest = Array(args.dropFirst())
+        } else {
+            rest = args
+        }
+        let effectiveSub = ["summary", "export", "tail", "snapshot", "clear", "help", "-h", "--help"].contains(sub) ? sub : "summary"
+
+        var limit = 2000
+        var sinceMinutes: Double?
+        var customLogURL: URL?
+        var outputURL: URL?
+        var asJSON = false
+
+        var idx = 0
+        while idx < rest.count {
+            switch rest[idx] {
+            case "--limit":
+                if idx + 1 < rest.count, let parsed = Int(rest[idx + 1]) {
+                    limit = max(0, parsed)
+                    idx += 1
+                }
+            case "--since":
+                if idx + 1 < rest.count, let parsed = Double(rest[idx + 1]), parsed.isFinite, parsed >= 0 {
+                    sinceMinutes = parsed
+                    idx += 1
+                }
+            case "--log":
+                if idx + 1 < rest.count {
+                    customLogURL = URL(fileURLWithPath: (rest[idx + 1] as NSString).expandingTildeInPath)
+                    idx += 1
+                }
+            case "--out", "--output":
+                if idx + 1 < rest.count {
+                    outputURL = URL(fileURLWithPath: (rest[idx + 1] as NSString).expandingTildeInPath)
+                    idx += 1
+                }
+            case "--json":
+                asJSON = true
+            default:
+                break
+            }
+            idx += 1
+        }
+
+        let logger = SkydivePerformanceLogger(
+            logFileURL: customLogURL ?? SkydivePerformanceLogger.defaultLogFileURL,
+            enabled: true
+        )
+        let sinceDate = sinceMinutes.map { Date().addingTimeInterval(-$0 * 60.0) }
+
+        switch effectiveSub {
+        case "snapshot":
+            let hw = SkydiveHardwareProfile.current()
+            let pressure = SkydiveSystemPressureSnapshot.capture()
+            if asJSON {
+                struct SnapshotPayload: Encodable {
+                    let hardware: SkydiveHardwareProfile
+                    let pressure: SkydiveSystemPressureSnapshot
+                }
+                let enc = JSONEncoder()
+                enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+                if let data = try? enc.encode(SnapshotPayload(hardware: hw, pressure: pressure)),
+                   let str = String(data: data, encoding: .utf8)
+                {
+                    print(str)
+                }
+                return
+            }
+            print("=== Skydive Hardware & Pressure Snapshot ===")
+            print("Chip             : \(hw.chipName) (\(hw.modelIdentifier))")
+            print(String(format: "Memory           : %.1f GB unified", hw.physicalMemoryGB))
+            print("CPU              : \(hw.logicalCPUCount) logical (\(hw.performanceCoreCount)P + \(hw.efficiencyCoreCount)E)")
+            if let gpu = hw.gpuName {
+                let ws = hw.gpuRecommendedMaxWorkingSetMB.map { " (max working set: \($0) MB)" } ?? ""
+                print("GPU              : \(gpu)\(ws)")
+            }
+            print("macOS            : \(hw.osVersion)")
+            print("Skydive          : \(hw.appVersion)")
+            print("Thermal State    : \(pressure.thermalState)")
+            print("Low Power Mode   : \(pressure.lowPowerMode ? "YES" : "NO")")
+            print("Memory Pressure  : \(pressure.memoryPressureLevel)")
+            print(String(format: "Footprint (CLI)  : %.1f MB", pressure.appFootprintMB))
+            print(String(format: "Compressed RAM   : %.1f MB", pressure.compressedMemoryMB))
+            print(String(format: "Swap Used        : %.1f MB", pressure.swapUsedMB))
+            print(String(format: "Available RAM    : %.1f MB", pressure.availableMemoryMB))
+            print("Perf Log File    : \(logger.currentLogFileURL.path)")
+
+        case "summary":
+            let events = logger.readEvents(limit: limit, since: sinceDate)
+            let report = SkydivePerformanceAnalyzer.analyze(events: events)
+            if asJSON {
+                let enc = JSONEncoder()
+                enc.dateEncodingStrategy = .iso8601
+                enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+                if let data = try? enc.encode(report), let str = String(data: data, encoding: .utf8) {
+                    print(str)
+                }
+                return
+            }
+            print(SkydivePerformanceAnalyzer.renderMarkdownReport(for: report))
+
+        case "export":
+            do {
+                let url = try SkydivePerformanceAnalyzer.exportMarkdownReport(
+                    from: logger,
+                    to: outputURL,
+                    limit: limit,
+                    since: sinceDate
+                )
+                print("Exported privacy-safe performance report: \(url.path)")
+            } catch {
+                fputs("Failed to export performance report: \(error.localizedDescription)\n", stderr)
+                exit(1)
+            }
+
+        case "tail":
+            let tailLimit = args.contains("--limit") ? limit : 20
+            let events = logger.readEvents(limit: tailLimit, since: sinceDate)
+            let enc = JSONEncoder()
+            enc.dateEncodingStrategy = .iso8601
+            enc.outputFormatting = [.sortedKeys]
+            for ev in events {
+                if let data = try? enc.encode(ev), let line = String(data: data, encoding: .utf8) {
+                    print(line)
+                }
+            }
+
+        case "clear":
+            logger.clearLogs()
+            print("Cleared performance logs at \(logger.currentLogFileURL.path)")
+
+        default:
+            print("""
+            USAGE:
+              skydive perf [summary] [--since <min>] [--limit <N>] [--log <path>] [--json]
+              skydive perf export [--out <path>] [--since <min>] [--limit <N>] [--log <path>]
+              skydive perf tail [--limit <N>] [--since <min>] [--log <path>]
+              skydive perf snapshot [--json]
+              skydive perf clear [--log <path>]
+            """)
+        }
+    }
+
     private static func printUsage() {
         print("""
         Skydive CLI — Small-Footprint Local Stochastic Desktop, Cursor Dictation & Antigravity Agent
@@ -3807,6 +3957,8 @@ struct SkydiveCLI {
                                               Export compact 5-modality fine-tuning datasets & MLX LoRA recipes
           logs <list|show|flag|analyze|promote>
                                               Inspect flight-recorder logs, flag bugs & promote to Benchmarks/fine-tuning
+          perf <summary|export|tail|snapshot|clear>
+                                              Analyze & export privacy-safe end-to-end performance telemetry
           harness <contracts|replay|verify>   Export versioned prompt contracts, replay recorded traces offline & enforce CI gates
           gui <inspect [--ocr]|click <id>>    Inspect 3-tier macOS GUI elements (AX Tree -> ANE Vision OCR -> SoM VLM) & actuate
           version                             Print version, git commit, bundle path, and models directory

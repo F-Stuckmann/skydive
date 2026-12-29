@@ -45,7 +45,9 @@ struct SkydiveMacApp: App {
                 onCancelUpdate: { appDelegate.cancelActiveUpdate() },
                 onDownloadDefaultModels: { force in appDelegate.downloadDefaultModels(force: force) },
                 onCancelModelDownload: { appDelegate.cancelModelDownload() },
-                onOpenModelsFolder: { appDelegate.openModelsFolder() }
+                onOpenModelsFolder: { appDelegate.openModelsFolder() },
+                onCopyPerfReport: { appDelegate.copyPerfReport() },
+                onExportPerfReport: { appDelegate.exportPerfReport() }
             )
         } label: {
             SkydiveMenuBarLabel(viewModel: appDelegate.viewModel)
@@ -128,9 +130,11 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         SkydiveRuntimeLogger.shared.configure(mirrorToStderr: true, enabled: true)
+        SkydivePerformanceLogger.shared.configure(enabled: true, mirrorSummaryToRuntimeLog: true)
+        viewModel.orchestrator.logSessionPerformanceHeader(reason: "launch")
         SkydiveRuntimeLogger.shared.info(
             "app",
-            "launched logFile=\"\(SkydiveRuntimeLogger.shared.currentLogFileURL.path)\" stt=\"\(viewModel.state.activeSpeechBackendName)\" llm=\"\(viewModel.state.activeBackendName)\""
+            "launched logFile=\"\(SkydiveRuntimeLogger.shared.currentLogFileURL.path)\" perfLog=\"\(SkydivePerformanceLogger.shared.currentLogFileURL.path)\" stt=\"\(viewModel.state.activeSpeechBackendName)\" llm=\"\(viewModel.state.activeBackendName)\""
         )
 
         let panel = NonActivatingHUDPanel(
@@ -510,6 +514,23 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
         let dir = modelManager.modelsDirectory
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         NSWorkspace.shared.open(dir)
+    }
+
+    func copyPerfReport() {
+        let md = viewModel.orchestrator.generatePerformanceReportMarkdown()
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(md, forType: .string)
+        viewModel.perfReportFeedback = "Perf report copied to clipboard."
+    }
+
+    func exportPerfReport() {
+        do {
+            let url = try viewModel.orchestrator.exportPerformanceReport()
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+            viewModel.perfReportFeedback = "Saved \(url.lastPathComponent)"
+        } catch {
+            viewModel.perfReportFeedback = "Export failed: \(error.localizedDescription)"
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {

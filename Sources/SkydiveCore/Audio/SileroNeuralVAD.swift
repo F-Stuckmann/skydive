@@ -8,6 +8,13 @@ public protocol SpeechProbabilityScorer: Sendable {
     var chunkSampleCount: Int { get }
     func predictSpeechProbability(chunk16k: [Float]) -> Float
     func resetState()
+    func consumeTimingStats() -> (frames: Int, avgMs: Double, maxMs: Double)
+}
+
+public extension SpeechProbabilityScorer {
+    func consumeTimingStats() -> (frames: Int, avgMs: Double, maxMs: Double) {
+        (0, 0, 0)
+    }
 }
 
 /// CoreML CPU-only runner for `snakers4/silero-vad` v6.2.1 (`aufklarer/Silero-VAD-v6.2.1-CoreML`).
@@ -42,6 +49,9 @@ public final class SileroCoreMLSpeechScorer: SpeechProbabilityScorer, @unchecked
     private let cOutArray: MLMultiArray
     private let inputProvider: MLDictionaryFeatureProvider
     private let predictionOptions: MLPredictionOptions
+    private var scoredFrames: Int = 0
+    private var totalPredictMs: Double = 0
+    private var maxPredictMs: Double = 0
 
     private static let cacheLock = NSLock()
     nonisolated(unsafe) private static var cachedModels: [String: MLModel] = [:]
@@ -133,11 +143,22 @@ public final class SileroCoreMLSpeechScorer: SpeechProbabilityScorer, @unchecked
         let config = MLModelConfiguration()
         config.computeUnits = .cpuOnly
         do {
+            let tLoad0 = CFAbsoluteTimeGetCurrent()
             let compiled = try MLModel(contentsOf: url, configuration: config)
+            let loadMs = max(0.0, (CFAbsoluteTimeGetCurrent() - tLoad0) * 1000.0)
             cacheLock.lock()
             cachedModels[key] = compiled
             cacheLock.unlock()
-            SkydiveRuntimeLogger.shared.info("vad.silero", "loaded \(url.path) (cpuOnly)")
+            SkydiveRuntimeLogger.shared.info("vad.silero", String(format: "loaded %@ (cpuOnly, %.0fms)", url.path, loadMs))
+            SkydivePerformanceLogger.shared.recordModelLoad(
+                ModelLoadPerfPayload(
+                    component: "silero_vad",
+                    variant: "silero-vad-v6.2",
+                    computeUnits: "cpuOnly",
+                    totalMs: loadMs,
+                    wasReload: false
+                )
+            )
             return compiled
         } catch {
             SkydiveRuntimeLogger.shared.warn("vad.silero", "MLModel load error for \(key): \(error.localizedDescription)")
@@ -150,7 +171,22 @@ public final class SileroCoreMLSpeechScorer: SpeechProbabilityScorer, @unchecked
         for i in 0..<context.count { context[i] = 0 }
         for i in 0..<hiddenH.count { hiddenH[i] = 0 }
         for i in 0..<hiddenC.count { hiddenC[i] = 0 }
+        scoredFrames = 0
+        totalPredictMs = 0
+        maxPredictMs = 0
         lock.unlock()
+    }
+
+    public func consumeTimingStats() -> (frames: Int, avgMs: Double, maxMs: Double) {
+        lock.lock()
+        defer { lock.unlock() }
+        let frames = scoredFrames
+        let avgMs = frames > 0 ? (totalPredictMs / Double(frames)) : 0
+        let maxMs = maxPredictMs
+        scoredFrames = 0
+        totalPredictMs = 0
+        maxPredictMs = 0
+        return (frames, avgMs, maxMs)
     }
 
     public func predictSpeechProbability(chunk16k: [Float]) -> Float {
@@ -194,6 +230,7 @@ public final class SileroCoreMLSpeechScorer: SpeechProbabilityScorer, @unchecked
 
         // Run inside autoreleasepool with pre-allocated outputBackings so CoreML E5RT never
         // leaks or exhausts IOSurface buffer objects during long continuous dictation sessions.
+        let tPred0 = CFAbsoluteTimeGetCurrent()
         let prob: Float = autoreleasepool {
             guard (try? model.prediction(from: inputProvider, options: predictionOptions)) != nil else {
                 return 0.0
@@ -201,6 +238,12 @@ public final class SileroCoreMLSpeechScorer: SpeechProbabilityScorer, @unchecked
             Self.copyLastAxisFloat16(from: hOutArray, into: &hiddenH)
             Self.copyLastAxisFloat16(from: cOutArray, into: &hiddenC)
             return Self.readScalarProbability(from: probOutArray)
+        }
+        let predMs = max(0.0, (CFAbsoluteTimeGetCurrent() - tPred0) * 1000.0)
+        scoredFrames += 1
+        totalPredictMs += predMs
+        if predMs > maxPredictMs {
+            maxPredictMs = predMs
         }
         return prob.isFinite ? max(0.0, min(1.0, prob)) : 0.0
     }

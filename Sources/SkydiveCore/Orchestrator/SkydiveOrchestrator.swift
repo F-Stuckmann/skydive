@@ -98,6 +98,7 @@ public struct SkydiveStateSnapshot: Sendable, Equatable {
     public var windowContextLLMEnabled: Bool
     public var lowMemoryAllocationPlan: LowMemoryAllocationPlan?
     public var memoryUsage: SkydiveMemoryUsageSnapshot?
+    public var lastTurnPerfSummary: String?
 
     public init(
         mode: InteractionMode = .guidedHotkey,
@@ -133,7 +134,8 @@ public struct SkydiveStateSnapshot: Sendable, Equatable {
         lowMemoryModeEnabled: Bool = false,
         windowContextLLMEnabled: Bool = true,
         lowMemoryAllocationPlan: LowMemoryAllocationPlan? = nil,
-        memoryUsage: SkydiveMemoryUsageSnapshot? = nil
+        memoryUsage: SkydiveMemoryUsageSnapshot? = nil,
+        lastTurnPerfSummary: String? = nil
     ) {
         self.mode = mode
         self.deliveryMode = deliveryMode
@@ -169,6 +171,7 @@ public struct SkydiveStateSnapshot: Sendable, Equatable {
         self.windowContextLLMEnabled = windowContextLLMEnabled
         self.lowMemoryAllocationPlan = lowMemoryAllocationPlan
         self.memoryUsage = memoryUsage
+        self.lastTurnPerfSummary = lastTurnPerfSummary
     }
 
     /// True whenever Skydive has an active dictation/insertion operation that bare `Escape`
@@ -676,6 +679,48 @@ public final class SkydiveOrchestrator {
         windowContextSummarizer?.terminateImmediately()
     }
 
+    /// Emits a privacy-safe hardware & active-configuration session header into `perf.jsonl`.
+    public func logSessionPerformanceHeader(reason: String = "launch") {
+        let env = ProcessInfo.processInfo.environment
+        let vadEnv = env["SKYDIVE_VAD_MODE"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let vadMode = (vadEnv == "energy" || vadEnv == "dsp" || vadEnv == "off") ? "energy" : "silero_auto"
+        let route = AudioInputRouter.shared.resolveFastRoutingDecision().menuBarSummary
+        let payload = SessionHeaderPerfPayload(
+            reason: reason,
+            hardware: SkydiveHardwareProfile.current(),
+            sttBackend: state.activeSpeechBackendName,
+            llmBackend: state.activeBackendName,
+            whisperComputeMode: state.whisperGPUAccelerationEnabled ? "gpu" : "ane",
+            lowMemoryMode: state.lowMemoryModeEnabled,
+            lowMemoryPlan: state.lowMemoryAllocationPlan?.summaryLabel,
+            deliveryMode: state.deliveryMode.rawValue,
+            speechRefinementEnabled: state.speechRefinementEnabled,
+            windowContextLLMEnabled: state.windowContextLLMEnabled,
+            windowContextMaxChars: state.windowContextMaxCharacters,
+            vadMode: vadMode,
+            audioRoute: route
+        )
+        let cachedPIDs = state.memoryUsage?.childProcessIDs ?? []
+        SkydivePerformanceLogger.shared.recordSessionHeader(payload, pressure: .capture(childPIDs: cachedPIDs))
+    }
+
+    /// Generates a privacy-safe Markdown performance report from recorded `perf.jsonl` telemetry.
+    public func generatePerformanceReportMarkdown(limit: Int = 2000) -> String {
+        let events = SkydivePerformanceLogger.shared.readEvents(limit: limit)
+        let report = SkydivePerformanceAnalyzer.analyze(events: events)
+        return SkydivePerformanceAnalyzer.renderMarkdownReport(for: report)
+    }
+
+    /// Exports a privacy-safe Markdown performance report (defaulting to `~/Desktop/skydive-perf-report-<chip>-<timestamp>.md`).
+    @discardableResult
+    public func exportPerformanceReport(to destinationURL: URL? = nil, limit: Int = 2000) throws -> URL {
+        try SkydivePerformanceAnalyzer.exportMarkdownReport(
+            from: .shared,
+            to: destinationURL,
+            limit: limit
+        )
+    }
+
     @discardableResult
     public func refreshMemoryUsage() async -> SkydiveMemoryUsageSnapshot {
         var pids = await backend.activeChildProcessIDs()
@@ -834,6 +879,8 @@ public final class SkydiveOrchestrator {
         updated.timestamp = Date()
         state.workspace = updated
 
+        let tFocus0 = CFAbsoluteTimeGetCurrent()
+        var sttResetMs = 0.0
         if didSwitchTarget {
             activeFocusEpoch &+= 1
             activeInjectionTask?.cancel()
@@ -866,7 +913,9 @@ public final class SkydiveOrchestrator {
                         activeFocusResetCount = max(0, activeFocusResetCount - 1)
                         voiceEpochGate.endDiscard(token: focusDiscardToken)
                     }
+                    let tReset0 = CFAbsoluteTimeGetCurrent()
                     await speechInput.resetTranscriptionForFocusChange()
+                    sttResetMs = max(0.0, (CFAbsoluteTimeGetCurrent() - tReset0) * 1000.0)
                 }
                 state.lastOverlayMessage = (state.deliveryMode == .directCursorDictation || fsmContext.mode == .liveHandsFree)
                     ? "Switched -> \(newIdentity.displayLabel) (listening...)"
@@ -875,6 +924,18 @@ public final class SkydiveOrchestrator {
             if windowContextSummarizer != nil {
                 scheduleWindowContextSummaryRefresh(workspace: state.workspace, expectedEpoch: activeFocusEpoch)
             }
+            let focusTotalMs = max(0.0, (CFAbsoluteTimeGetCurrent() - tFocus0) * 1000.0)
+            SkydivePerformanceLogger.shared.recordFocusSwitch(
+                FocusSwitchPerfPayload(
+                    fromApp: previousCursor.appName,
+                    toApp: newCursor.appName,
+                    micActive: fsmContext.micActive,
+                    totalMs: focusTotalMs,
+                    sttResetMs: sttResetMs,
+                    terminalRefreshMs: 0.0
+                ),
+                pressure: .capture(childPIDs: state.memoryUsage?.childProcessIDs ?? [])
+            )
         }
 
         // 2. When focusing or switching between terminals/IDEs (or when forced), refresh terminal tab contents
@@ -1275,6 +1336,7 @@ public final class SkydiveOrchestrator {
             "orchestrator",
             "reloaded default backends mode=\(memoryMode.rawValue) stt=\"\(health.sttLabel)\" llm=\"\(health.llmLabel)\""
         )
+        logSessionPerformanceHeader(reason: "reload")
         return health
     }
 
@@ -2170,9 +2232,10 @@ public final class SkydiveOrchestrator {
             )
         }
 
-        // Snapshot this utterance's captured audio IMMEDIATELY before LLM refinement / actuator latency
-        // so rapid follow-up speech can never overwrite this interaction's WAV in the flight recorder.
+        // Snapshot this utterance's captured audio & STT perf metrics IMMEDIATELY before LLM refinement
+        // / actuator latency so rapid follow-up speech can never overwrite this interaction's data.
         let capturedWAV = await speechInput.consumeCapturedWAVData()
+        let capturedSTTPerf = await speechInput.consumeLastUtterancePerfMetrics()
 
         // If awaiting destructive confirmation and user speaks explicit confirm/cancel, let FSM handle it.
         if case .awaitingDestructiveConfirmation = fsmContext.phase {
@@ -2201,14 +2264,16 @@ public final class SkydiveOrchestrator {
         return await runNNInference(
             rawTranscript: trimmed,
             attachActiveWindowScreenshot: attachActiveWindowScreenshot,
-            preCapturedWAV: capturedWAV
+            preCapturedWAV: capturedWAV,
+            preCapturedSTTPerf: capturedSTTPerf
         )
     }
 
     private func runNNInference(
         rawTranscript: String,
         attachActiveWindowScreenshot: Bool,
-        preCapturedWAV: Data? = nil
+        preCapturedWAV: Data? = nil,
+        preCapturedSTTPerf: STTUtterancePerfSnapshot? = nil
     ) async -> RoutedSkydiveAction {
         inferenceBarrier.enter()
         let previousInsideInference = isInsideInference
@@ -2244,7 +2309,20 @@ public final class SkydiveOrchestrator {
         } else {
             capturedWAV = await speechInput.consumeCapturedWAVData()
         }
+        let sttPerf: STTUtterancePerfSnapshot?
+        if let preCapturedSTTPerf {
+            sttPerf = preCapturedSTTPerf
+        } else {
+            sttPerf = await speechInput.consumeLastUtterancePerfMetrics()
+        }
+        let dispatchHopMs: Double
+        if let emitted = sttPerf?.emittedAtUptimeSeconds {
+            dispatchHopMs = max(0.0, (CFAbsoluteTimeGetCurrent() - emitted) * 1000.0)
+        } else {
+            dispatchHopMs = 0.0
+        }
 
+        let cursorStart = clock.now
         let workspace: WorkspaceSnapshot
         if state.deliveryMode == .directCursorDictation {
             let rawCursor = await cursorInspector.inspectFocusedCursor()
@@ -2305,10 +2383,12 @@ public final class SkydiveOrchestrator {
                 return droppedForFocusSwitchAction("Dropped utterance recorded in '\(recordedFocus.displayLabel)' after focus switched to '\(workspace.cursor.focusIdentity.displayLabel)'.")
             }
         }
+        let cursorInspectMs = Self.elapsedMs(since: cursorStart, clock: clock)
 
         let refineStart = clock.now
         let refined: RefinedSpeechResult
         var spans: [HarnessStepSpan] = []
+        var ocrContextMs = 0.0
 
         if state.deliveryMode == .directCursorDictation && !state.speechRefinementEnabled {
             let cleanRaw = effectiveRawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2343,6 +2423,7 @@ public final class SkydiveOrchestrator {
                     : "\(cached.asrInitialContext)\n\(focusedContext)"
             }
             if focusedContext.split(whereSeparator: \.isWhitespace).count < 20 {
+                let ocrStart = clock.now
                 let ocrContext = await windowOCRContextProvider.resolveOCRContextIfNeeded(
                     windowID: refineWorkspace.cursor.windowID,
                     windowBounds: refineWorkspace.cursor.windowBounds,
@@ -2350,6 +2431,7 @@ public final class SkydiveOrchestrator {
                     focusSessionKey: refineWorkspace.cursor.focusIdentity.sessionKey,
                     existingContextText: focusedContext
                 )
+                ocrContextMs = Self.elapsedMs(since: ocrStart, clock: clock)
                 if !ocrContext.isEmpty {
                     refineWorkspace.cursor.surroundingText = ocrContext
                     focusedContext = currentFocusedWindowContext(for: refineWorkspace)
@@ -2474,6 +2556,7 @@ public final class SkydiveOrchestrator {
         )
         SkydiveRuntimeLogger.shared.info("orchestrator", turnParts.joined(separator: " "))
 
+        let recordStart = clock.now
         let recorded = await flightRecorder.recordInteraction(
             mode: fsmContext.mode,
             activeLLMBackend: backend.backendName,
@@ -2497,6 +2580,55 @@ public final class SkydiveOrchestrator {
         )
         state.lastInteractionID = recorded.interactionID
         _ = await refreshRecentTranscriptions()
+        let recordAndRefreshMs = Self.elapsedMs(since: recordStart, clock: clock)
+
+        let sttWallMs = sttPerf?.sttWallMs ?? 0.0
+        let hangoverMs = sttPerf?.hangoverDurationMs ?? 0.0
+        let endToEndPostVadMs = sttWallMs + dispatchHopMs + cursorInspectMs + refineMs + routeMs + actuatorMs
+        let perceivedTotalMs = hangoverMs + endToEndPostVadMs
+        let wordCount = effectiveRawTranscript.split(whereSeparator: \.isWhitespace).count
+        let charCount = effectiveRawTranscript.count
+
+        if refineMs >= 1.0 {
+            state.lastTurnPerfSummary = String(
+                format: "%.0f ms (STT %.0f · Ref %.0f · Act %.0f)",
+                endToEndPostVadMs, sttWallMs, refineMs, actuatorMs
+            )
+        } else {
+            state.lastTurnPerfSummary = String(
+                format: "%.0f ms (STT %.0f · Act %.0f)",
+                endToEndPostVadMs, sttWallMs, actuatorMs
+            )
+        }
+
+        SkydivePerformanceLogger.shared.recordTurnEndToEnd(
+            TurnEndToEndPerfPayload(
+                appName: workspace.cursor.appName,
+                deliveryMode: state.deliveryMode.rawValue,
+                speechRefinementEnabled: state.speechRefinementEnabled,
+                injectionMethod: lastTurnInjectionMethod?.rawValue ?? "none",
+                wordCount: wordCount,
+                charCount: charCount,
+                sttEngine: sttPerf?.engine ?? "unknown",
+                sttComputeMode: sttPerf?.computeMode ?? (state.whisperGPUAccelerationEnabled ? "gpu" : "ane"),
+                preEncodeHit: sttPerf?.preEncodeHit ?? false,
+                usedSpecVerify: sttPerf?.usedSpecVerify ?? false,
+                audioDurationSec: sttPerf?.audioDurationSec ?? 0.0,
+                hangoverDurationMs: hangoverMs,
+                sttWallMs: sttWallMs,
+                dispatchHopMs: dispatchHopMs,
+                cursorInspectMs: cursorInspectMs,
+                ocrContextMs: ocrContextMs,
+                refineMs: refineMs,
+                routeMs: routeMs,
+                actuatorMs: actuatorMs,
+                recordAndRefreshMs: recordAndRefreshMs,
+                orchestratorTotalMs: totalMs,
+                endToEndPostVadMs: endToEndPostVadMs,
+                perceivedTotalMs: perceivedTotalMs
+            ),
+            pressure: .capture(childPIDs: state.memoryUsage?.childProcessIDs ?? [])
+        )
         return routed
     }
 

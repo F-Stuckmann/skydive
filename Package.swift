@@ -36,6 +36,7 @@ let package = Package(
                 .linkedFramework("ApplicationServices"),
                 .linkedFramework("ScreenCaptureKit"),
                 .linkedFramework("Carbon"),
+                .linkedFramework("Metal"),
             ]
         ),
         .executableTarget(

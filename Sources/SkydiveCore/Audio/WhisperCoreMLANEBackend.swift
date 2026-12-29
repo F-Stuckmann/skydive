@@ -662,6 +662,18 @@ public enum WhisperSpeculativeVerifier {
     }
 }
 
+extension MLComputeUnits {
+    var perfLabel: String {
+        switch self {
+        case .cpuOnly: return "cpu"
+        case .cpuAndGPU: return "cpu_gpu"
+        case .cpuAndNeuralEngine: return "cpu_ane"
+        case .all: return "all"
+        @unknown default: return "unknown"
+        }
+    }
+}
+
 /// Detailed result & telemetry returned by `WhisperCoreMLANEBackend.transcribe(...)`.
 public struct WhisperANETranscriptionResult: Codable, Sendable, Equatable {
     public let text: String
@@ -686,6 +698,18 @@ public struct WhisperANETranscriptionResult: Codable, Sendable, Equatable {
     public let usedBeamRescore: Bool
     public let generatedTokenIDs: [Int]
     public let speculativeStats: WhisperSpeculativeDecodeStats?
+    public let normalizeMs: Double
+    public let encoderCoreMs: Double
+    public let crossKVMs: Double
+    public let sotDetectMs: Double
+    public let prefillMs: Double
+    public let prefillChunks: Int
+    public let promptTokens: Int
+    public let decodeLoopMs: Double
+    public let echoGuardRedecodeMs: Double
+    public let usedPreEncode: Bool
+    public let preEncodeMelMs: Double
+    public let preEncodeEncoderMs: Double
 
     public init(
         text: String,
@@ -709,7 +733,19 @@ public struct WhisperANETranscriptionResult: Codable, Sendable, Equatable {
         suppressedText: String? = nil,
         usedBeamRescore: Bool = false,
         generatedTokenIDs: [Int] = [],
-        speculativeStats: WhisperSpeculativeDecodeStats? = nil
+        speculativeStats: WhisperSpeculativeDecodeStats? = nil,
+        normalizeMs: Double = 0.0,
+        encoderCoreMs: Double = 0.0,
+        crossKVMs: Double = 0.0,
+        sotDetectMs: Double = 0.0,
+        prefillMs: Double = 0.0,
+        prefillChunks: Int = 0,
+        promptTokens: Int = 0,
+        decodeLoopMs: Double = 0.0,
+        echoGuardRedecodeMs: Double = 0.0,
+        usedPreEncode: Bool = false,
+        preEncodeMelMs: Double = 0.0,
+        preEncodeEncoderMs: Double = 0.0
     ) {
         self.text = text
         self.variant = variant
@@ -733,6 +769,18 @@ public struct WhisperANETranscriptionResult: Codable, Sendable, Equatable {
         self.usedBeamRescore = usedBeamRescore
         self.generatedTokenIDs = generatedTokenIDs
         self.speculativeStats = speculativeStats
+        self.normalizeMs = normalizeMs
+        self.encoderCoreMs = encoderCoreMs
+        self.crossKVMs = crossKVMs
+        self.sotDetectMs = sotDetectMs
+        self.prefillMs = prefillMs
+        self.prefillChunks = prefillChunks
+        self.promptTokens = promptTokens
+        self.decodeLoopMs = decodeLoopMs
+        self.echoGuardRedecodeMs = echoGuardRedecodeMs
+        self.usedPreEncode = usedPreEncode
+        self.preEncodeMelMs = preEncodeMelMs
+        self.preEncodeEncoderMs = preEncodeEncoderMs
     }
 
     public init(from decoder: Decoder) throws {
@@ -759,6 +807,18 @@ public struct WhisperANETranscriptionResult: Codable, Sendable, Equatable {
         self.usedBeamRescore = try c.decode(Bool.self, forKey: .usedBeamRescore)
         self.generatedTokenIDs = try c.decode([Int].self, forKey: .generatedTokenIDs)
         self.speculativeStats = try c.decodeIfPresent(WhisperSpeculativeDecodeStats.self, forKey: .speculativeStats)
+        self.normalizeMs = try c.decodeIfPresent(Double.self, forKey: .normalizeMs) ?? 0.0
+        self.encoderCoreMs = try c.decodeIfPresent(Double.self, forKey: .encoderCoreMs) ?? 0.0
+        self.crossKVMs = try c.decodeIfPresent(Double.self, forKey: .crossKVMs) ?? 0.0
+        self.sotDetectMs = try c.decodeIfPresent(Double.self, forKey: .sotDetectMs) ?? 0.0
+        self.prefillMs = try c.decodeIfPresent(Double.self, forKey: .prefillMs) ?? 0.0
+        self.prefillChunks = try c.decodeIfPresent(Int.self, forKey: .prefillChunks) ?? 0
+        self.promptTokens = try c.decodeIfPresent(Int.self, forKey: .promptTokens) ?? 0
+        self.decodeLoopMs = try c.decodeIfPresent(Double.self, forKey: .decodeLoopMs) ?? 0.0
+        self.echoGuardRedecodeMs = try c.decodeIfPresent(Double.self, forKey: .echoGuardRedecodeMs) ?? 0.0
+        self.usedPreEncode = try c.decodeIfPresent(Bool.self, forKey: .usedPreEncode) ?? false
+        self.preEncodeMelMs = try c.decodeIfPresent(Double.self, forKey: .preEncodeMelMs) ?? 0.0
+        self.preEncodeEncoderMs = try c.decodeIfPresent(Double.self, forKey: .preEncodeEncoderMs) ?? 0.0
     }
 }
 
@@ -1311,8 +1371,30 @@ public struct PreEncodedWhisperChunk: @unchecked Sendable {
     public let durationSec: Double
     public let melMs: Double
     public let encoderMs: Double
+    public let encoderCoreMs: Double
+    public let crossKVMs: Double
     internal let crossK: MLMultiArray
     internal let crossV: MLMultiArray
+
+    public init(
+        sampleCount: Int,
+        durationSec: Double,
+        melMs: Double,
+        encoderMs: Double,
+        encoderCoreMs: Double? = nil,
+        crossKVMs: Double = 0.0,
+        crossK: MLMultiArray,
+        crossV: MLMultiArray
+    ) {
+        self.sampleCount = sampleCount
+        self.durationSec = durationSec
+        self.melMs = melMs
+        self.encoderMs = encoderMs
+        self.encoderCoreMs = encoderCoreMs ?? encoderMs
+        self.crossKVMs = crossKVMs
+        self.crossK = crossK
+        self.crossV = crossV
+    }
 }
 
 internal protocol WhisperANERunnerProtocol: Sendable {
@@ -1651,10 +1733,11 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
     private var biasedLogitsScratch: [Float]
     private let lock = NSLock()
 
-    init(configuration: WhisperCoreMLANEConfiguration) throws {
+    init(configuration: WhisperCoreMLANEConfiguration, wasReload: Bool = false) throws {
         guard configuration.hasV2ComputeBoundArtifacts else {
             throw WhisperCoreMLANEError.missingArtifacts(configuration.modelDirectory)
         }
+        let tLoadTotal0 = CFAbsoluteTimeGetCurrent()
         var parsedDecLayers = 4
         var parsedStackedState = false
         var parsedVerifyT = 0
@@ -1672,42 +1755,58 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
 
         let encUnits = configuration.computePreference.encoderComputeUnits
         let decUnits = configuration.computePreference.decoderComputeUnits
+        let isSplitEncoder = configuration.hasFastSplitEncoderCrossKV
 
+        let tMelLoad0 = CFAbsoluteTimeGetCurrent()
         let melCfg = MLModelConfiguration()
         melCfg.computeUnits = encUnits
         self.melModel = try MLModel(contentsOf: configuration.melModelURL, configuration: melCfg)
+        let melLoadMs = max(0.0, (CFAbsoluteTimeGetCurrent() - tMelLoad0) * 1000.0)
 
+        let tEncLoad0 = CFAbsoluteTimeGetCurrent()
         let encCfg = MLModelConfiguration()
         encCfg.computeUnits = encUnits
-        if configuration.hasFastSplitEncoderCrossKV {
+        var crossKVLoadMs: Double?
+        if isSplitEncoder {
             self.encoderModel = try MLModel(contentsOf: configuration.encoderModelURL, configuration: encCfg)
+            let tKVLoad0 = CFAbsoluteTimeGetCurrent()
             self.crossKVModel = try MLModel(contentsOf: configuration.crossKVV2ModelURL, configuration: encCfg)
+            crossKVLoadMs = max(0.0, (CFAbsoluteTimeGetCurrent() - tKVLoad0) * 1000.0)
         } else {
             self.encoderModel = try MLModel(contentsOf: configuration.encoderV2ModelURL, configuration: encCfg)
             self.crossKVModel = nil
         }
+        let encoderLoadMs = max(0.0, (CFAbsoluteTimeGetCurrent() - tEncLoad0) * 1000.0) - (crossKVLoadMs ?? 0.0)
 
+        let tPreLoad0 = CFAbsoluteTimeGetCurrent()
         let preCfg = MLModelConfiguration()
         preCfg.computeUnits = decUnits
         preCfg.functionName = "prefill"
         self.prefillModel = try MLModel(contentsOf: configuration.decoderV2ModelURL, configuration: preCfg)
+        let prefillLoadMs = max(0.0, (CFAbsoluteTimeGetCurrent() - tPreLoad0) * 1000.0)
 
+        let tDecLoad0 = CFAbsoluteTimeGetCurrent()
         let decCfg = MLModelConfiguration()
         decCfg.computeUnits = decUnits
         decCfg.functionName = "decode"
         self.decodeModel = try MLModel(contentsOf: configuration.decoderV2ModelURL, configuration: decCfg)
         self.state = self.decodeModel.makeState()
         self.beamStates = [self.state]
+        let decodeLoadMs = max(0.0, (CFAbsoluteTimeGetCurrent() - tDecLoad0) * 1000.0)
 
+        var verifyLoadMs: Double?
         if configuration.loadVerifyModel, parsedVerifyT > 1 {
+            let tVerLoad0 = CFAbsoluteTimeGetCurrent()
             let verCfg = MLModelConfiguration()
             verCfg.computeUnits = decUnits
             verCfg.functionName = "verify"
             self.verifyModel = try? MLModel(contentsOf: configuration.decoderV2ModelURL, configuration: verCfg)
+            verifyLoadMs = max(0.0, (CFAbsoluteTimeGetCurrent() - tVerLoad0) * 1000.0)
         } else {
             self.verifyModel = nil
         }
 
+        let tTokLoad0 = CFAbsoluteTimeGetCurrent()
         self.tokenizer = try WhisperBPETokenizer(
             tokenizerURL: configuration.tokenizerURL,
             generationConfigURL: FileManager.default.fileExists(atPath: configuration.generationConfigURL.path)
@@ -1716,6 +1815,28 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
         )
         self.tokEmbData = try Data(contentsOf: configuration.tokenEmbeddingsURL, options: .mappedIfSafe)
         self.posEmbData = try Data(contentsOf: configuration.posEmbeddingsURL, options: .mappedIfSafe)
+        let tokenizerLoadMs = max(0.0, (CFAbsoluteTimeGetCurrent() - tTokLoad0) * 1000.0)
+        let totalLoadMs = max(0.0, (CFAbsoluteTimeGetCurrent() - tLoadTotal0) * 1000.0)
+
+        SkydivePerformanceLogger.shared.recordModelLoad(
+            ModelLoadPerfPayload(
+                component: "whisper_v2_\(configuration.variant.rawValue)",
+                variant: configuration.variant.rawValue,
+                computeUnits: "enc=\(encUnits.perfLabel),dec=\(decUnits.perfLabel)",
+                isSplitEncoder: isSplitEncoder,
+                verifyT: parsedVerifyT,
+                loadVerifyModel: configuration.loadVerifyModel,
+                melLoadMs: melLoadMs,
+                encoderLoadMs: max(0.0, encoderLoadMs),
+                crossKVLoadMs: crossKVLoadMs,
+                prefillLoadMs: prefillLoadMs,
+                decodeLoadMs: decodeLoadMs,
+                verifyLoadMs: verifyLoadMs,
+                tokenizerLoadMs: tokenizerLoadMs,
+                totalMs: totalLoadMs,
+                wasReload: wasReload
+            )
+        )
 
         self.audioArr = try MLMultiArray(shape: [NSNumber(value: Self.chunkSamples)], dataType: .float16)
         self.preEmbeds = try MLMultiArray(shape: [1, NSNumber(value: Self.prefillT), NSNumber(value: Self.dModel)], dataType: .float16)
@@ -1851,7 +1972,9 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
             )
         }
 
+        let tNorm0 = CFAbsoluteTimeGetCurrent()
         let effectiveSamples = AudioSignalProcessor.normalizeSpeechForASR(samples)
+        let normalizeMs = max(0.0, (CFAbsoluteTimeGetCurrent() - tNorm0) * 1000.0)
         let trie = decodingOptions.trieBiasTerms.isEmpty
             ? nil
             : WhisperHotwordBiasTrie(terms: decodingOptions.trieBiasTerms, tokenizer: tokenizer)
@@ -1860,7 +1983,18 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
         var suppressedChunkTexts: [String] = []
         var totalMelMs = 0.0
         var totalEncMs = 0.0
+        var totalEncCoreMs = 0.0
+        var totalCrossKVMs = 0.0
         var totalDecMs = 0.0
+        var totalSotMs = 0.0
+        var totalPrefillMs = 0.0
+        var totalPrefillChunks = 0
+        var lastPromptTokens = 0
+        var totalDecodeLoopMs = 0.0
+        var totalEchoGuardMs = 0.0
+        var anyUsedPreEncode = false
+        var totalPreEncodeMelMs = 0.0
+        var totalPreEncodeEncMs = 0.0
         var totalGenTokens = 0
         var allGenTokenIDs: [Int] = []
         var lastSpecStats: WhisperSpeculativeDecodeStats?
@@ -1891,7 +2025,18 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
             )
             totalMelMs += chunkRes.melMs
             totalEncMs += chunkRes.encoderMs
+            totalEncCoreMs += chunkRes.encoderCoreMs
+            totalCrossKVMs += chunkRes.crossKVMs
             totalDecMs += chunkRes.decodeMs
+            totalSotMs += chunkRes.sotDetectMs
+            totalPrefillMs += chunkRes.prefillMs
+            totalPrefillChunks += chunkRes.prefillChunks
+            lastPromptTokens = chunkRes.promptTokens
+            totalDecodeLoopMs += chunkRes.decodeLoopMs
+            totalEchoGuardMs += chunkRes.echoGuardRedecodeMs
+            anyUsedPreEncode = anyUsedPreEncode || chunkRes.usedPreEncode
+            totalPreEncodeMelMs += chunkRes.preEncodeMelMs
+            totalPreEncodeEncMs += chunkRes.preEncodeEncoderMs
             totalGenTokens += chunkRes.generatedTokenCount
             allGenTokenIDs.append(contentsOf: chunkRes.generatedTokenIDs)
             if let sp = chunkRes.speculativeStats { lastSpecStats = sp }
@@ -1941,7 +2086,19 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
             suppressedText: (suppressedAll && !suppressedChunkTexts.isEmpty) ? suppressedChunkTexts.joined(separator: " ") : nil,
             usedBeamRescore: anyBeamRescore,
             generatedTokenIDs: allGenTokenIDs,
-            speculativeStats: lastSpecStats
+            speculativeStats: lastSpecStats,
+            normalizeMs: normalizeMs,
+            encoderCoreMs: totalEncCoreMs,
+            crossKVMs: totalCrossKVMs,
+            sotDetectMs: totalSotMs,
+            prefillMs: totalPrefillMs,
+            prefillChunks: totalPrefillChunks,
+            promptTokens: lastPromptTokens,
+            decodeLoopMs: totalDecodeLoopMs,
+            echoGuardRedecodeMs: totalEchoGuardMs,
+            usedPreEncode: anyUsedPreEncode,
+            preEncodeMelMs: totalPreEncodeMelMs,
+            preEncodeEncoderMs: totalPreEncodeEncMs
         )
     }
 
@@ -1960,6 +2117,12 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
         let hitLoopCutoff: Bool
         let suppressionReason: String?
         let decodeMs: Double
+        let sotDetectMs: Double
+        let prefillMs: Double
+        let prefillChunks: Int
+        let promptTokens: Int
+        let decodeLoopMs: Double
+        let echoGuardRedecodeMs: Double
         let usedBeamRescore: Bool
         let speculativeStats: WhisperSpeculativeDecodeStats?
 
@@ -1978,6 +2141,12 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
             hitLoopCutoff: Bool,
             suppressionReason: String?,
             decodeMs: Double,
+            sotDetectMs: Double = 0.0,
+            prefillMs: Double = 0.0,
+            prefillChunks: Int = 0,
+            promptTokens: Int = 0,
+            decodeLoopMs: Double = 0.0,
+            echoGuardRedecodeMs: Double = 0.0,
             usedBeamRescore: Bool,
             speculativeStats: WhisperSpeculativeDecodeStats?
         ) {
@@ -1995,6 +2164,12 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
             self.hitLoopCutoff = hitLoopCutoff
             self.suppressionReason = suppressionReason
             self.decodeMs = decodeMs
+            self.sotDetectMs = sotDetectMs
+            self.prefillMs = prefillMs
+            self.prefillChunks = prefillChunks
+            self.promptTokens = promptTokens
+            self.decodeLoopMs = decodeLoopMs
+            self.echoGuardRedecodeMs = echoGuardRedecodeMs
             self.usedBeamRescore = usedBeamRescore
             self.speculativeStats = speculativeStats
         }
@@ -2036,19 +2211,23 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
         let melMs = (CFAbsoluteTimeGetCurrent() - tMel0) * 1000.0
 
         // 2. Compute-Bound AudioEncoder + Fused CrossKV on ANE (ONE pass per utterance!)
-        let tEnc0 = CFAbsoluteTimeGetCurrent()
+        let tEncCore0 = CFAbsoluteTimeGetCurrent()
         let encOut = try encoderModel.prediction(from: MLDictionaryFeatureProvider(dictionary: [
             "melspectrogram_features": MLFeatureValue(multiArray: melFeatures),
         ]))
+        let encoderCoreMs = max(0.0, (CFAbsoluteTimeGetCurrent() - tEncCore0) * 1000.0)
+        var crossKVMs = 0.0
         let crossK: MLMultiArray
         let crossV: MLMultiArray
         if let kvProj = crossKVModel {
             guard let encEmbeds = encOut.featureValue(for: "encoder_output_embeds")?.multiArrayValue else {
                 throw WhisperCoreMLANEError.inferenceFailed("AudioEncoder.mlmodelc missing encoder_output_embeds")
             }
+            let tKV0 = CFAbsoluteTimeGetCurrent()
             let kvOut = try kvProj.prediction(from: MLDictionaryFeatureProvider(dictionary: [
                 "encoder_output_embeds": MLFeatureValue(multiArray: encEmbeds),
             ]))
+            crossKVMs = max(0.0, (CFAbsoluteTimeGetCurrent() - tKV0) * 1000.0)
             guard let ck = kvOut.featureValue(for: "cross_k")?.multiArrayValue,
                   let cv = kvOut.featureValue(for: "cross_v")?.multiArrayValue
             else {
@@ -2065,12 +2244,14 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
             crossK = ck
             crossV = cv
         }
-        let encMs = (CFAbsoluteTimeGetCurrent() - tEnc0) * 1000.0
+        let encMs = encoderCoreMs + crossKVMs
         return PreEncodedWhisperChunk(
             sampleCount: originalSampleCount,
             durationSec: durationSec,
             melMs: melMs,
             encoderMs: encMs,
+            encoderCoreMs: encoderCoreMs,
+            crossKVMs: crossKVMs,
             crossK: crossK,
             crossV: crossV
         )
@@ -2089,14 +2270,23 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
         let encoded: PreEncodedWhisperChunk
         let melMs: Double
         let encMs: Double
+        let usedPreEncode: Bool
+        let preEncodeMelMs: Double
+        let preEncodeEncoderMs: Double
         if let pre = preEncoded {
             encoded = pre
             melMs = 0.0
             encMs = 0.0
+            usedPreEncode = true
+            preEncodeMelMs = pre.melMs
+            preEncodeEncoderMs = pre.encoderMs
         } else {
             encoded = try encodeSingleChunkLocked(samples: samples, originalSampleCount: samples.count)
             melMs = encoded.melMs
             encMs = encoded.encoderMs
+            usedPreEncode = false
+            preEncodeMelMs = 0.0
+            preEncodeEncoderMs = 0.0
         }
         let crossK = encoded.crossK
         let crossV = encoded.crossV
@@ -2194,7 +2384,9 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
 
         func runDecoderPass(activeBeamSize: Int, promptTokenIDs: [Int]) throws -> DecodedPassOutput {
             let tDec0 = CFAbsoluteTimeGetCurrent()
+            let tSot0 = CFAbsoluteTimeGetCurrent()
             let langInfo = try detectAutoLanguageOnceLocked()
+            let sotDetectMs = max(0.0, (CFAbsoluteTimeGetCurrent() - tSot0) * 1000.0)
             let langTokenID = langInfo.langID
             let detectedLangCode = langInfo.langCode
             let langConfidence = langInfo.confidence
@@ -2215,6 +2407,8 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                     hitLoopCutoff: false,
                     suppressionReason: String(format: "sot_no_speech_fast_exit(%.2f)", sotNoSpeechProb),
                     decodeMs: (CFAbsoluteTimeGetCurrent() - tDec0) * 1000.0,
+                    sotDetectMs: sotDetectMs,
+                    promptTokens: promptTokenIDs.count,
                     usedBeamRescore: false,
                     speculativeStats: nil
                 )
@@ -2239,6 +2433,7 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
             let sWriteK = preWrite.strides[2].intValue
             let sWriteT = preWrite.strides[3].intValue
 
+            let tPrefill0 = CFAbsoluteTimeGetCurrent()
             var finalLogits: MLMultiArray?
             for chunk in chunks {
                 memset(preEmbeds.dataPointer, 0, preEmbeds.count * MemoryLayout<Float16>.stride)
@@ -2273,6 +2468,7 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                 }
                 finalLogits = logitsChunk
             }
+            let prefillMs = max(0.0, (CFAbsoluteTimeGetCurrent() - tPrefill0) * 1000.0)
             guard let transcribeLogits = finalLogits else {
                 throw WhisperCoreMLANEError.inferenceFailed("TextDecoder_v2 prefill missing logits")
             }
@@ -2337,10 +2533,16 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                     hitLoopCutoff: false,
                     suppressionReason: String(format: "no_speech_fast_exit(%.2f)", noSpeechProb),
                     decodeMs: (CFAbsoluteTimeGetCurrent() - tDec0) * 1000.0,
+                    sotDetectMs: sotDetectMs,
+                    prefillMs: prefillMs,
+                    prefillChunks: chunks.count,
+                    promptTokens: promptTokenIDs.count,
                     usedBeamRescore: false,
                     speculativeStats: nil
                 )
             }
+
+            let tLoop0 = CFAbsoluteTimeGetCurrent()
 
             // Lossless parallel speculative verification fast-path (e.g. Turbo 4L draft -> Large-v3 32L verify T=16)
             // Runs identically with or without an active hotword bias trie.
@@ -2502,6 +2704,7 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                     if eval.acceptedTokens.isEmpty { break }
                 }
 
+                let decLoopMs = max(0.0, (CFAbsoluteTimeGetCurrent() - tLoop0) * 1000.0)
                 let decMs = (CFAbsoluteTimeGetCurrent() - tDec0) * 1000.0
                 let decodedText = tokenizer.decode(generatedIDs).trimmingCharacters(in: .whitespacesAndNewlines)
                 let avgLogProb = generatedIDs.isEmpty ? 0.0 : Float(sumLogProb / Double(generatedIDs.count))
@@ -2543,6 +2746,11 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                     hitLoopCutoff: hitLoopCutoff,
                     suppressionReason: suppression,
                     decodeMs: decMs,
+                    sotDetectMs: sotDetectMs,
+                    prefillMs: prefillMs,
+                    prefillChunks: chunks.count,
+                    promptTokens: promptTokenIDs.count,
+                    decodeLoopMs: decLoopMs,
                     usedBeamRescore: false,
                     speculativeStats: specStats
                 )
@@ -2608,6 +2816,7 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                     curPos += 1
                 }
 
+                let decLoopMs = max(0.0, (CFAbsoluteTimeGetCurrent() - tLoop0) * 1000.0)
                 let decMs = (CFAbsoluteTimeGetCurrent() - tDec0) * 1000.0
                 let decodedText = tokenizer.decode(generatedIDs).trimmingCharacters(in: .whitespacesAndNewlines)
                 let avgLogProb = generatedIDs.isEmpty ? 0.0 : Float(sumLogProb / Double(generatedIDs.count))
@@ -2643,6 +2852,11 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                     hitLoopCutoff: hitLoopCutoff,
                     suppressionReason: suppression,
                     decodeMs: decMs,
+                    sotDetectMs: sotDetectMs,
+                    prefillMs: prefillMs,
+                    prefillChunks: chunks.count,
+                    promptTokens: promptTokenIDs.count,
+                    decodeLoopMs: decLoopMs,
                     usedBeamRescore: false,
                     speculativeStats: nil
                 )
@@ -2814,6 +3028,7 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                 )
             } ?? beams[0]
 
+            let decLoopMs = max(0.0, (CFAbsoluteTimeGetCurrent() - tLoop0) * 1000.0)
             let decMs = (CFAbsoluteTimeGetCurrent() - tDec0) * 1000.0
             let decodedText = tokenizer.decode(winner.tokens).trimmingCharacters(in: .whitespacesAndNewlines)
             let avgLogProb = winner.tokens.isEmpty ? 0.0 : Float(winner.rawLogProbSum / Double(winner.tokens.count))
@@ -2849,6 +3064,11 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                 hitLoopCutoff: winner.hitLoopCutoff,
                 suppressionReason: suppression,
                 decodeMs: decMs,
+                sotDetectMs: sotDetectMs,
+                prefillMs: prefillMs,
+                prefillChunks: chunks.count,
+                promptTokens: promptTokenIDs.count,
+                decodeLoopMs: decLoopMs,
                 usedBeamRescore: true,
                 speculativeStats: nil
             )
@@ -2877,6 +3097,12 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                     hitLoopCutoff: retryPass.hitLoopCutoff,
                     suppressionReason: retryPass.suppressionReason,
                     decodeMs: firstPass.decodeMs + retryPass.decodeMs,
+                    sotDetectMs: firstPass.sotDetectMs + retryPass.sotDetectMs,
+                    prefillMs: firstPass.prefillMs + retryPass.prefillMs,
+                    prefillChunks: firstPass.prefillChunks + retryPass.prefillChunks,
+                    promptTokens: firstPass.promptTokens,
+                    decodeLoopMs: firstPass.decodeLoopMs + retryPass.decodeLoopMs,
+                    echoGuardRedecodeMs: retryPass.decodeMs,
                     usedBeamRescore: retryPass.usedBeamRescore,
                     speculativeStats: retryPass.speculativeStats
                 )
@@ -2904,6 +3130,12 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                     hitLoopCutoff: beamPass.hitLoopCutoff,
                     suppressionReason: beamPass.suppressionReason,
                     decodeMs: greedyPass.decodeMs + beamPass.decodeMs,
+                    sotDetectMs: greedyPass.sotDetectMs + beamPass.sotDetectMs,
+                    prefillMs: greedyPass.prefillMs + beamPass.prefillMs,
+                    prefillChunks: greedyPass.prefillChunks + beamPass.prefillChunks,
+                    promptTokens: beamPass.promptTokens,
+                    decodeLoopMs: greedyPass.decodeLoopMs + beamPass.decodeLoopMs,
+                    echoGuardRedecodeMs: greedyPass.echoGuardRedecodeMs + beamPass.echoGuardRedecodeMs,
                     usedBeamRescore: true,
                     speculativeStats: beamPass.speculativeStats
                 )
@@ -2936,7 +3168,18 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
             suppressedText: (finalPass.suppressionReason != nil && !finalPass.rawText.isEmpty) ? finalPass.rawText : nil,
             usedBeamRescore: finalPass.usedBeamRescore,
             generatedTokenIDs: finalPass.generatedTokenIDs,
-            speculativeStats: finalPass.speculativeStats
+            speculativeStats: finalPass.speculativeStats,
+            encoderCoreMs: encoded.encoderCoreMs,
+            crossKVMs: encoded.crossKVMs,
+            sotDetectMs: finalPass.sotDetectMs,
+            prefillMs: finalPass.prefillMs,
+            prefillChunks: finalPass.prefillChunks,
+            promptTokens: finalPass.promptTokens,
+            decodeLoopMs: finalPass.decodeLoopMs,
+            echoGuardRedecodeMs: finalPass.echoGuardRedecodeMs,
+            usedPreEncode: usedPreEncode,
+            preEncodeMelMs: preEncodeMelMs,
+            preEncodeEncoderMs: preEncodeEncoderMs
         )
     }
 }
@@ -3158,6 +3401,12 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
         let hitLoopCutoff: Bool
         let suppressionReason: String?
         let decodeMs: Double
+        let sotDetectMs: Double
+        let prefillMs: Double
+        let prefillChunks: Int
+        let promptTokens: Int
+        let decodeLoopMs: Double
+        let echoGuardRedecodeMs: Double
         let usedBeamRescore: Bool
         let speculativeStats: WhisperSpeculativeDecodeStats?
 
@@ -3176,6 +3425,12 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
             hitLoopCutoff: Bool,
             suppressionReason: String?,
             decodeMs: Double,
+            sotDetectMs: Double = 0.0,
+            prefillMs: Double = 0.0,
+            prefillChunks: Int = 0,
+            promptTokens: Int = 0,
+            decodeLoopMs: Double = 0.0,
+            echoGuardRedecodeMs: Double = 0.0,
             usedBeamRescore: Bool,
             speculativeStats: WhisperSpeculativeDecodeStats?
         ) {
@@ -3193,6 +3448,12 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
             self.hitLoopCutoff = hitLoopCutoff
             self.suppressionReason = suppressionReason
             self.decodeMs = decodeMs
+            self.sotDetectMs = sotDetectMs
+            self.prefillMs = prefillMs
+            self.prefillChunks = prefillChunks
+            self.promptTokens = promptTokens
+            self.decodeLoopMs = decodeLoopMs
+            self.echoGuardRedecodeMs = echoGuardRedecodeMs
             self.usedBeamRescore = usedBeamRescore
             self.speculativeStats = speculativeStats
         }
@@ -3772,6 +4033,12 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
                     hitLoopCutoff: retryPass.hitLoopCutoff,
                     suppressionReason: retryPass.suppressionReason,
                     decodeMs: firstPass.decodeMs + retryPass.decodeMs,
+                    sotDetectMs: firstPass.sotDetectMs + retryPass.sotDetectMs,
+                    prefillMs: firstPass.prefillMs + retryPass.prefillMs,
+                    prefillChunks: firstPass.prefillChunks + retryPass.prefillChunks,
+                    promptTokens: firstPass.promptTokens,
+                    decodeLoopMs: firstPass.decodeLoopMs + retryPass.decodeLoopMs,
+                    echoGuardRedecodeMs: retryPass.decodeMs,
                     usedBeamRescore: retryPass.usedBeamRescore,
                     speculativeStats: retryPass.speculativeStats
                 )
@@ -3799,6 +4066,12 @@ private final class WhisperCoreMLANEEngine: WhisperANERunnerProtocol, @unchecked
                     hitLoopCutoff: beamPass.hitLoopCutoff,
                     suppressionReason: beamPass.suppressionReason,
                     decodeMs: greedyPass.decodeMs + beamPass.decodeMs,
+                    sotDetectMs: greedyPass.sotDetectMs + beamPass.sotDetectMs,
+                    prefillMs: greedyPass.prefillMs + beamPass.prefillMs,
+                    prefillChunks: greedyPass.prefillChunks + beamPass.prefillChunks,
+                    promptTokens: beamPass.promptTokens,
+                    decodeLoopMs: greedyPass.decodeLoopMs + beamPass.decodeLoopMs,
+                    echoGuardRedecodeMs: greedyPass.echoGuardRedecodeMs + beamPass.echoGuardRedecodeMs,
                     usedBeamRescore: true,
                     speculativeStats: beamPass.speculativeStats
                 )
@@ -3875,6 +4148,12 @@ private struct PendingWhisperUtterance: Sendable {
     let preEncodeTask: Task<PreEncodedWhisperChunk?, Never>?
     let maxTrailingRMS: Float
     let trailingSafeForPreEncode: Bool
+    let enqueuedAtUptime: CFAbsoluteTime
+    let hangoverDurationMs: Double
+    let completionReason: HysteresisVAD.CompletionReason
+    let vadFrames: Int
+    let vadAvgFrameMs: Double
+    let vadMaxFrameMs: Double
     let handler: @Sendable (SpeechInputEvent) -> Void
 }
 
@@ -3948,6 +4227,8 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
     private var sessionRejectedSegments: Int = 0
 
     private var loadedEngine: (any WhisperANERunnerProtocol)?
+    private var hasEverLoadedEngine: Bool = false
+    private var utterancePerfQueue: [STTUtterancePerfSnapshot] = []
     private var activeInitialContextPrompt: String?
     private var activeKeyTerms: [String] = []
     private var speculativePreEncodeTask: Task<PreEncodedWhisperChunk?, Never>?
@@ -4014,6 +4295,11 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
         captureBuffer.consumeNextUtteranceWAV()
     }
 
+    public func consumeLastUtterancePerfMetrics() async -> STTUtterancePerfSnapshot? {
+        guard !utterancePerfQueue.isEmpty else { return nil }
+        return utterancePerfQueue.removeFirst()
+    }
+
     @discardableResult
     private func ensureWarmUpTask() -> Task<any WhisperANERunnerProtocol, Error> {
         if let existing = loadedEngine {
@@ -4023,9 +4309,10 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
             return inFlight
         }
         let cfg = self.configuration
+        let isReload = hasEverLoadedEngine
         let task = Task.detached(priority: .userInitiated) { () throws -> any WhisperANERunnerProtocol in
             if cfg.hasV2ComputeBoundArtifacts {
-                return try WhisperCoreMLANEV2Engine(configuration: cfg)
+                return try WhisperCoreMLANEV2Engine(configuration: cfg, wasReload: isReload)
             }
             if cfg.allowLegacyV1 && cfg.hasLegacyV1Artifacts {
                 return try WhisperCoreMLANEEngine(configuration: cfg)
@@ -4044,6 +4331,7 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
         do {
             let engine = try await task.value
             loadedEngine = engine
+            hasEverLoadedEngine = true
             warmUpTask = nil
             return engine
         } catch {
@@ -4085,11 +4373,13 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
     public func discardBufferedVoice() async {
         sessionEpoch &+= 1
         let newEpoch = sessionEpoch
+        utterancePerfQueue.removeAll()
         vad.resetUtterancePreservingNoiseFloor()
         manualRecorder.reset()
         sessionIngestedSamples = 0
         sessionPeakRMS = 0
         sessionRejectedSegments = 0
+        utterancePerfQueue.removeAll()
         if lastSpeechActive {
             lastSpeechActive = false
             activeEventHandler?(.vadSpeechDetected(false))
@@ -4171,6 +4461,12 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
             preEncodeTask: nil,
             maxTrailingRMS: 0,
             trailingSafeForPreEncode: false,
+            enqueuedAtUptime: CFAbsoluteTimeGetCurrent(),
+            hangoverDurationMs: 0,
+            completionReason: .flushed,
+            vadFrames: 0,
+            vadAvgFrameMs: 0,
+            vadMaxFrameMs: 0,
             handler: handler
         )
         await processUtterance(job)
@@ -4321,6 +4617,7 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
         sessionIngestedSamples = 0
         sessionPeakRMS = 0
         sessionRejectedSegments = 0
+        utterancePerfQueue.removeAll()
 
         // Kick off CoreML ANE load off-actor without delaying mic start (~32 ms DirectHAL).
         ensureWarmUpTask()
@@ -4428,6 +4725,7 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
                 finalSamples = vad.flush()
             }
             if let utterance = finalSamples, !utterance.isEmpty {
+                let vadStats = vad.consumeNeuralVADTimingStats()
                 enqueueTranscription(
                     PendingWhisperUtterance(
                         epoch: stopEpoch,
@@ -4435,6 +4733,12 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
                         preEncodeTask: nil,
                         maxTrailingRMS: 0,
                         trailingSafeForPreEncode: false,
+                        enqueuedAtUptime: CFAbsoluteTimeGetCurrent(),
+                        hangoverDurationMs: vad.lastUtteranceHangoverMs,
+                        completionReason: activeCaptureMode == .continuousVAD ? vad.lastCompletionReason : .flushed,
+                        vadFrames: vadStats.frames,
+                        vadAvgFrameMs: vadStats.avgMs,
+                        vadMaxFrameMs: vadStats.maxMs,
                         handler: handler
                     )
                 )
@@ -4453,6 +4757,7 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
         sessionIngestedSamples = 0
         sessionPeakRMS = 0
         sessionRejectedSegments = 0
+        utterancePerfQueue.removeAll()
         if lastSpeechActive {
             lastSpeechActive = false
             activeEventHandler?(.vadSpeechDetected(false))
@@ -4558,6 +4863,7 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
                         continue
                     }
                     _ = captureBuffer.snapshotLiveMonoFloatSamples(clearLiveBuffer: true)
+                    let vadStats = vad.consumeNeuralVADTimingStats()
                     enqueueTranscription(
                         PendingWhisperUtterance(
                             epoch: epoch,
@@ -4565,6 +4871,12 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
                             preEncodeTask: pendingPreEncode,
                             maxTrailingRMS: maxTailRMS,
                             trailingSafeForPreEncode: trailingSafe,
+                            enqueuedAtUptime: CFAbsoluteTimeGetCurrent(),
+                            hangoverDurationMs: vad.lastUtteranceHangoverMs,
+                            completionReason: vad.lastCompletionReason,
+                            vadFrames: vadStats.frames,
+                            vadAvgFrameMs: vadStats.avgMs,
+                            vadMaxFrameMs: vadStats.maxMs,
                             handler: onEvent
                         )
                     )
@@ -4589,6 +4901,8 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
     }
 
     private func processUtterance(_ job: PendingWhisperUtterance) async {
+        let workStart = CFAbsoluteTimeGetCurrent()
+        let queueWaitMs = max(0.0, (workStart - job.enqueuedAtUptime) * 1000.0)
         do {
             let hasPrompt = !(activeInitialContextPrompt?.isEmpty ?? true)
             let hasTrieTerms = !activeKeyTerms.isEmpty
@@ -4603,21 +4917,36 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
                 liveOptions = .default
             }
             var usablePreEncoded: PreEncodedWhisperChunk? = nil
-            if let preTask = job.preEncodeTask, let candidatePre = await preTask.value {
-                let tailOK: Bool
-                if vad.usesNeuralVAD {
-                    tailOK = job.trailingSafeForPreEncode
+            var hangoverWaitMs = 0.0
+            var preEncodeMissReason = "none"
+            if let preTask = job.preEncodeTask {
+                let waitStart = CFAbsoluteTimeGetCurrent()
+                if let candidatePre = await preTask.value {
+                    hangoverWaitMs = max(0.0, (CFAbsoluteTimeGetCurrent() - waitStart) * 1000.0)
+                    let tailOK: Bool
+                    if vad.usesNeuralVAD {
+                        tailOK = job.trailingSafeForPreEncode
+                    } else {
+                        tailOK = job.trailingSafeForPreEncode
+                            && WhisperSpeculativeVerifier.isTrailingAudioPureSilence(
+                                fullSamples: job.samples,
+                                preEncodedSampleCount: candidatePre.sampleCount,
+                                maxTrailingRMS: job.maxTrailingRMS
+                            )
+                    }
+                    if tailOK {
+                        usablePreEncoded = candidatePre
+                    } else {
+                        preEncodeMissReason = "tail_not_silent"
+                    }
                 } else {
-                    tailOK = job.trailingSafeForPreEncode
-                        && WhisperSpeculativeVerifier.isTrailingAudioPureSilence(
-                            fullSamples: job.samples,
-                            preEncodedSampleCount: candidatePre.sampleCount,
-                            maxTrailingRMS: job.maxTrailingRMS
-                        )
+                    hangoverWaitMs = max(0.0, (CFAbsoluteTimeGetCurrent() - waitStart) * 1000.0)
+                    preEncodeMissReason = "empty_result"
                 }
-                if tailOK {
-                    usablePreEncoded = candidatePre
-                }
+            } else if job.samples.count > 480_000 {
+                preEncodeMissReason = "too_long"
+            } else {
+                preEncodeMissReason = "no_hangover_task"
             }
             let result = try await transcribeWithHints(
                 samples: job.samples,
@@ -4632,6 +4961,48 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
                 )
                 return
             }
+            let nowUptime = CFAbsoluteTimeGetCurrent()
+            let sttWallMs = max(0.0, (nowUptime - job.enqueuedAtUptime) * 1000.0)
+            let genToks = result.generatedTokenCount
+            let msPerToken = genToks > 0 ? (result.decodeLoopMs / Double(genToks)) : 0.0
+            let encTotalMs = result.encoderCoreMs + result.crossKVMs
+            let perfSnapshot = STTUtterancePerfSnapshot(
+                engine: "whisper_single",
+                variant: configuration.variant.rawValue,
+                computeMode: configuration.computePreference.rawValue,
+                vadMode: vad.usesNeuralVAD ? "silero" : "energy",
+                completionReason: job.completionReason.rawValue,
+                audioDurationSec: result.audioDurationSeconds,
+                hangoverDurationMs: job.hangoverDurationMs,
+                queueWaitMs: queueWaitMs,
+                preEncodeHit: usablePreEncoded != nil,
+                preEncodeMissReason: usablePreEncoded != nil ? "none" : preEncodeMissReason,
+                hangoverWaitMs: hangoverWaitMs,
+                hangoverPreEncodeMs: usablePreEncoded != nil ? (result.preEncodeMelMs + result.preEncodeEncoderMs) : 0.0,
+                normalizeMs: result.normalizeMs,
+                melMs: result.usedPreEncode ? result.preEncodeMelMs : result.melMs,
+                encoderCoreMs: result.encoderCoreMs,
+                crossKVMs: result.crossKVMs,
+                encoderTotalMs: encTotalMs > 0 ? encTotalMs : (result.usedPreEncode ? result.preEncodeEncoderMs : result.encoderMs),
+                sotDetectMs: result.sotDetectMs,
+                prefillMs: result.prefillMs,
+                prefillChunks: result.prefillChunks,
+                promptTokens: result.promptTokens,
+                decodeLoopMs: result.decodeLoopMs > 0 ? result.decodeLoopMs : result.decodeMs,
+                echoGuardRedecodeMs: result.echoGuardRedecodeMs,
+                generatedTokens: genToks,
+                usedBeamRescore: result.usedBeamRescore,
+                msPerToken: msPerToken,
+                sttWallMs: sttWallMs,
+                sttPostSpeechEstimateMs: job.hangoverDurationMs + sttWallMs,
+                vadFramesScored: job.vadFrames,
+                vadAvgFrameMs: job.vadAvgFrameMs,
+                vadMaxFrameMs: job.vadMaxFrameMs,
+                suppressedReason: result.suppressionReason,
+                emittedAtUptimeSeconds: nowUptime
+            )
+            SkydivePerformanceLogger.shared.recordSTTUtterance(perfSnapshot)
+
             let segRMS = HysteresisVAD.computeRMS(job.samples)
             let segPeak = job.samples.reduce(Float(0)) { max($0, abs($1)) }
             let cleaned = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -4667,6 +5038,10 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
                     sampleRate: VoiceProcessingAudioCapture.targetSampleRate,
                     clearLiveBuffer: false
                 )
+                utterancePerfQueue.append(perfSnapshot)
+                if utterancePerfQueue.count > 16 {
+                    utterancePerfQueue.removeFirst(utterancePerfQueue.count - 16)
+                }
                 SkydiveRuntimeLogger.shared.info(
                     "stt.whisper",
                     String(

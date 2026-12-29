@@ -813,6 +813,11 @@ private struct Qwen3ASRLoadedModels: @unchecked Sendable {
 private struct PendingQwen3Utterance: Sendable {
     let epoch: UInt64
     let samples: [Float]
+    let enqueuedAtUptime: CFAbsoluteTime
+    let hangoverDurationMs: Double
+    let vadFrames: Int
+    let vadAvgFrameMs: Double
+    let vadMaxFrameMs: Double
     let handler: @Sendable (SpeechInputEvent) -> Void
 }
 
@@ -897,6 +902,12 @@ public actor Qwen3ASRHybridBackend: OfflineCapableSpeechInputBackend {
     private var audioConsumerTask: Task<Void, Never>?
     private var transcriptionContinuation: AsyncStream<PendingQwen3Utterance>.Continuation?
     private var transcriptionWorkerTask: Task<Void, Never>?
+    private var utterancePerfQueue: [STTUtterancePerfSnapshot] = []
+
+    public func consumeLastUtterancePerfMetrics() async -> STTUtterancePerfSnapshot? {
+        guard !utterancePerfQueue.isEmpty else { return nil }
+        return utterancePerfQueue.removeFirst()
+    }
 
     public init(configuration: Qwen3ASRConfiguration) {
         self.configuration = configuration
@@ -1243,6 +1254,7 @@ public actor Qwen3ASRHybridBackend: OfflineCapableSpeechInputBackend {
         vad.reset()
         manualRecorder.reset()
         lastSpeechActive = false
+        utterancePerfQueue.removeAll()
 
         // Trigger off-actor CoreML model warmup in parallel WITHOUT awaiting it —
         // microphone capture MUST open immediately on hotkey press so zero syllables are dropped!
@@ -1384,6 +1396,11 @@ public actor Qwen3ASRHybridBackend: OfflineCapableSpeechInputBackend {
             let job = PendingQwen3Utterance(
                 epoch: stoppingEpoch,
                 samples: samples,
+                enqueuedAtUptime: CFAbsoluteTimeGetCurrent(),
+                hangoverDurationMs: vad.lastUtteranceHangoverMs,
+                vadFrames: 0,
+                vadAvgFrameMs: 0,
+                vadMaxFrameMs: 0,
                 handler: handler
             )
             if let txCont = transcriptionContinuation {
@@ -1423,6 +1440,8 @@ public actor Qwen3ASRHybridBackend: OfflineCapableSpeechInputBackend {
     private func executeQueuedTranscription(_ job: PendingQwen3Utterance) async {
         // Strict focus-epoch guard: drop any queued utterance from a previous focus target BEFORE running ANE/Metal.
         guard job.epoch == sessionEpoch else { return }
+        let startUptime = CFAbsoluteTimeGetCurrent()
+        let queueWaitMs = max(0.0, (startUptime - job.enqueuedAtUptime) * 1000.0)
         do {
             let res = try await transcribe(mono16kSamples: job.samples)
             // Strict post-decode focus-epoch guard: if the user switched focus or stopped dictation while
@@ -1435,6 +1454,33 @@ public actor Qwen3ASRHybridBackend: OfflineCapableSpeechInputBackend {
                 return
             }
             let cleaned = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let nowUptime = CFAbsoluteTimeGetCurrent()
+            let sttWallMs = max(0.0, (nowUptime - job.enqueuedAtUptime) * 1000.0)
+            let msPerToken = res.generatedTokenCount > 0 ? (res.decoderDecodeMs / Double(res.generatedTokenCount)) : 0.0
+            let snap = STTUtterancePerfSnapshot(
+                engine: "qwen3_asr",
+                variant: res.strategyUsed.rawValue,
+                computeMode: res.strategyUsed == .hybridANEMetal ? "hybrid" : "ane",
+                vadMode: vad.usesNeuralVAD ? "silero" : "energy",
+                completionReason: vad.lastCompletionReason.rawValue,
+                audioDurationSec: res.audioDurationSeconds,
+                hangoverDurationMs: job.hangoverDurationMs,
+                queueWaitMs: queueWaitMs,
+                melMs: res.melExtractionMs,
+                encoderCoreMs: res.aneEncoderMs,
+                encoderTotalMs: res.aneEncoderMs,
+                decodeLoopMs: res.decoderDecodeMs,
+                generatedTokens: res.generatedTokenCount,
+                msPerToken: msPerToken,
+                sttWallMs: sttWallMs,
+                sttPostSpeechEstimateMs: job.hangoverDurationMs + sttWallMs,
+                vadFramesScored: job.vadFrames,
+                vadAvgFrameMs: job.vadAvgFrameMs,
+                vadMaxFrameMs: job.vadMaxFrameMs,
+                suppressedReason: cleaned.isEmpty ? "empty" : nil,
+                emittedAtUptimeSeconds: nowUptime
+            )
+            SkydivePerformanceLogger.shared.recordSTTUtterance(snap)
 
             if !cleaned.isEmpty {
                 captureBuffer.recordUtteranceWAV(
@@ -1442,6 +1488,10 @@ public actor Qwen3ASRHybridBackend: OfflineCapableSpeechInputBackend {
                     sampleRate: VoiceProcessingAudioCapture.targetSampleRate,
                     clearLiveBuffer: false
                 )
+                utterancePerfQueue.append(snap)
+                if utterancePerfQueue.count > 16 {
+                    utterancePerfQueue.removeFirst(utterancePerfQueue.count - 16)
+                }
                 SkydiveRuntimeLogger.shared.info(
                     "stt.qwen3",
                     String(format: "final dur=%.2fs ms=%.0f text=\"%@\"", res.audioDurationSeconds, res.totalMs, cleaned)
@@ -1515,9 +1565,15 @@ public actor Qwen3ASRHybridBackend: OfflineCapableSpeechInputBackend {
                 }
                 // Clear live ring buffer once a VAD segment is queued so stopListening() never double-transcribes it.
                 _ = captureBuffer.snapshotLiveMonoFloatSamples(clearLiveBuffer: true)
+                let vadStats = vad.consumeNeuralVADTimingStats()
                 transcriptionContinuation?.yield(PendingQwen3Utterance(
                     epoch: epoch,
                     samples: completed,
+                    enqueuedAtUptime: CFAbsoluteTimeGetCurrent(),
+                    hangoverDurationMs: vad.lastUtteranceHangoverMs,
+                    vadFrames: vadStats.frames,
+                    vadAvgFrameMs: vadStats.avgMs,
+                    vadMaxFrameMs: vadStats.maxMs,
                     handler: handler
                 ))
             }

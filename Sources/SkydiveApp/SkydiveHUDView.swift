@@ -34,6 +34,7 @@ public final class SkydiveViewModel: ObservableObject {
     @Published public var activeModelDownload: ModelDownloadProgress? = nil
     @Published public var isDownloadingModels: Bool = false
     @Published public var modelDownloadError: String? = nil
+    @Published public var perfReportFeedback: String? = nil
 
     public var hasMissingDefaultModels: Bool {
         modelStatuses.contains { !$0.isInstalled }

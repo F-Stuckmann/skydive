@@ -28,6 +28,8 @@ public struct SkydiveMenuBarView: View {
     let onDownloadDefaultModels: (Bool) -> Void
     let onCancelModelDownload: () -> Void
     let onOpenModelsFolder: () -> Void
+    var onCopyPerfReport: () -> Void = {}
+    var onExportPerfReport: () -> Void = {}
 
     @State private var expectedTranscriptDraft: String = ""
     @State private var dismissedFlagBannerID: String?
@@ -1548,6 +1550,41 @@ public struct SkydiveMenuBarView: View {
                     value: "\(usage.formattedSummary) · \(modeLabel)",
                     ok: usage.isWithinBudget
                 )
+            }
+
+            if let perfSummary = viewModel.state.lastTurnPerfSummary {
+                statusRow(
+                    label: "Last Turn",
+                    value: perfSummary,
+                    ok: true
+                )
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(Color.accentColor.opacity(0.7))
+                        .frame(width: 7, height: 7)
+                    Text("Perf Log")
+                        .font(.system(size: 11))
+                    Spacer(minLength: 6)
+                    Button("Copy Report") {
+                        onCopyPerfReport()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    Button("Export…") {
+                        onExportPerfReport()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+                if let feedback = viewModel.perfReportFeedback, !feedback.isEmpty {
+                    Text(feedback)
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
             }
         }
     }

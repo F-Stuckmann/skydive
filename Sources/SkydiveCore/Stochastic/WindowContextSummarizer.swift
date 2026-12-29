@@ -321,7 +321,9 @@ public actor WindowContextSummarizer {
         )
 
         let rawWordCount = rawInput.rawWindowText.split(whereSeparator: \.isWhitespace).count
+        var ocrMs = 0.0
         if rawWordCount < 20, let ocrProvider = ocrContextProvider {
+            let tOcr0 = CFAbsoluteTimeGetCurrent()
             let ocrText = await ocrProvider.resolveOCRContextIfNeeded(
                 windowID: workspace.cursor.windowID,
                 windowBounds: workspace.cursor.windowBounds,
@@ -330,6 +332,7 @@ public actor WindowContextSummarizer {
                 existingContextText: rawInput.rawWindowText,
                 maxCharacters: activeMaxChars
             )
+            ocrMs = max(0.0, (CFAbsoluteTimeGetCurrent() - tOcr0) * 1000.0)
             if !ocrText.isEmpty {
                 rawInput = WindowContextRawInput.collectRawInput(
                     from: workspace,
@@ -340,13 +343,27 @@ public actor WindowContextSummarizer {
             }
         }
 
-        return await summarizeRawInput(rawInput, focusSessionKey: focusKey, forceRefresh: forceRefresh)
+        return await summarizeRawInput(
+            rawInput,
+            focusSessionKey: focusKey,
+            forceRefresh: forceRefresh,
+            ocrMs: ocrMs
+        )
     }
 
     public func summarizeRawInput(
         _ rawInput: WindowContextRawInput,
         focusSessionKey: String,
         forceRefresh: Bool = false
+    ) async -> WindowContextResolution {
+        await summarizeRawInput(rawInput, focusSessionKey: focusSessionKey, forceRefresh: forceRefresh, ocrMs: 0.0)
+    }
+
+    private func summarizeRawInput(
+        _ rawInput: WindowContextRawInput,
+        focusSessionKey: String,
+        forceRefresh: Bool,
+        ocrMs: Double
     ) async -> WindowContextResolution {
         let clock = ContinuousClock()
         let start = clock.now
@@ -380,11 +397,23 @@ public actor WindowContextSummarizer {
                 entry.lastAccessedAt = now
                 cache[focusSessionKey] = entry
                 cacheHits += 1
+                let hitMs = Self.elapsedMs(since: start, clock: clock)
+                SkydivePerformanceLogger.shared.recordContextSummary(
+                    ContextSummaryPerfPayload(
+                        appName: rawInput.appName,
+                        source: WindowContextResolutionSource.cacheHit.rawValue,
+                        rawChars: rawInput.rawWindowText.count,
+                        totalMs: hitMs + ocrMs,
+                        ocrMs: ocrMs,
+                        llmMs: 0.0,
+                        mutexOverheadMs: 0.0
+                    )
+                )
                 return WindowContextResolution(
                     summary: entry.summary,
                     source: .cacheHit,
                     focusSessionKey: focusSessionKey,
-                    latencyMs: Self.elapsedMs(since: start, clock: clock)
+                    latencyMs: hitMs
                 )
             }
         }
@@ -408,16 +437,20 @@ public actor WindowContextSummarizer {
         let hooks = self.executionHooks
         llmCalls += 1
 
-        let task = Task<WindowContextResolution, Never> {
+        let task = Task<(resolution: WindowContextResolution, llmMs: Double, mutexMs: Double), Never> {
             let request = StochasticGenerationRequest(
                 systemInstructions: contract.systemInstructions,
                 userPrompt: userPrompt,
                 temperature: 0.1,
                 maxTokens: 256
             )
+            var mutexOverheadMs = 0.0
             if let hooks {
+                let tBefore = CFAbsoluteTimeGetCurrent()
                 await hooks.beforeLLMCall()
+                mutexOverheadMs += max(0.0, (CFAbsoluteTimeGetCurrent() - tBefore) * 1000.0)
             }
+            let tLLM0 = CFAbsoluteTimeGetCurrent()
             do {
                 let rawOutput = try await ExecutionDeadline.run(
                     timeoutSeconds: timeoutSeconds,
@@ -425,40 +458,74 @@ public actor WindowContextSummarizer {
                 ) {
                     try await backend.generateStructured(WindowContextSummaryOutput.self, request: request)
                 }
+                let llmMs = max(0.0, (CFAbsoluteTimeGetCurrent() - tLLM0) * 1000.0)
                 let sanitized = Self.sanitize(rawOutput)
                 if let hooks {
+                    let tAfter = CFAbsoluteTimeGetCurrent()
                     await hooks.afterLLMCall()
+                    mutexOverheadMs += max(0.0, (CFAbsoluteTimeGetCurrent() - tAfter) * 1000.0)
                 }
-                return WindowContextResolution(
-                    summary: sanitized,
-                    source: .llmGenerated,
-                    focusSessionKey: focusSessionKey,
-                    latencyMs: Self.elapsedMs(since: start, clock: clock)
-                )
-            } catch {
-                if let hooks {
-                    await hooks.afterLLMCall()
-                }
-                if let fallback = priorCached {
-                    return WindowContextResolution(
-                        summary: fallback,
-                        source: .fallbackCached,
+                return (
+                    WindowContextResolution(
+                        summary: sanitized,
+                        source: .llmGenerated,
                         focusSessionKey: focusSessionKey,
                         latencyMs: Self.elapsedMs(since: start, clock: clock)
+                    ),
+                    llmMs,
+                    mutexOverheadMs
+                )
+            } catch {
+                let llmMs = max(0.0, (CFAbsoluteTimeGetCurrent() - tLLM0) * 1000.0)
+                if let hooks {
+                    let tAfter = CFAbsoluteTimeGetCurrent()
+                    await hooks.afterLLMCall()
+                    mutexOverheadMs += max(0.0, (CFAbsoluteTimeGetCurrent() - tAfter) * 1000.0)
+                }
+                if let fallback = priorCached {
+                    return (
+                        WindowContextResolution(
+                            summary: fallback,
+                            source: .fallbackCached,
+                            focusSessionKey: focusSessionKey,
+                            latencyMs: Self.elapsedMs(since: start, clock: clock)
+                        ),
+                        llmMs,
+                        mutexOverheadMs
                     )
                 }
-                return WindowContextResolution(
-                    summary: .empty,
-                    source: .llmFailed,
-                    focusSessionKey: focusSessionKey,
-                    latencyMs: Self.elapsedMs(since: start, clock: clock)
+                return (
+                    WindowContextResolution(
+                        summary: .empty,
+                        source: .llmFailed,
+                        focusSessionKey: focusSessionKey,
+                        latencyMs: Self.elapsedMs(since: start, clock: clock)
+                    ),
+                    llmMs,
+                    mutexOverheadMs
                 )
             }
         }
 
-        inFlightTasks[inFlightKey] = task
-        let resolution = await task.value
+        let wrappedTask = Task<WindowContextResolution, Never> {
+            await task.value.resolution
+        }
+        inFlightTasks[inFlightKey] = wrappedTask
+        let outcome = await task.value
+        let resolution = outcome.resolution
         inFlightTasks.removeValue(forKey: inFlightKey)
+
+        SkydivePerformanceLogger.shared.recordContextSummary(
+            ContextSummaryPerfPayload(
+                appName: rawInput.appName,
+                source: resolution.source.rawValue,
+                rawChars: rawInput.rawWindowText.count,
+                totalMs: resolution.latencyMs + ocrMs,
+                ocrMs: ocrMs,
+                llmMs: outcome.llmMs,
+                mutexOverheadMs: outcome.mutexMs
+            )
+        )
 
         switch resolution.source {
         case .llmGenerated:

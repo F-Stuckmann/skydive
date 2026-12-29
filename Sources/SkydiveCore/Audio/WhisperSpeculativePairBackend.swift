@@ -121,6 +121,8 @@ private struct SpeculativeHangoverResult: Sendable {
     let sampleCount: Int
     let largePreEncoded: PreEncodedWhisperChunk?
     let draftTokens: [Int]
+    let preEncodeMs: Double
+    let draftMs: Double
 }
 
 private struct PendingSpeculativeUtterance: Sendable {
@@ -130,6 +132,11 @@ private struct PendingSpeculativeUtterance: Sendable {
     let maxTrailingRMS: Float
     let trailingSafeForPreEncode: Bool
     let completionReason: HysteresisVAD.CompletionReason
+    let enqueuedAtUptime: CFAbsoluteTime
+    let hangoverDurationMs: Double
+    let vadFrames: Int
+    let vadAvgFrameMs: Double
+    let vadMaxFrameMs: Double
     let handler: @Sendable (SpeechInputEvent) -> Void
 }
 
@@ -170,6 +177,7 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
     private var audioConsumerTask: Task<Void, Never>?
     private var transcriptionContinuation: AsyncStream<PendingSpeculativeUtterance>.Continuation?
     private var transcriptionWorkerTask: Task<Void, Never>?
+    private var utterancePerfQueue: [STTUtterancePerfSnapshot] = []
 
     public init(configuration: WhisperSpeculativePairConfiguration) {
         self.configuration = configuration
@@ -223,6 +231,11 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
 
     public func consumeCapturedWAVData() async -> Data? {
         captureBuffer.consumeNextUtteranceWAV()
+    }
+
+    public func consumeLastUtterancePerfMetrics() async -> STTUtterancePerfSnapshot? {
+        guard !utterancePerfQueue.isEmpty else { return nil }
+        return utterancePerfQueue.removeFirst()
     }
 
     private func kickOffWarmUpIfNeeded() {
@@ -297,11 +310,13 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
     public func discardBufferedVoice() async {
         sessionEpoch &+= 1
         let newEpoch = sessionEpoch
+        utterancePerfQueue.removeAll()
         vad.resetUtterancePreservingNoiseFloor()
         manualRecorder.reset()
         sessionIngestedSamples = 0
         sessionPeakRMS = 0
         sessionRejectedSegments = 0
+        utterancePerfQueue.removeAll()
         if lastSpeechActive {
             lastSpeechActive = false
             activeEventHandler?(.vadSpeechDetected(false))
@@ -398,6 +413,7 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
         sessionIngestedSamples = 0
         sessionPeakRMS = 0
         sessionRejectedSegments = 0
+        utterancePerfQueue.removeAll()
 
         kickOffWarmUpIfNeeded()
 
@@ -509,6 +525,7 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
                 let reason: HysteresisVAD.CompletionReason = (activeCaptureMode == .continuousVAD)
                     ? vad.lastCompletionReason
                     : .flushed
+                let vadStats = vad.consumeNeuralVADTimingStats()
                 enqueueTranscription(
                     PendingSpeculativeUtterance(
                         epoch: stopEpoch,
@@ -517,6 +534,11 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
                         maxTrailingRMS: vad.lastPreEncodeMaxTrailingRMS,
                         trailingSafeForPreEncode: false,
                         completionReason: reason,
+                        enqueuedAtUptime: CFAbsoluteTimeGetCurrent(),
+                        hangoverDurationMs: vad.lastUtteranceHangoverMs,
+                        vadFrames: vadStats.frames,
+                        vadAvgFrameMs: vadStats.avgMs,
+                        vadMaxFrameMs: vadStats.maxMs,
                         handler: handler
                     )
                 )
@@ -535,6 +557,7 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
         sessionIngestedSamples = 0
         sessionPeakRMS = 0
         sessionRejectedSegments = 0
+        utterancePerfQueue.removeAll()
         if lastSpeechActive {
             lastSpeechActive = false
             activeEventHandler?(.vadSpeechDetected(false))
@@ -610,7 +633,9 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
                 SpeculativeHangoverResult(
                     sampleCount: res.sampleCount,
                     largePreEncoded: res.largePreEncoded,
-                    draftTokens: res.draftTokens
+                    draftTokens: res.draftTokens,
+                    preEncodeMs: res.largePreEncoded.map { $0.melMs + $0.encoderMs } ?? 0.0,
+                    draftMs: 0.0
                 )
             }
         }
@@ -622,6 +647,11 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
                 maxTrailingRMS: maxTrailingRMS,
                 trailingSafeForPreEncode: true,
                 completionReason: completionReason,
+                enqueuedAtUptime: CFAbsoluteTimeGetCurrent(),
+                hangoverDurationMs: 0.0,
+                vadFrames: 0,
+                vadAvgFrameMs: 0.0,
+                vadMaxFrameMs: 0.0,
                 handler: handler
             )
         )
@@ -707,6 +737,7 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
                         continue
                     }
                     _ = captureBuffer.snapshotLiveMonoFloatSamples(clearLiveBuffer: true)
+                    let vadStats = vad.consumeNeuralVADTimingStats()
                     enqueueTranscription(
                         PendingSpeculativeUtterance(
                             epoch: epoch,
@@ -715,6 +746,11 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
                             maxTrailingRMS: maxTailRMS,
                             trailingSafeForPreEncode: trailingSafe,
                             completionReason: vad.lastCompletionReason,
+                            enqueuedAtUptime: CFAbsoluteTimeGetCurrent(),
+                            hangoverDurationMs: vad.lastUtteranceHangoverMs,
+                            vadFrames: vadStats.frames,
+                            vadAvgFrameMs: vadStats.avgMs,
+                            vadMaxFrameMs: vadStats.maxMs,
                             handler: onEvent
                         )
                     )
@@ -740,38 +776,60 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
                     speculativeHangoverEpoch = epoch
                     speculativeHangoverTask = Task.detached(priority: .userInitiated) {
                         if !shouldDraftInHangover {
+                            let tPre0 = CFAbsoluteTimeGetCurrent()
                             let preRes = try? await v.preEncode(samples: candidate)
+                            let preMs = max(0.0, (CFAbsoluteTimeGetCurrent() - tPre0) * 1000.0)
                             return SpeculativeHangoverResult(
                                 sampleCount: sampleCount,
                                 largePreEncoded: preRes,
-                                draftTokens: []
+                                draftTokens: [],
+                                preEncodeMs: preMs,
+                                draftMs: 0.0
                             )
                         }
                         if isGPU {
-                            async let largePre = try? await v.preEncode(samples: candidate)
-                            async let turboDraft = try? await d.transcribe(samples: candidate, decodingOptions: opts)
-                            let (preRes, draftRes) = await (largePre, turboDraft)
+                            async let largePreTimed: (PreEncodedWhisperChunk?, Double) = {
+                                let t0 = CFAbsoluteTimeGetCurrent()
+                                let pre = try? await v.preEncode(samples: candidate)
+                                return (pre, max(0.0, (CFAbsoluteTimeGetCurrent() - t0) * 1000.0))
+                            }()
+                            async let turboDraftTimed: (WhisperANETranscriptionResult?, Double) = {
+                                let t0 = CFAbsoluteTimeGetCurrent()
+                                let dr = try? await d.transcribe(samples: candidate, decodingOptions: opts)
+                                return (dr, max(0.0, (CFAbsoluteTimeGetCurrent() - t0) * 1000.0))
+                            }()
+                            let ((preRes, preMs), (draftRes, draftMs)) = await (largePreTimed, turboDraftTimed)
                             return SpeculativeHangoverResult(
                                 sampleCount: sampleCount,
                                 largePreEncoded: preRes,
-                                draftTokens: draftRes?.generatedTokenIDs ?? []
+                                draftTokens: draftRes?.generatedTokenIDs ?? [],
+                                preEncodeMs: preMs,
+                                draftMs: draftMs
                             )
                         }
                         // Pure ANE shares a single hardware engine; serialize pre-encode then draft
                         // to avoid context-switch contention spilling past the VAD hangover window.
+                        let tPre0 = CFAbsoluteTimeGetCurrent()
                         let preRes = try? await v.preEncode(samples: candidate)
+                        let preMs = max(0.0, (CFAbsoluteTimeGetCurrent() - tPre0) * 1000.0)
                         if Task.isCancelled {
                             return SpeculativeHangoverResult(
                                 sampleCount: sampleCount,
                                 largePreEncoded: preRes,
-                                draftTokens: []
+                                draftTokens: [],
+                                preEncodeMs: preMs,
+                                draftMs: 0.0
                             )
                         }
+                        let tDraft0 = CFAbsoluteTimeGetCurrent()
                         let draftRes = try? await d.transcribe(samples: candidate, decodingOptions: opts)
+                        let draftMs = max(0.0, (CFAbsoluteTimeGetCurrent() - tDraft0) * 1000.0)
                         return SpeculativeHangoverResult(
                             sampleCount: sampleCount,
                             largePreEncoded: preRes,
-                            draftTokens: draftRes?.generatedTokenIDs ?? []
+                            draftTokens: draftRes?.generatedTokenIDs ?? [],
+                            preEncodeMs: preMs,
+                            draftMs: draftMs
                         )
                     }
                 }
@@ -780,15 +838,22 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
     }
 
     private func processUtterance(_ job: PendingSpeculativeUtterance) async {
+        let workStart = CFAbsoluteTimeGetCurrent()
+        let queueWaitMs = max(0.0, (workStart - job.enqueuedAtUptime) * 1000.0)
         do {
             let liveOptions = currentDecodingOptions()
             var usablePreEncoded: PreEncodedWhisperChunk?
             var usableDraftTokens: [Int] = []
             var waitSpecMs = 0.0
+            var hangoverPreEncodeMs = 0.0
+            var hangoverDraftMs = 0.0
+            var preEncodeMissReason = "none"
             if let specTask = job.hangoverTask {
                 let waitStart = CFAbsoluteTimeGetCurrent()
                 let res = await specTask.value
-                waitSpecMs = (CFAbsoluteTimeGetCurrent() - waitStart) * 1000.0
+                waitSpecMs = max(0.0, (CFAbsoluteTimeGetCurrent() - waitStart) * 1000.0)
+                hangoverPreEncodeMs = res.preEncodeMs
+                hangoverDraftMs = res.draftMs
                 let tailOK: Bool
                 if vad.usesNeuralVAD {
                     tailOK = job.trailingSafeForPreEncode
@@ -800,30 +865,55 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
                             maxTrailingRMS: job.maxTrailingRMS
                         )
                 }
-                if tailOK {
+                if !tailOK {
+                    preEncodeMissReason = "tail_not_silent"
+                } else if res.largePreEncoded == nil {
+                    preEncodeMissReason = "empty_result"
+                } else {
                     usablePreEncoded = res.largePreEncoded
                     usableDraftTokens = res.draftTokens
                 }
+            } else if job.samples.count > 480_000 {
+                preEncodeMissReason = "too_long"
+            } else {
+                preEncodeMissReason = "no_hangover_task"
             }
 
+            var fallbackPreEncodeMs = 0.0
+            var fallbackDraftMs = 0.0
             if !isDrafterSuspended && usableDraftTokens.isEmpty && job.samples.count >= 24_000 && job.samples.count <= 480_000 {
                 let d = drafter
                 let v = verifier
                 let samples = job.samples
                 let needPre = (usablePreEncoded == nil)
                 if configuration.computePreference.isGPUAccelerated {
-                    async let fallbackPre: PreEncodedWhisperChunk? = needPre ? (try? await v.preEncode(samples: samples)) : nil
-                    async let fallbackDraft = try? await d.transcribe(samples: samples, decodingOptions: liveOptions)
-                    let (preRes, draftRes) = await (fallbackPre, fallbackDraft)
+                    async let fallbackPreTimed: (PreEncodedWhisperChunk?, Double) = {
+                        guard needPre else { return (nil, 0.0) }
+                        let t0 = CFAbsoluteTimeGetCurrent()
+                        let pre = try? await v.preEncode(samples: samples)
+                        return (pre, max(0.0, (CFAbsoluteTimeGetCurrent() - t0) * 1000.0))
+                    }()
+                    async let fallbackDraftTimed: (WhisperANETranscriptionResult?, Double) = {
+                        let t0 = CFAbsoluteTimeGetCurrent()
+                        let dr = try? await d.transcribe(samples: samples, decodingOptions: liveOptions)
+                        return (dr, max(0.0, (CFAbsoluteTimeGetCurrent() - t0) * 1000.0))
+                    }()
+                    let ((preRes, fbPreMs), (draftRes, fbDraftMs)) = await (fallbackPreTimed, fallbackDraftTimed)
+                    fallbackPreEncodeMs = fbPreMs
+                    fallbackDraftMs = fbDraftMs
                     if usablePreEncoded == nil {
                         usablePreEncoded = preRes
                     }
                     usableDraftTokens = draftRes?.generatedTokenIDs ?? []
                 } else {
                     if needPre {
+                        let t0 = CFAbsoluteTimeGetCurrent()
                         usablePreEncoded = try? await v.preEncode(samples: samples)
+                        fallbackPreEncodeMs = max(0.0, (CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
                     }
+                    let tDraft0 = CFAbsoluteTimeGetCurrent()
                     let draftRes = try? await d.transcribe(samples: samples, decodingOptions: liveOptions)
+                    fallbackDraftMs = max(0.0, (CFAbsoluteTimeGetCurrent() - tDraft0) * 1000.0)
                     usableDraftTokens = draftRes?.generatedTokenIDs ?? []
                 }
             }
@@ -837,6 +927,68 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
             guard !Task.isCancelled, job.epoch == sessionEpoch else {
                 return
             }
+            let nowUptime = CFAbsoluteTimeGetCurrent()
+            let sttWallMs = max(0.0, (nowUptime - job.enqueuedAtUptime) * 1000.0)
+            let preEncodeHit = usablePreEncoded != nil
+            let effectiveMissReason = preEncodeHit ? "none" : preEncodeMissReason
+            let verifyCalls = result.speculativeStats?.verifyCalls ?? 0
+            let draftToks = result.speculativeStats?.totalDraftTokens ?? usableDraftTokens.count
+            let acceptedDraftToks = result.speculativeStats?.acceptedDraftTokens ?? 0
+            let acceptanceRate = result.speculativeStats?.acceptanceRate ?? 0.0
+            let usedSpecVerify = result.speculativeStats?.usedSpeculativeVerify ?? false
+            let genToks = result.generatedTokenCount
+            let decodeLoopMs = result.decodeLoopMs > 0 ? result.decodeLoopMs : result.decodeMs
+            let msPerToken = genToks > 0 ? (decodeLoopMs / Double(genToks)) : 0.0
+            let msPerVerifyCall = verifyCalls > 0 ? (decodeLoopMs / Double(verifyCalls)) : 0.0
+            let encTotalMs = (result.encoderCoreMs + result.crossKVMs) > 0
+                ? (result.encoderCoreMs + result.crossKVMs)
+                : (result.usedPreEncode ? result.preEncodeEncoderMs : result.encoderMs)
+            let perfSnapshot = STTUtterancePerfSnapshot(
+                engine: "whisper_spec",
+                variant: configuration.verifier.variant.rawValue,
+                computeMode: configuration.computePreference.rawValue,
+                vadMode: vad.usesNeuralVAD ? "silero" : "energy",
+                completionReason: job.completionReason.rawValue,
+                audioDurationSec: result.audioDurationSeconds,
+                hangoverDurationMs: job.hangoverDurationMs,
+                queueWaitMs: queueWaitMs,
+                preEncodeHit: preEncodeHit,
+                preEncodeMissReason: effectiveMissReason,
+                hangoverWaitMs: waitSpecMs,
+                hangoverPreEncodeMs: hangoverPreEncodeMs,
+                hangoverDraftMs: hangoverDraftMs,
+                fallbackPreEncodeMs: fallbackPreEncodeMs,
+                fallbackDraftMs: fallbackDraftMs,
+                normalizeMs: result.normalizeMs,
+                melMs: result.usedPreEncode ? result.preEncodeMelMs : result.melMs,
+                encoderCoreMs: result.encoderCoreMs,
+                crossKVMs: result.crossKVMs,
+                encoderTotalMs: encTotalMs,
+                sotDetectMs: result.sotDetectMs,
+                prefillMs: result.prefillMs,
+                prefillChunks: result.prefillChunks,
+                promptTokens: result.promptTokens,
+                decodeLoopMs: decodeLoopMs,
+                echoGuardRedecodeMs: result.echoGuardRedecodeMs,
+                generatedTokens: genToks,
+                verifyCalls: verifyCalls,
+                draftTokens: draftToks,
+                acceptedDraftTokens: acceptedDraftToks,
+                acceptanceRate: acceptanceRate,
+                usedSpecVerify: usedSpecVerify,
+                usedBeamRescore: result.usedBeamRescore,
+                msPerToken: msPerToken,
+                msPerVerifyCall: msPerVerifyCall,
+                sttWallMs: sttWallMs,
+                sttPostSpeechEstimateMs: job.hangoverDurationMs + sttWallMs,
+                vadFramesScored: job.vadFrames,
+                vadAvgFrameMs: job.vadAvgFrameMs,
+                vadMaxFrameMs: job.vadMaxFrameMs,
+                suppressedReason: result.suppressionReason,
+                emittedAtUptimeSeconds: nowUptime
+            )
+            SkydivePerformanceLogger.shared.recordSTTUtterance(perfSnapshot)
+
             let segRMS = HysteresisVAD.computeRMS(job.samples)
             let floorRMS = vad.currentNoiseFloorEstimate
             let cleaned = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -850,7 +1002,7 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
                 SkydiveRuntimeLogger.shared.info(
                     "stt.whisper_spec",
                     String(
-                        format: "suppressed reason=%@ vad=%@ release=%@ dur=%.2fs rms=%.4f floor=%.4f lang=%@(%.2f) ns=%.2f eos=%.2f ft=%.2f lp=%.2f ms=%.0f waitSpecMs=%.0f pre=%@ drafts=%d text=\"%@\"",
+                        format: "suppressed reason=%@ vad=%@ release=%@ dur=%.2fs rms=%.4f floor=%.4f lang=%@(%.2f) ns=%.2f eos=%.2f ft=%.2f lp=%.2f ms=%.0f wallMs=%.0f waitSpecMs=%.0f fbPre=%.0f fbDraft=%.0f pre=%@(%@) drafts=%d text=\"%@\"",
                         reason,
                         vad.usesNeuralVAD ? "silero" : "energy",
                         job.completionReason.rawValue,
@@ -864,8 +1016,12 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
                         result.firstTokenLogProb,
                         result.avgLogProb,
                         result.totalMs,
+                        sttWallMs,
                         waitSpecMs,
-                        usablePreEncoded != nil ? "hit" : "miss",
+                        fallbackPreEncodeMs,
+                        fallbackDraftMs,
+                        preEncodeHit ? "hit" : "miss",
+                        effectiveMissReason,
                         usableDraftTokens.count,
                         result.suppressedText ?? ""
                     )
@@ -876,13 +1032,17 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
                     sampleRate: VoiceProcessingAudioCapture.targetSampleRate,
                     clearLiveBuffer: false
                 )
+                utterancePerfQueue.append(perfSnapshot)
+                if utterancePerfQueue.count > 16 {
+                    utterancePerfQueue.removeFirst(utterancePerfQueue.count - 16)
+                }
                 let accStr = result.speculativeStats.map {
                     String(format: "acc=%.0f%% tok/v=%.2f", $0.acceptanceRate * 100.0, $0.acceptedPerVerify)
                 } ?? "acc=n/a"
                 SkydiveRuntimeLogger.shared.info(
                     "stt.whisper_spec",
                     String(
-                        format: "final vad=%@ release=%@ dur=%.2fs rms=%.4f floor=%.4f lang=%@(%.2f) ms=%.0f waitSpecMs=%.0f enc=%.0f dec=%.0f pre=%@ drafts=%d %@ mode=%@ text=\"%@\"",
+                        format: "final vad=%@ release=%@ dur=%.2fs rms=%.4f floor=%.4f lang=%@(%.2f) ms=%.0f wallMs=%.0f waitSpecMs=%.0f fbPre=%.0f fbDraft=%.0f enc=%.0f dec=%.0f pre=%@(%@) drafts=%d %@ mode=%@ text=\"%@\"",
                         vad.usesNeuralVAD ? "silero" : "energy",
                         job.completionReason.rawValue,
                         result.audioDurationSeconds,
@@ -891,10 +1051,14 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
                         result.detectedLanguage,
                         result.languageConfidence,
                         result.totalMs,
+                        sttWallMs,
                         waitSpecMs,
+                        fallbackPreEncodeMs,
+                        fallbackDraftMs,
                         result.encoderMs,
                         result.decodeMs,
-                        usablePreEncoded != nil ? "hit" : "miss",
+                        preEncodeHit ? "hit" : "miss",
+                        effectiveMissReason,
                         usableDraftTokens.count,
                         accStr,
                         configuration.computePreference.rawValue,

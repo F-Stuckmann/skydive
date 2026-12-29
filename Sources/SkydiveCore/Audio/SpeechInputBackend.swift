@@ -494,6 +494,8 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
     private var activeRequireEchoCancellation = false
     private var tapInstalled = false
     private var lastRoutingDecision: AudioInputRoutingDecision?
+    private var _lastStartDiagnostics: AudioCaptureStartDiagnostics?
+    private var _lastStartUsedStandby = false
     private var activeOutputFormat: AVAudioFormat?
     private var activeOnBuffer: (@Sendable (AVAudioPCMBuffer) -> Void)?
     private var activeOnCaptureError: (@Sendable (String) -> Void)?
@@ -519,6 +521,35 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
         }
         stop()
         disposeStandbyCapture()
+    }
+
+    /// Diagnostics captured from the most recent `startBuffers(...)` call.
+    public struct AudioCaptureStartDiagnostics: Sendable, Equatable {
+        public let engineMode: AudioCaptureEngineMode
+        public let usedStandby: Bool
+        public let retriedFallback: Bool
+        public let deviceName: String
+        public let startMs: Double
+
+        public init(
+            engineMode: AudioCaptureEngineMode,
+            usedStandby: Bool,
+            retriedFallback: Bool,
+            deviceName: String,
+            startMs: Double
+        ) {
+            self.engineMode = engineMode
+            self.usedStandby = usedStandby
+            self.retriedFallback = retriedFallback
+            self.deviceName = deviceName
+            self.startMs = startMs
+        }
+    }
+
+    public var lastStartDiagnostics: AudioCaptureStartDiagnostics? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _lastStartDiagnostics
     }
 
     /// Most recent routing decision resolved/applied by this capture instance (thread-safe).
@@ -699,8 +730,17 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
         onCaptureError: (@Sendable (String) -> Void)? = nil,
         onBuffer: @escaping @Sendable (AVAudioPCMBuffer) -> Void
     ) throws {
+        let tStart0 = CFAbsoluteTimeGetCurrent()
+        var retriedFallback = false
+
         lock.lock()
-        defer { lock.unlock() }
+        var micPerfToRecord: MicStartPerfPayload?
+        defer {
+            lock.unlock()
+            if let payload = micPerfToRecord {
+                SkydivePerformanceLogger.shared.recordMicStart(payload)
+            }
+        }
         stopLocked()
         try AudioMemoryPreflight.validateMemoryLock()
 
@@ -712,6 +752,7 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
         standbyOutputFormat = outputFormat
         activeOnBuffer = onBuffer
         activeOnCaptureError = onCaptureError
+        _lastStartUsedStandby = false
 
         let decision = router.resolveFastRoutingDecision()
         do {
@@ -724,6 +765,7 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
                 onCaptureError: onCaptureError
             )
         } catch {
+            retriedFallback = true
             // If audio route changed (e.g. headset connected/disconnected), hardware format drifted,
             // or pinned device disappeared, tear down cleanly and retry once with a fresh routing probe.
             teardownHardwareLocked(preserveStandby: false)
@@ -772,6 +814,28 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
                 }
             }
         }
+
+        let startMs = max(0.0, (CFAbsoluteTimeGetCurrent() - tStart0) * 1000.0)
+        if let mode = activeEngineMode {
+            let devName = lastRoutingDecision?.effectiveInputDevice?.name ?? "System Default"
+            let diag = AudioCaptureStartDiagnostics(
+                engineMode: mode,
+                usedStandby: _lastStartUsedStandby,
+                retriedFallback: retriedFallback,
+                deviceName: devName,
+                startMs: startMs
+            )
+            _lastStartDiagnostics = diag
+            micPerfToRecord = MicStartPerfPayload(
+                totalMs: startMs,
+                captureMode: requireEchoCancellation ? "live_aec" : "direct_dictation",
+                requireEchoCancellation: requireEchoCancellation,
+                engineMode: mode.rawValue,
+                usedStandby: _lastStartUsedStandby,
+                retriedFallback: retriedFallback,
+                deviceName: devName
+            )
+        }
     }
 
     private func startBuffersInternalLocked(
@@ -806,6 +870,7 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
                 do {
                     try primed.start(onBuffer: onBuffer, onStreamFailure: streamFailureHandler)
                     halCapture = primed
+                    _lastStartUsedStandby = true
                 } catch {
                     // Standby unit became stale (e.g. sleep/wake, sample-rate drift, coreaudiod restart):
                     // dispose cleanly and fall through to fresh AUHAL construction.
@@ -1252,6 +1317,8 @@ public protocol SpeechInputBackend: Sendable {
     func resetTranscriptionForFocusChange() async
     func lastCapturedWAVData() async -> Data?
     func consumeCapturedWAVData() async -> Data?
+    /// Consumes and returns the performance snapshot for the next finalized utterance, if available.
+    func consumeLastUtterancePerfMetrics() async -> STTUtterancePerfSnapshot?
     /// Updates the active natural-prose initial context & key terms pushed by `WindowContextSummarizer`.
     func updateInitialContextPrompt(_ contextPrompt: String?, keyTerms: [String]) async
 }
@@ -1292,6 +1359,7 @@ public extension SpeechInputBackend {
     }
     func lastCapturedWAVData() async -> Data? { nil }
     func consumeCapturedWAVData() async -> Data? { await lastCapturedWAVData() }
+    func consumeLastUtterancePerfMetrics() async -> STTUtterancePerfSnapshot? { nil }
     func updateInitialContextPrompt(_ contextPrompt: String?, keyTerms: [String]) async {}
 }
 
@@ -1548,6 +1616,7 @@ public actor AppleSpeechAnalyzerBackend: SpeechInputBackend {
     private var activeEventHandler: (@Sendable (SpeechInputEvent) -> Void)?
     private var sessionEpoch: UInt64 = 0
     private let captureBuffer = LosslessAudioCaptureRingBuffer(maxDurationSeconds: 60.0, maxQueuedUtterances: 8)
+    private var perfMetricsQueue: [STTUtterancePerfSnapshot] = []
 
     public init() {}
 
@@ -1608,6 +1677,7 @@ public actor AppleSpeechAnalyzerBackend: SpeechInputBackend {
         }
         analysisTasks.removeAll()
         captureBuffer.reset()
+        perfMetricsQueue.removeAll()
 
         guard hadActiveMic, let handler = activeEventHandler else { return }
         if SpeechTranscriber.isAvailable {
@@ -1631,6 +1701,18 @@ public actor AppleSpeechAnalyzerBackend: SpeechInputBackend {
 
     public func consumeCapturedWAVData() async -> Data? {
         captureBuffer.consumeNextUtteranceWAV()
+    }
+
+    public func consumeLastUtterancePerfMetrics() async -> STTUtterancePerfSnapshot? {
+        guard !perfMetricsQueue.isEmpty else { return nil }
+        return perfMetricsQueue.removeFirst()
+    }
+
+    private func enqueuePerfSnapshot(_ snapshot: STTUtterancePerfSnapshot) {
+        perfMetricsQueue.append(snapshot)
+        if perfMetricsQueue.count > 16 {
+            perfMetricsQueue.removeFirst(perfMetricsQueue.count - 16)
+        }
     }
 
     /// Resolves a guaranteed supported macOS `SpeechTranscriber` locale from `Locale.current`
@@ -1710,6 +1792,7 @@ public actor AppleSpeechAnalyzerBackend: SpeechInputBackend {
         lastPartialText = ""
         lastSpeechActive = false
         captureBuffer.reset()
+        perfMetricsQueue.removeAll()
 
         let existingStatus = SFSpeechRecognizer.authorizationStatus()
         let authStatus: SFSpeechRecognizerAuthorizationStatus
@@ -1897,6 +1980,16 @@ public actor AppleSpeechAnalyzerBackend: SpeechInputBackend {
                     if captureMode == .continuousVAD && result.isFinal {
                         self.clearPartial()
                         self.snapshotRecordedWAV()
+                        let snap = STTUtterancePerfSnapshot(
+                            engine: "apple_speechanalyzer",
+                            variant: "speech_transcriber",
+                            computeMode: "ane",
+                            vadMode: "apple_speech_detector",
+                            completionReason: "final",
+                            emittedAtUptimeSeconds: CFAbsoluteTimeGetCurrent()
+                        )
+                        SkydivePerformanceLogger.shared.recordSTTUtterance(snap)
+                        self.enqueuePerfSnapshot(snap)
                         SkydiveRuntimeLogger.shared.info("stt.apple", "final=\"\(plainText)\"")
                         onEvent(.finalTranscript(plainText))
                     } else {

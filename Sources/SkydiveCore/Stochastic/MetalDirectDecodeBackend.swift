@@ -254,6 +254,8 @@ public struct MetalDecodeExecutionOutput: Sendable, Equatable {
     public let aneDraftStepMs: Double
     public let prefillCachedTokens: Int
     public let prefillComputedTokens: Int
+    public let wasColdSpawn: Bool
+    public let spawnMs: Double
 
     public init(
         rawText: String,
@@ -264,7 +266,9 @@ public struct MetalDecodeExecutionOutput: Sendable, Equatable {
         aneActive: Bool = false,
         aneDraftStepMs: Double = 0.0,
         prefillCachedTokens: Int = 0,
-        prefillComputedTokens: Int = 0
+        prefillComputedTokens: Int = 0,
+        wasColdSpawn: Bool = false,
+        spawnMs: Double = 0.0
     ) {
         self.rawText = rawText
         self.decodeTokensPerSecond = decodeTokensPerSecond
@@ -275,6 +279,8 @@ public struct MetalDecodeExecutionOutput: Sendable, Equatable {
         self.aneDraftStepMs = aneDraftStepMs
         self.prefillCachedTokens = prefillCachedTokens
         self.prefillComputedTokens = prefillComputedTokens
+        self.wasColdSpawn = wasColdSpawn
+        self.spawnMs = spawnMs
     }
 }
 
@@ -290,6 +296,8 @@ public struct MetalDecodeInferenceMetrics: Codable, Sendable, Equatable {
     public let aneDraftStepMs: Double
     public let prefillCachedTokens: Int
     public let prefillComputedTokens: Int
+    public let wasColdSpawn: Bool
+    public let spawnMs: Double
 
     public init(
         decodeTokensPerSecond: Double,
@@ -301,7 +309,9 @@ public struct MetalDecodeInferenceMetrics: Codable, Sendable, Equatable {
         aneActive: Bool = false,
         aneDraftStepMs: Double = 0.0,
         prefillCachedTokens: Int = 0,
-        prefillComputedTokens: Int = 0
+        prefillComputedTokens: Int = 0,
+        wasColdSpawn: Bool = false,
+        spawnMs: Double = 0.0
     ) {
         self.decodeTokensPerSecond = decodeTokensPerSecond
         self.effectiveBandwidthGBs = effectiveBandwidthGBs
@@ -313,6 +323,8 @@ public struct MetalDecodeInferenceMetrics: Codable, Sendable, Equatable {
         self.aneDraftStepMs = aneDraftStepMs
         self.prefillCachedTokens = prefillCachedTokens
         self.prefillComputedTokens = prefillComputedTokens
+        self.wasColdSpawn = wasColdSpawn
+        self.spawnMs = spawnMs
     }
 }
 
@@ -383,6 +395,7 @@ private actor PersistentMetalStdioSession {
     private var stdoutRemainder = Data()
     private var idleUnloadTask: Task<Void, Never>?
     private var generation: UInt64 = 0
+    private var spawnCount: Int = 0
 
     init(processBox: ManagedProcessHandleBox = ManagedProcessHandleBox()) {
         self.processBox = processBox
@@ -455,8 +468,26 @@ private actor PersistentMetalStdioSession {
             generation &+= 1
         }
 
+        var wasColdSpawn = false
+        var spawnMs = 0.0
         if active == nil {
+            let tSpawn0 = CFAbsoluteTimeGetCurrent()
             try await spawn(key: key, timeoutSeconds: configuration.timeoutSeconds)
+            spawnMs = max(0.0, (CFAbsoluteTimeGetCurrent() - tSpawn0) * 1000.0)
+            spawnCount += 1
+            wasColdSpawn = true
+            let weightsName = URL(fileURLWithPath: key.weightsPath).lastPathComponent
+            let childPID = active?.process.processIdentifier
+            SkydivePerformanceLogger.shared.recordModelLoad(
+                ModelLoadPerfPayload(
+                    component: "metal_llm",
+                    variant: weightsName,
+                    computeUnits: key.disableANE ? "metal_only" : "metal_ane",
+                    totalMs: spawnMs,
+                    wasReload: spawnCount > 1
+                ),
+                pressure: .capture(childPIDs: childPID.map { [$0] } ?? [])
+            )
         }
 
         defer {
@@ -539,7 +570,9 @@ private actor PersistentMetalStdioSession {
             aneActive: aneActive,
             aneDraftStepMs: aneDraftMs,
             prefillCachedTokens: prefillCached,
-            prefillComputedTokens: prefillComputed
+            prefillComputedTokens: prefillComputed,
+            wasColdSpawn: wasColdSpawn,
+            spawnMs: spawnMs
         )
     }
 
@@ -862,7 +895,7 @@ public actor MetalDirectDecodeBackend: StochasticModelBackend {
         let elapsedMs = Double(duration.components.seconds) * 1000.0
             + Double(duration.components.attoseconds) / 1e15
 
-        latestMetrics = MetalDecodeInferenceMetrics(
+        let metrics = MetalDecodeInferenceMetrics(
             decodeTokensPerSecond: output.decodeTokensPerSecond,
             effectiveBandwidthGBs: output.effectiveBandwidthGBs,
             acceptedPerVerify: output.acceptedPerVerify,
@@ -872,7 +905,31 @@ public actor MetalDirectDecodeBackend: StochasticModelBackend {
             aneActive: output.aneActive,
             aneDraftStepMs: output.aneDraftStepMs,
             prefillCachedTokens: output.prefillCachedTokens,
-            prefillComputedTokens: output.prefillComputedTokens
+            prefillComputedTokens: output.prefillComputedTokens,
+            wasColdSpawn: output.wasColdSpawn,
+            spawnMs: output.spawnMs
+        )
+        latestMetrics = metrics
+        let activePID = await executor.activeProcessIdentifier()
+        SkydivePerformanceLogger.shared.recordLLMInference(
+            LLMInferencePerfPayload(
+                backendName: backendName,
+                schemaName: T.schemaName,
+                draftMode: configuration.draftMode.rawValue,
+                lowMemoryMmap: configuration.lowMemoryMmap,
+                wasColdSpawn: output.wasColdSpawn,
+                spawnMs: output.spawnMs,
+                ttftMs: output.ttftMs,
+                totalMs: elapsedMs,
+                decodeTokensPerSecond: output.decodeTokensPerSecond,
+                effectiveBandwidthGBs: output.effectiveBandwidthGBs,
+                acceptedPerVerify: output.acceptedPerVerify,
+                aneActive: output.aneActive,
+                aneDraftStepMs: output.aneDraftStepMs,
+                prefillCachedTokens: output.prefillCachedTokens,
+                prefillComputedTokens: output.prefillComputedTokens
+            ),
+            pressure: .capture(childPIDs: activePID.map { [$0] } ?? [])
         )
 
         return decoded
