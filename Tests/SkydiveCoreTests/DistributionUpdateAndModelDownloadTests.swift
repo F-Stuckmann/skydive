@@ -1199,6 +1199,208 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
 
         let releaseScript = try String(contentsOf: repoRoot.appendingPathComponent("scripts/build_release_bundle.sh"), encoding: .utf8)
         XCTAssertTrue(releaseScript.contains("--commit \"${SHORT_COMMIT}\""))
+
+        let releaseWorkflow = try String(contentsOf: repoRoot.appendingPathComponent(".github/workflows/release.yml"), encoding: .utf8)
+        XCTAssertTrue(releaseWorkflow.contains("fetch-depth: 0"))
+        XCTAssertTrue(releaseWorkflow.contains("make_latest:"))
+        XCTAssertTrue(releaseWorkflow.contains("Skydive ${{ steps.ver.outputs.tag }}"))
+
+        XCTAssertTrue(installScript.contains("/releases/latest"))
+        XCTAssertTrue(installScript.contains("releases.atom"))
+        XCTAssertTrue(installScript.contains("SHA256SUMS.txt"))
+    }
+
+    func testParseReleaseTagsAndSelectLatestStableSemVer() {
+        let atomXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom">
+          <entry>
+            <link rel="alternate" type="text/html" href="https://github.com/F-Stuckmann/skydive/releases/tag/nightly"/>
+            <title>Skydive Head (Nightly)</title>
+          </entry>
+          <entry>
+            <link rel="alternate" type="text/html" href="https://github.com/F-Stuckmann/skydive/releases/tag/v0.4.0-rc.1"/>
+            <title>v0.4.0-rc.1</title>
+          </entry>
+          <entry>
+            <link rel="alternate" type="text/html" href="https://github.com/F-Stuckmann/skydive/releases/tag/v0.3.2"/>
+            <title>Skydive v0.3.2</title>
+          </entry>
+          <entry>
+            <link rel="alternate" type="text/html" href="https://github.com/F-Stuckmann/skydive/releases/tag/v0.3.4"/>
+            <title>Skydive v0.3.4</title>
+          </entry>
+          <entry>
+            <link rel="alternate" type="text/html" href="https://github.com/F-Stuckmann/skydive/releases/tag/v0.3.4"/>
+            <title>Duplicate v0.3.4</title>
+          </entry>
+          <entry>
+            <link rel="alternate" type="text/html" href="https://github.com/F-Stuckmann/skydive/releases/tag/v1.0.0%2Bbuild.1"/>
+            <title>Build meta</title>
+          </entry>
+          <entry>
+            <title>0.3.3</title>
+          </entry>
+          <entry>
+            <title>Not A Tag</title>
+          </entry>
+        </feed>
+        """
+        let parsed = GitHubPublicParsers.parseReleaseTags(fromAtomFeed: atomXML)
+        XCTAssertEqual(parsed, ["nightly", "v0.4.0-rc.1", "v0.3.2", "v0.3.4", "v1.0.0+build.1", "0.3.3"])
+
+        let stable = GitHubPublicParsers.selectLatestStableSemVerTags(from: parsed + ["0.3.4", "v0.3.10"])
+        XCTAssertEqual(stable, ["v1.0.0+build.1", "v0.3.10", "v0.3.4", "0.3.3", "v0.3.2"])
+
+        XCTAssertEqual(GitHubPublicParsers.parseReleaseTags(fromAtomFeed: ""), [])
+        XCTAssertEqual(GitHubPublicParsers.parseReleaseTags(fromAtomFeed: "<feed></feed>"), [])
+        XCTAssertEqual(GitHubPublicParsers.selectLatestStableSemVerTags(from: ["nightly", "v0.4.0-beta.1", "bad"]), [])
+    }
+
+    func testLiveGitHubReleaseTransportMultiSourceDiscovery() async throws {
+        let repo = "F-Stuckmann/skydive"
+        let sha34 = String(repeating: "a", count: 64)
+        let sha32 = String(repeating: "b", count: 64)
+        let sha35 = String(repeating: "c", count: 64)
+        let sums34 = "\(sha34)  Skydive-v0.3.4-macos-arm64.zip\n"
+        let sums32 = "\(sha32)  Skydive-v0.3.2-macos-arm64.zip\n"
+        let sums35 = "\(sha35)  Skydive-v0.3.5-macos-arm64.zip\n"
+
+        // 1. Normal /releases/latest + SHA256SUMS.txt populates asset.sha256
+        let normalTransport = LiveGitHubReleaseTransport(
+            downloader: MockModelDownloadTransport(
+                jsonResponses: [
+                    "/releases.atom": (Data("<feed><entry><link href=\"https://github.com/\(repo)/releases/tag/v0.3.4\"/></entry></feed>".utf8), 200),
+                    "/releases/download/v0.3.4/SHA256SUMS.txt": (Data(sums34.utf8), 200),
+                ],
+                fileResponses: [:]
+            ),
+            noRedirectFetcher: { url, _, _ in
+                if url.path.hasSuffix("/releases/latest") {
+                    return (302, "https://github.com/\(repo)/releases/tag/v0.3.4")
+                }
+                return (404, nil)
+            }
+        )
+        let rel1 = try await normalTransport.fetchLatestRelease(repository: repo, headers: [:])
+        XCTAssertEqual(rel1?.tagName, "v0.3.4")
+        XCTAssertEqual(rel1?.preferredMacOSZipAsset?.name, "Skydive-v0.3.4-macos-arm64.zip")
+        XCTAssertEqual(rel1?.preferredMacOSZipAsset?.sha256, sha34)
+
+        // 2. Stale /releases/latest (v0.3.2) overridden by higher complete stable release (v0.3.4) in releases.atom
+        let staleRedirectTransport = LiveGitHubReleaseTransport(
+            downloader: MockModelDownloadTransport(
+                jsonResponses: [
+                    "/releases.atom": (Data("<feed><entry><link href=\"https://github.com/\(repo)/releases/tag/v0.3.4\"/></entry><entry><link href=\"https://github.com/\(repo)/releases/tag/v0.3.2\"/></entry></feed>".utf8), 200),
+                    "/releases/download/v0.3.4/SHA256SUMS.txt": (Data(sums34.utf8), 200),
+                    "/releases/download/v0.3.2/SHA256SUMS.txt": (Data(sums32.utf8), 200),
+                ],
+                fileResponses: [:]
+            ),
+            noRedirectFetcher: { url, _, _ in
+                if url.path.hasSuffix("/releases/latest") {
+                    return (302, "https://github.com/\(repo)/releases/tag/v0.3.2")
+                }
+                return (404, nil)
+            }
+        )
+        let rel2 = try await staleRedirectTransport.fetchLatestRelease(repository: repo, headers: [:])
+        XCTAssertEqual(rel2?.tagName, "v0.3.4")
+        XCTAssertEqual(rel2?.preferredMacOSZipAsset?.sha256, sha34)
+
+        // 3. Tag-only / mid-upload v0.3.5 in releases.atom (404 assets) skipped cleanly for complete v0.3.4
+        let midUploadTransport = LiveGitHubReleaseTransport(
+            downloader: MockModelDownloadTransport(
+                jsonResponses: [
+                    "/releases.atom": (Data("<feed><entry><link href=\"https://github.com/\(repo)/releases/tag/v0.3.5\"/></entry><entry><link href=\"https://github.com/\(repo)/releases/tag/v0.3.4\"/></entry></feed>".utf8), 200),
+                    "/releases/download/v0.3.4/SHA256SUMS.txt": (Data(sums34.utf8), 200),
+                ],
+                fileResponses: [:]
+            ),
+            noRedirectFetcher: { url, _, _ in
+                if url.path.hasSuffix("/releases/latest") {
+                    return (302, "https://github.com/\(repo)/releases/tag/v0.3.4")
+                }
+                return (404, nil)
+            }
+        )
+        let rel3 = try await midUploadTransport.fetchLatestRelease(repository: repo, headers: [:])
+        XCTAssertEqual(rel3?.tagName, "v0.3.4")
+
+        // 4. /releases/latest redirecting to /releases still resolves published v0.3.4 from releases.atom
+        let noLatestRedirectTransport = LiveGitHubReleaseTransport(
+            downloader: MockModelDownloadTransport(
+                jsonResponses: [
+                    "/releases.atom": (Data("<feed><entry><link href=\"https://github.com/\(repo)/releases/tag/v0.3.4\"/></entry></feed>".utf8), 200),
+                    "/releases/download/v0.3.4/SHA256SUMS.txt": (Data(sums34.utf8), 200),
+                ],
+                fileResponses: [:]
+            ),
+            noRedirectFetcher: { url, _, _ in
+                if url.path.hasSuffix("/releases/latest") {
+                    return (302, "https://github.com/\(repo)/releases")
+                }
+                return (404, nil)
+            }
+        )
+        let rel4 = try await noLatestRedirectTransport.fetchLatestRelease(repository: repo, headers: [:])
+        XCTAssertEqual(rel4?.tagName, "v0.3.4")
+
+        // 5. Prerelease (tag v0.4.0-beta.1 AND API prerelease:true for v0.3.5) never promoted over stable v0.3.4
+        let pre35JSON = """
+        {"tag_name":"v0.3.5","name":"Skydive v0.3.5","body":"","html_url":"https://github.com/\(repo)/releases/tag/v0.3.5","published_at":null,"draft":false,"prerelease":true,"assets":[{"name":"Skydive-v0.3.5-macos-arm64.zip","browser_download_url":"https://github.com/\(repo)/releases/download/v0.3.5/Skydive-v0.3.5-macos-arm64.zip","size":100,"content_type":"application/zip"}]}
+        """
+        let prereleaseGuardTransport = LiveGitHubReleaseTransport(
+            downloader: MockModelDownloadTransport(
+                jsonResponses: [
+                    "/releases.atom": (Data("<feed><entry><link href=\"https://github.com/\(repo)/releases/tag/v0.4.0-beta.1\"/></entry><entry><link href=\"https://github.com/\(repo)/releases/tag/v0.3.5\"/></entry><entry><link href=\"https://github.com/\(repo)/releases/tag/v0.3.4\"/></entry></feed>".utf8), 200),
+                    "/releases/tags/v0.3.5": (Data(pre35JSON.utf8), 200),
+                    "/releases/download/v0.3.5/SHA256SUMS.txt": (Data(sums35.utf8), 200),
+                    "/releases/download/v0.3.4/SHA256SUMS.txt": (Data(sums34.utf8), 200),
+                ],
+                fileResponses: [:]
+            ),
+            noRedirectFetcher: { url, _, _ in
+                if url.path.hasSuffix("/releases/latest") {
+                    return (302, "https://github.com/\(repo)/releases/tag/v0.3.4")
+                }
+                return (404, nil)
+            }
+        )
+        let rel5 = try await prereleaseGuardTransport.fetchLatestRelease(repository: repo, headers: [:])
+        XCTAssertEqual(rel5?.tagName, "v0.3.4")
+
+        // 6. API fallback (/repos/<repo>/releases) picks highest non-draft non-prerelease release with macOS zip
+        let apiListJSON = """
+        [
+          {"tag_name":"v0.3.6","name":"Draft","body":"","html_url":"https://github.com/\(repo)/releases/tag/v0.3.6","published_at":null,"draft":true,"prerelease":false,"assets":[{"name":"Skydive-v0.3.6-macos-arm64.zip","browser_download_url":"https://example.com/v0.3.6.zip","size":10,"content_type":"application/zip"}]},
+          {"tag_name":"v0.3.5","name":"Pre","body":"","html_url":"https://github.com/\(repo)/releases/tag/v0.3.5","published_at":null,"draft":false,"prerelease":true,"assets":[{"name":"Skydive-v0.3.5-macos-arm64.zip","browser_download_url":"https://example.com/v0.3.5.zip","size":10,"content_type":"application/zip"}]},
+          {"tag_name":"v0.3.2","name":"Old","body":"","html_url":"https://github.com/\(repo)/releases/tag/v0.3.2","published_at":null,"draft":false,"prerelease":false,"assets":[{"name":"Skydive-v0.3.2-macos-arm64.zip","browser_download_url":"https://example.com/v0.3.2.zip","size":10,"content_type":"application/zip"}]},
+          {"tag_name":"v0.3.4","name":"Stable","body":"","html_url":"https://github.com/\(repo)/releases/tag/v0.3.4","published_at":null,"draft":false,"prerelease":false,"assets":[{"name":"Skydive-v0.3.4-macos-arm64.zip","browser_download_url":"https://example.com/v0.3.4.zip","size":10,"content_type":"application/zip"}]}
+        ]
+        """
+        let apiFallbackTransport = LiveGitHubReleaseTransport(
+            downloader: MockModelDownloadTransport(
+                jsonResponses: [
+                    "/releases?per_page=20": (Data(apiListJSON.utf8), 200),
+                ],
+                fileResponses: [:]
+            ),
+            noRedirectFetcher: { _, _, _ in
+                throw SkydiveUpdateError.httpError(statusCode: 503, url: "https://github.com/\(repo)/releases/latest")
+            }
+        )
+        let rel6 = try await apiFallbackTransport.fetchLatestRelease(repository: repo, headers: [:])
+        XCTAssertEqual(rel6?.tagName, "v0.3.4")
+
+        // 7. GitHubReleaseAsset JSON decoding stays compatible when sha256 field is absent
+        let rawAssetJSON = Data(#"{"name":"Skydive-v0.3.4-macos-arm64.zip","browser_download_url":"https://example.com/a.zip","size":42,"content_type":"application/zip"}"#.utf8)
+        let decodedAsset = try JSONDecoder().decode(GitHubReleaseAsset.self, from: rawAssetJSON)
+        XCTAssertNil(decodedAsset.sha256)
+
+        // 8. UpdateProgressSnapshot.idle must never falsely report "Up to date"
+        XCTAssertEqual(UpdateProgressSnapshot.idle.phase, .idle)
+        XCTAssertNotEqual(UpdateProgressSnapshot.idle.message.lowercased(), "up to date")
     }
 
     func testSwapScriptBuilderSafetyAndLiveShellPipeDeadlockResistance() async throws {
@@ -1228,6 +1430,9 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
         XCTAssertTrue(script.contains("/usr/bin/tccutil reset Accessibility \"$BUNDLE_ID\""))
         XCTAssertTrue(script.contains("BACKUP_APP="))
         XCTAssertTrue(script.contains("CLEANUP_DIR='/tmp/skydive-update-abc123'"))
+        XCTAssertTrue(script.contains("TARGET_BIN="))
+        XCTAssertTrue(script.contains("kill -TERM"))
+        XCTAssertTrue(script.contains("MANAGED_BY_LAUNCHD"))
         XCTAssertTrue(script.contains("launchctl kickstart"))
         XCTAssertTrue(script.contains("launchctl bootout"))
 

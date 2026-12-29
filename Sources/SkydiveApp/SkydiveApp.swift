@@ -116,6 +116,8 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
     private var curatorWindowController: FlaggedDatasetCuratorWindowController?
     private var modelsSetupWindowController: DefaultModelsSetupWindowController?
     private var permissionPollTimer: Timer?
+    private var periodicUpdateTimer: Timer?
+    private var lastBackgroundUpdateCheckAt: Date?
     private var wakeObserver: NSObjectProtocol?
     private let updateManager = SkydiveUpdateManager()
     private let modelManager = SkydiveModelManager()
@@ -217,6 +219,11 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
                 guard let self else { return }
                 self.viewModel.orchestrator.refreshAudioStandby()
                 _ = await self.viewModel.orchestrator.purgeExpiredUnflaggedTranscriptionsIfNeeded()
+                let isStale = self.lastBackgroundUpdateCheckAt.map { Date().timeIntervalSince($0) >= 1800 } ?? true
+                if isStale {
+                    let autoInstall = self.updateManager.buildInfo.runningAppBundlePath != nil
+                    self.checkAndUpdate(silent: true, autoInstall: autoInstall)
+                }
             }
         }
         viewModel.refresh()
@@ -253,6 +260,13 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
         }
         let autoInstallOnLaunch = updateManager.buildInfo.runningAppBundlePath != nil
         checkAndUpdate(silent: true, autoInstall: autoInstallOnLaunch)
+        periodicUpdateTimer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let autoInstall = self.updateManager.buildInfo.runningAppBundlePath != nil
+                self.checkAndUpdate(silent: true, autoInstall: autoInstall)
+            }
+        }
     }
 
     func showDefaultModelsSetupWindow() {
@@ -275,12 +289,14 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
     func selectUpdateChannel(_ channel: UpdateChannel) {
         UpdateChannel.persist(channel)
         viewModel.updateChannel = channel
+        viewModel.availableUpdate = nil
         cancelActiveUpdate()
         checkAndUpdate(silent: false, autoInstall: true)
     }
 
     func checkAndUpdate(silent: Bool, autoInstall: Bool) {
         guard !viewModel.isCheckingOrUpdating else { return }
+        lastBackgroundUpdateCheckAt = Date()
         if !silent {
             viewModel.isCheckingOrUpdating = true
             viewModel.updateProgress = UpdateProgressSnapshot(
@@ -290,6 +306,10 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
             )
         }
         let channel = viewModel.updateChannel
+        SkydiveRuntimeLogger.shared.info(
+            "updater",
+            "checking channel=\(channel.rawValue) silent=\(silent) autoInstall=\(autoInstall) current=\(updateManager.buildInfo.displayVersionWithCommit)"
+        )
         activeUpdateTask?.cancel()
         activeUpdateTask = Task { [weak self] in
             guard let self else { return }
@@ -301,6 +321,7 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
 
                 switch result.strategy {
                 case .upToDate(_, _, _, let detail):
+                    SkydiveRuntimeLogger.shared.info("updater", "result=up_to_date channel=\(channel.rawValue) detail=\"\(detail)\"")
                     await MainActor.run {
                         self.viewModel.isCheckingOrUpdating = false
                         self.viewModel.updateProgress = UpdateProgressSnapshot(
@@ -310,7 +331,8 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
                         )
                     }
 
-                case .releaseArchive(_, let displayTag, _, _, _, _):
+                case .releaseArchive(_, let displayTag, _, let asset, _, _):
+                    SkydiveRuntimeLogger.shared.info("updater", "result=update_available channel=\(channel.rawValue) target=\"\(displayTag)\" asset=\"\(asset.name)\" autoInstall=\(autoInstall)")
                     if !autoInstall {
                         await MainActor.run {
                             self.viewModel.isCheckingOrUpdating = false
@@ -325,6 +347,7 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
                     await self.performAutoInstall(plan: result)
 
                 case .sourceTarballBuild(let commit, _, _):
+                    SkydiveRuntimeLogger.shared.info("updater", "result=update_available_source channel=\(channel.rawValue) commit=\(commit.shortSHA) autoInstall=\(autoInstall)")
                     if !autoInstall {
                         await MainActor.run {
                             self.viewModel.isCheckingOrUpdating = false
@@ -339,11 +362,13 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
                     await self.performAutoInstall(plan: result)
                 }
             } catch is CancellationError {
+                SkydiveRuntimeLogger.shared.info("updater", "check cancelled channel=\(channel.rawValue)")
                 await MainActor.run {
                     self.viewModel.isCheckingOrUpdating = false
                     self.viewModel.updateProgress = .idle
                 }
             } catch {
+                SkydiveRuntimeLogger.shared.error("updater", "check failed channel=\(channel.rawValue) silent=\(silent) error=\"\(error.localizedDescription)\"")
                 await MainActor.run {
                     self.viewModel.isCheckingOrUpdating = false
                     if !silent {
@@ -352,7 +377,7 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
                             fractionCompleted: 0,
                             message: error.localizedDescription
                         )
-                    } else {
+                    } else if self.viewModel.updateProgress.phase != .upToDate {
                         self.viewModel.updateProgress = .idle
                     }
                 }

@@ -307,7 +307,17 @@ public struct URLSessionModelDownloadTransport: ModelDownloadTransport {
     public func fetchData(from url: URL, headers: [String: String]) async throws -> (Data, Int) {
         var req = URLRequest(url: url)
         req.timeoutInterval = min(60, timeoutSeconds)
-        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        var hasCacheControl = false
+        for (k, v) in headers {
+            if k.caseInsensitiveCompare("Cache-Control") == .orderedSame {
+                hasCacheControl = true
+            }
+            req.setValue(v, forHTTPHeaderField: k)
+        }
+        if !hasCacheControl {
+            req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        }
         let (data, response) = try await URLSession.shared.data(for: req)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 200
         return (data, status)

@@ -131,7 +131,7 @@ else
   if [[ "${TAG}" == "nightly" ]]; then
     MANIFEST_URL="https://github.com/${REPO}/releases/download/nightly/nightly.json"
     echo "Fetching Head (Nightly) manifest from ${MANIFEST_URL}..."
-    if MANIFEST_JSON="$(curl -fsSL "${MANIFEST_URL}" 2>/dev/null)"; then
+    if MANIFEST_JSON="$(curl -fsSL -H "Cache-Control: no-cache" "${MANIFEST_URL}" 2>/dev/null)"; then
       ZIP_INFO="$(MANIFEST_JSON="${MANIFEST_JSON}" REPO="${REPO}" python3 - <<'PY'
 import json, os, sys
 data = json.loads(os.environ["MANIFEST_JSON"])
@@ -155,6 +155,103 @@ PY
         EXPECTED_HASH="$(echo "${ZIP_INFO}" | sed -n '4p')"
       fi
     fi
+  else
+    # Zero-auth public HTTPS resolution for Releases (avoids api.github.com rate limits)
+    CANDIDATE_TAGS=()
+    if [[ "${VERSION}" == "latest" ]]; then
+      LATEST_URL="https://github.com/${REPO}/releases/latest"
+      echo "Resolving latest release from ${LATEST_URL}..."
+      REDIRECT_LOC="$(curl -fsSI -H "Cache-Control: no-cache" "${LATEST_URL}" 2>/dev/null | awk 'tolower($1)=="location:" { print $2 }' | tr -d '\r' | tail -n 1 || true)"
+      if [[ "${REDIRECT_LOC}" == *"/releases/tag/"* ]]; then
+        REDIRECT_TAG="${REDIRECT_LOC##*/releases/tag/}"
+        REDIRECT_TAG="${REDIRECT_TAG%%/*}"
+        REDIRECT_TAG="${REDIRECT_TAG%%\?*}"
+        if [[ -n "${REDIRECT_TAG}" ]]; then
+          CANDIDATE_TAGS+=("${REDIRECT_TAG}")
+        fi
+      fi
+      ATOM_XML="$(curl -fsSL -H "Cache-Control: no-cache" "https://github.com/${REPO}/releases.atom" 2>/dev/null || true)"
+      if [[ -n "${ATOM_XML}" ]]; then
+        SORTED_TAGS=()
+        while IFS= read -r atom_tag; do
+          [[ -n "${atom_tag}" ]] && SORTED_TAGS+=("${atom_tag}")
+        done < <(ATOM_XML="${ATOM_XML}" REDIRECT_TAG="${REDIRECT_TAG:-}" python3 - <<'PY'
+import os, re
+from urllib.parse import unquote
+xml = os.environ["ATOM_XML"]
+redirect_tag = os.environ.get("REDIRECT_TAG", "").strip()
+tags = []
+for m in re.finditer(r"/releases/tag/([^\"'<>/\s?#]+)", xml):
+    t = unquote(m.group(1)).strip()
+    if t and t not in tags:
+        tags.append(t)
+def parse_stable(tag):
+    m = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", tag)
+    return tuple(int(g) for g in m.groups()) if m else None
+stable = []
+seen = set()
+for t in ([redirect_tag] if redirect_tag else []) + tags:
+    v = parse_stable(t)
+    if v is not None and v not in seen:
+        seen.add(v)
+        stable.append((v, t))
+stable.sort(key=lambda x: x[0], reverse=True)
+ordered = [t for _, t in stable[:5]]
+if redirect_tag and parse_stable(redirect_tag) is None and redirect_tag not in ordered:
+    ordered.append(redirect_tag)
+for t in ordered:
+    print(t)
+PY
+)
+        if [[ ${#SORTED_TAGS[@]} -gt 0 ]]; then
+          CANDIDATE_TAGS=("${SORTED_TAGS[@]}")
+        fi
+      fi
+    else
+      EXPLICIT_TAG="${VERSION}"
+      [[ "${EXPLICIT_TAG}" == v* ]] || EXPLICIT_TAG="v${EXPLICIT_TAG}"
+      CANDIDATE_TAGS+=("${EXPLICIT_TAG}")
+    fi
+
+    for RESOLVED_TAG in "${CANDIDATE_TAGS[@]+"${CANDIDATE_TAGS[@]}"}"; do
+      BASE_DL="https://github.com/${REPO}/releases/download/${RESOLVED_TAG}"
+      SUMS_CANDIDATE="${BASE_DL}/SHA256SUMS.txt"
+      if SUMS_CONTENT="$(curl -fsSL -H "Cache-Control: no-cache" "${SUMS_CANDIDATE}" 2>/dev/null)"; then
+        ZIP_INFO="$(SUMS_CONTENT="${SUMS_CONTENT}" BASE_DL="${BASE_DL}" python3 - <<'PY'
+import os, re, sys
+content = os.environ["SUMS_CONTENT"]
+base = os.environ["BASE_DL"]
+entries = {}
+for line in content.splitlines():
+    line = line.strip()
+    if not line or line.startswith("#"):
+        continue
+    parts = re.split(r"\s+", line, maxsplit=1)
+    if len(parts) != 2:
+        continue
+    h, name = parts[0].lower(), parts[1].lstrip("*").strip()
+    if len(h) == 64 and all(c in "0123456789abcdef" for c in h):
+        entries[name] = h
+zips = [n for n in entries if n.lower().endswith(".zip") and "skydive" in n.lower() and "macos" in n.lower()]
+target = next((n for n in zips if "arm64" in n.lower()), next((n for n in zips if "universal" in n.lower()), zips[0] if zips else None))
+if not target:
+    sys.exit(1)
+print(target)
+print(f"{base}/{target}")
+print(f"{base}/SHA256SUMS.txt")
+print(entries[target])
+PY
+)" || true
+        if [[ -n "${ZIP_INFO}" ]]; then
+          ZIP_NAME="$(echo "${ZIP_INFO}" | sed -n '1p')"
+          ZIP_URL="$(echo "${ZIP_INFO}" | sed -n '2p')"
+          SUMS_URL="$(echo "${ZIP_INFO}" | sed -n '3p')"
+          EXPECTED_HASH="$(echo "${ZIP_INFO}" | sed -n '4p')"
+          echo "Resolved release ${RESOLVED_TAG} via public HTTPS (${ZIP_NAME})"
+          break
+        fi
+      fi
+    done
   fi
 
   if [[ -z "${ZIP_URL}" ]]; then

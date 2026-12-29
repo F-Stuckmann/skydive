@@ -326,6 +326,71 @@ public enum GitHubPublicParsers {
         return GitCommitInfo(sha: validSHA, shortSHA: String(validSHA.prefix(7)), message: title, date: updated)
     }
 
+    /// Parses release tags from GitHub's public `releases.atom` feed, preserving feed order and deduplicating.
+    public static func parseReleaseTags(fromAtomFeed xml: String) -> [String] {
+        var tags: [String] = []
+        var seen: Set<String> = []
+        var searchRange = xml.startIndex..<xml.endIndex
+
+        while let entryStart = xml.range(of: "<entry", range: searchRange),
+              let entryTagClose = xml.range(of: ">", range: entryStart.upperBound..<xml.endIndex),
+              let entryEnd = xml.range(of: "</entry>", range: entryTagClose.upperBound..<xml.endIndex)
+        {
+            let entry = String(xml[entryTagClose.upperBound..<entryEnd.lowerBound])
+            searchRange = entryEnd.upperBound..<xml.endIndex
+
+            var extracted: String?
+            // Prefer href=".../releases/tag/<tag>" inside <link> tags.
+            var linkRange = entry.startIndex..<entry.endIndex
+            while let markerRange = entry.range(of: "/releases/tag/", range: linkRange) {
+                let tail = entry[markerRange.upperBound...]
+                let rawTag = String(tail.prefix(while: { $0 != "\"" && $0 != "'" && $0 != "<" && $0 != "/" && $0 != "?" && $0 != "#" && !$0.isWhitespace }))
+                if let url = URL(string: "https://github.com/o/r/releases/tag/\(rawTag)"),
+                   let tag = parseReleaseTag(fromRedirectURL: url)
+                {
+                    extracted = tag
+                    break
+                }
+                linkRange = markerRange.upperBound..<entry.endIndex
+            }
+
+            // Fallback: accept <title> only when it parses cleanly as a standalone SemVer string.
+            if extracted == nil,
+               let title = extractXMLTag("title", in: entry).map(unescapeXMLEntities),
+               SemanticVersion.parse(title) != nil
+            {
+                extracted = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+
+            if let tag = extracted, !tag.isEmpty, seen.insert(tag).inserted {
+                tags.append(tag)
+            }
+        }
+        return tags
+    }
+
+    /// Filters tags to valid stable SemVer (`prerelease.isEmpty`), deduplicates by normalized version,
+    /// and sorts descending by `SemanticVersion`.
+    public static func selectLatestStableSemVerTags(from tags: [String]) -> [String] {
+        var seen: Set<String> = []
+        var items: [(tag: String, version: SemanticVersion)] = []
+        for raw in tags {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  let version = SemanticVersion.parse(trimmed),
+                  version.prerelease.isEmpty
+            else {
+                continue
+            }
+            let normalizedKey = "\(version.major).\(version.minor).\(version.patch)"
+            if seen.insert(normalizedKey).inserted {
+                items.append((tag: trimmed, version: version))
+            }
+        }
+        items.sort { $0.version > $1.version }
+        return items.map(\.tag)
+    }
+
     /// Selects the preferred macOS Apple Silicon (or universal) `.zip` release bundle filename.
     public static func selectPreferredMacOSZipName(from filenames: [String]) -> String? {
         let zips = filenames.filter { name in
@@ -411,19 +476,28 @@ public struct GitHubReleaseAsset: Codable, Sendable, Equatable {
     public let browserDownloadURL: URL
     public let size: Int64
     public let contentType: String
+    public let sha256: String?
 
     enum CodingKeys: String, CodingKey {
         case name
         case browserDownloadURL = "browser_download_url"
         case size
         case contentType = "content_type"
+        case sha256
     }
 
-    public init(name: String, browserDownloadURL: URL, size: Int64, contentType: String) {
+    public init(
+        name: String,
+        browserDownloadURL: URL,
+        size: Int64,
+        contentType: String,
+        sha256: String? = nil
+    ) {
         self.name = name
         self.browserDownloadURL = browserDownloadURL
         self.size = size
         self.contentType = contentType
+        self.sha256 = sha256
     }
 }
 
@@ -575,7 +649,7 @@ public struct UpdateProgressSnapshot: Sendable, Equatable {
         self.detail = detail
     }
 
-    public static let idle = UpdateProgressSnapshot(phase: .idle, fractionCompleted: 0, message: "Up to date")
+    public static let idle = UpdateProgressSnapshot(phase: .idle, fractionCompleted: 0, message: "Ready to check")
 }
 
 public enum UpdateInstallOutcome: Sendable, Equatable {
@@ -690,10 +764,17 @@ private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendab
 /// Zero-auth, rate-limit-resilient GitHub transport that checks public HTTPS web/CDN endpoints first
 /// and falls back to `api.github.com` only when needed.
 public struct LiveGitHubReleaseTransport: GitHubReleaseTransport {
-    private let downloader: any ModelDownloadTransport
+    public typealias NoRedirectFetcher = @Sendable (URL, String, [String: String]) async throws -> (Int, String?)
 
-    public init(downloader: any ModelDownloadTransport = URLSessionModelDownloadTransport(timeoutSeconds: 180)) {
+    private let downloader: any ModelDownloadTransport
+    private let noRedirectFetcher: NoRedirectFetcher
+
+    public init(
+        downloader: any ModelDownloadTransport = URLSessionModelDownloadTransport(timeoutSeconds: 180),
+        noRedirectFetcher: NoRedirectFetcher? = nil
+    ) {
         self.downloader = downloader
+        self.noRedirectFetcher = noRedirectFetcher ?? Self.liveFetchNoRedirect
     }
 
     public func fetchLatestRelease(repository: String, headers: [String: String]) async throws -> GitHubReleaseInfo? {
@@ -701,27 +782,135 @@ public struct LiveGitHubReleaseTransport: GitHubReleaseTransport {
         let webHeaders = Self.publicWebHeaders(from: headers)
 
         var webError: Error?
+        var latestRedirectTag: String?
+        var redirectSucceeded = false
         if let latestWebURL = URL(string: "https://github.com/\(repository)/releases/latest") {
             do {
-                let (status, location) = try await fetchNoRedirect(url: latestWebURL, method: "GET", headers: webHeaders)
+                let (status, location) = try await noRedirectFetcher(latestWebURL, "GET", webHeaders)
                 if status == 404 {
                     return nil
                 }
                 if (300...399).contains(status), let location,
                    let redirectURL = URL(string: location, relativeTo: latestWebURL)?.absoluteURL
                 {
-                    guard let tag = GitHubPublicParsers.parseReleaseTag(fromRedirectURL: redirectURL) else {
-                        // GitHub redirects `/releases/latest` -> `/releases` when no published releases exist.
-                        return nil
-                    }
-                    return try await resolveRelease(repository: repository, tag: tag, apiHeaders: headers, webHeaders: webHeaders)
+                    redirectSucceeded = true
+                    latestRedirectTag = GitHubPublicParsers.parseReleaseTag(fromRedirectURL: redirectURL)
+                } else if !(200...299).contains(status) {
+                    webError = SkydiveUpdateError.httpError(statusCode: status, url: latestWebURL.absoluteString)
                 }
             } catch {
                 webError = error
             }
         }
 
-        // Fallback to REST API if the public web redirect path did not resolve cleanly.
+        // Cross-check GitHub's zero-auth releases.atom feed so stale `/releases/latest` pointers,
+        // `/releases` redirects, or mid-upload releases never hide a newer complete stable SemVer release.
+        var atomTags: [String] = []
+        var atomSucceeded = false
+        if let atomURL = URL(string: "https://github.com/\(repository)/releases.atom") {
+            do {
+                let (data, status) = try await downloader.fetchData(from: atomURL, headers: webHeaders)
+                if (200...299).contains(status), let xml = String(data: data, encoding: .utf8) {
+                    atomTags = GitHubPublicParsers.parseReleaseTags(fromAtomFeed: xml)
+                    atomSucceeded = true
+                } else if status != 404 && latestRedirectTag == nil && webError == nil {
+                    webError = SkydiveUpdateError.httpError(statusCode: status, url: atomURL.absoluteString)
+                }
+            } catch {
+                if webError == nil {
+                    webError = error
+                }
+            }
+        }
+
+        let combinedTags = ([latestRedirectTag].compactMap { $0 }) + atomTags
+        var candidates = GitHubPublicParsers.selectLatestStableSemVerTags(from: combinedTags)
+        if let redirectTag = latestRedirectTag, !candidates.contains(redirectTag) {
+            if let ver = SemanticVersion.parse(redirectTag), ver.prerelease.isEmpty {
+                // Already represented under equivalent normalized version string.
+            } else {
+                candidates.append(redirectTag)
+            }
+        }
+
+        for tag in candidates.prefix(5) {
+            let isHigherThanRedirect: Bool = {
+                guard let candidateVer = SemanticVersion.parse(tag) else { return false }
+                guard let latestRedirectTag, let redirectVer = SemanticVersion.parse(latestRedirectTag) else {
+                    return true
+                }
+                return candidateVer > redirectVer
+            }()
+
+            // When a candidate from releases.atom outranks `/releases/latest` (or redirect was absent),
+            // verify via API (if available) that it is neither a draft nor a prerelease.
+            if isHigherThanRedirect {
+                let encodedTag = tag.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? tag
+                if let tagAPIURL = URL(string: "https://api.github.com/repos/\(repository)/releases/tags/\(encodedTag)"),
+                   let (data, status) = try? await downloader.fetchData(from: tagAPIURL, headers: headers),
+                   (200...299).contains(status),
+                   let decoded = try? JSONDecoder().decode(GitHubReleaseInfo.self, from: data)
+                {
+                    if decoded.isDraft || decoded.isPrerelease {
+                        continue
+                    }
+                    if decoded.preferredMacOSZipAsset != nil {
+                        return decoded
+                    }
+                    continue
+                }
+            }
+
+            do {
+                let resolved = try await resolveRelease(
+                    repository: repository,
+                    tag: tag,
+                    apiHeaders: headers,
+                    webHeaders: webHeaders
+                )
+                if resolved.preferredMacOSZipAsset != nil {
+                    return resolved
+                }
+            } catch SkydiveUpdateError.releaseAssetMissing {
+                continue
+            } catch {
+                if webError == nil {
+                    webError = error
+                }
+            }
+        }
+
+        // Fallback to REST API list (`/releases?per_page=20`) selecting highest complete stable SemVer release.
+        if let listAPIURL = URL(string: "https://api.github.com/repos/\(repository)/releases?per_page=20") {
+            do {
+                let (data, status) = try await downloader.fetchData(from: listAPIURL, headers: headers)
+                if status == 404 {
+                    return nil
+                }
+                if (200...299).contains(status),
+                   let releases = try? JSONDecoder().decode([GitHubReleaseInfo].self, from: data)
+                {
+                    let eligible = releases.filter { !$0.isDraft && !$0.isPrerelease && $0.preferredMacOSZipAsset != nil }
+                    if let best = eligible.max(by: { lhs, rhs in
+                        switch (lhs.parsedVersion, rhs.parsedVersion) {
+                        case (let l?, let r?): return l < r
+                        case (nil, _?): return true
+                        case (_?, nil): return false
+                        case (nil, nil): return false
+                        }
+                    }) {
+                        return best
+                    }
+                    return nil
+                }
+            } catch {
+                if webError == nil {
+                    webError = error
+                }
+            }
+        }
+
+        // Final fallback to REST API `/releases/latest`.
         guard let apiURL = URL(string: "https://api.github.com/repos/\(repository)/releases/latest") else {
             throw SkydiveUpdateError.invalidRepositorySlug(repository)
         }
@@ -735,6 +924,10 @@ public struct LiveGitHubReleaseTransport: GitHubReleaseTransport {
             }
             return try JSONDecoder().decode(GitHubReleaseInfo.self, from: data)
         } catch {
+            // If both web endpoints succeeded and confirmed zero published stable releases, return nil.
+            if redirectSucceeded && latestRedirectTag == nil && atomSucceeded && candidates.isEmpty {
+                return nil
+            }
             if let webError {
                 throw webError
             }
@@ -879,7 +1072,8 @@ public struct LiveGitHubReleaseTransport: GitHubReleaseTransport {
                     name: zipName,
                     browserDownloadURL: zipURL,
                     size: 0,
-                    contentType: "application/zip"
+                    contentType: "application/zip",
+                    sha256: parsed[zipName]
                 )
                 let sumsAsset = GitHubReleaseAsset(
                     name: "SHA256SUMS.txt",
@@ -913,7 +1107,7 @@ public struct LiveGitHubReleaseTransport: GitHubReleaseTransport {
         let canonicalZipName = "Skydive-\(tag)-macos-arm64.zip"
         let encodedZip = canonicalZipName.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? canonicalZipName
         if let zipURL = URL(string: "\(baseDownload)/\(encodedZip)"),
-           let (status, _) = try? await fetchNoRedirect(url: zipURL, method: "HEAD", headers: webHeaders),
+           let (status, _) = try? await noRedirectFetcher(zipURL, "HEAD", webHeaders),
            (200...399).contains(status)
         {
             return GitHubReleaseInfo(
@@ -938,11 +1132,21 @@ public struct LiveGitHubReleaseTransport: GitHubReleaseTransport {
         throw SkydiveUpdateError.releaseAssetMissing(tag)
     }
 
-    private func fetchNoRedirect(url: URL, method: String, headers: [String: String]) async throws -> (Int, String?) {
+    private static func liveFetchNoRedirect(url: URL, method: String, headers: [String: String]) async throws -> (Int, String?) {
         var req = URLRequest(url: url)
         req.httpMethod = method
         req.timeoutInterval = 30
-        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        var hasCacheControl = false
+        for (k, v) in headers {
+            if k.caseInsensitiveCompare("Cache-Control") == .orderedSame {
+                hasCacheControl = true
+            }
+            req.setValue(v, forHTTPHeaderField: k)
+        }
+        if !hasCacheControl {
+            req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        }
 
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 30
@@ -1219,6 +1423,23 @@ public enum DetachedAppSwapScriptBuilder {
             "  echo \"Staged app binary missing: $STAGED_APP\" >&2",
             "  exit 1",
             "fi",
+            "UID_NUM=\"$(id -u)\"",
+            "LA_PLIST=\"${HOME}/Library/LaunchAgents/${LAUNCH_LABEL}.plist\"",
+            "MANAGED_BY_LAUNCHD=0",
+            "if [[ -f \"$LA_PLIST\" ]] && grep -q \"$TARGET_APP\" \"$LA_PLIST\" 2>/dev/null && launchctl print \"gui/${UID_NUM}/${LAUNCH_LABEL}\" >/dev/null 2>&1; then",
+            "  MANAGED_BY_LAUNCHD=1",
+            "fi",
+            "if [[ \"$MANAGED_BY_LAUNCHD\" == \"0\" ]]; then",
+            "  TARGET_BIN=\"${TARGET_APP}/Contents/MacOS/skydive-app\"",
+            "  for _ in $(seq 1 20); do",
+            "    STALE_PIDS=\"$(ps -ax -o pid=,args= 2>/dev/null | awk -v bin=\"$TARGET_BIN\" '{ pid=$1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/, \"\"); if ($0 == bin || index($0, bin \" \") == 1) print pid }' || true)\"",
+            "    if [[ -z \"$STALE_PIDS\" ]]; then break; fi",
+            "    for spid in $STALE_PIDS; do",
+            "      if [[ \"$spid\" != \"$$\" ]]; then kill -TERM \"$spid\" 2>/dev/null || true; fi",
+            "    done",
+            "    sleep 0.25",
+            "  done",
+            "fi",
             "OLD_DESIGNATED_REQ=\"\"",
             "if [[ -d \"$TARGET_APP\" ]]; then",
             "  OLD_DESIGNATED_REQ=\"$(codesign -dr - \"$TARGET_APP\" 2>&1 | sed -n 's/^.*designated => //p' | head -n 1 || true)\"",
@@ -1275,9 +1496,7 @@ public enum DetachedAppSwapScriptBuilder {
             "    ln -sf \"$TARGET_APP/Contents/MacOS/skydive\" \"$CLI_LINK\"",
             "  fi",
             "fi",
-            "UID_NUM=\"$(id -u)\"",
-            "LA_PLIST=\"${HOME}/Library/LaunchAgents/${LAUNCH_LABEL}.plist\"",
-            "if [[ -f \"$LA_PLIST\" ]] && grep -q \"$TARGET_APP\" \"$LA_PLIST\" 2>/dev/null && launchctl print \"gui/${UID_NUM}/${LAUNCH_LABEL}\" >/dev/null 2>&1; then",
+            "if [[ \"$MANAGED_BY_LAUNCHD\" == \"1\" ]]; then",
             "  launchctl kickstart -k \"gui/${UID_NUM}/${LAUNCH_LABEL}\" || open \"$TARGET_APP\"",
             "else",
             "  open \"$TARGET_APP\"",
@@ -1390,9 +1609,7 @@ public enum DetachedAppSwapScriptBuilder {
             "  echo \"Resetting Accessibility TCC entry for ${BUNDLE_ID} (resigned=${RESIGNED})\"",
             "  /usr/bin/tccutil reset Accessibility \"$BUNDLE_ID\" || true",
             "fi",
-            "UID_NUM=\"$(id -u)\"",
-            "LA_PLIST=\"${HOME}/Library/LaunchAgents/${LAUNCH_LABEL}.plist\"",
-            "if [[ -f \"$LA_PLIST\" ]] && grep -q \"$TARGET_APP\" \"$LA_PLIST\" 2>/dev/null && launchctl print \"gui/${UID_NUM}/${LAUNCH_LABEL}\" >/dev/null 2>&1; then",
+            "if [[ \"$MANAGED_BY_LAUNCHD\" == \"1\" ]]; then",
             "  launchctl kickstart -k \"gui/${UID_NUM}/${LAUNCH_LABEL}\" || open \"$TARGET_APP\"",
             "else",
             "  open \"$TARGET_APP\"",
@@ -1468,7 +1685,7 @@ public struct SkydiveUpdateManager: Sendable {
                         commit: nil,
                         asset: asset,
                         checksumAsset: rel.checksumAsset,
-                        expectedSHA256: nil
+                        expectedSHA256: asset.sha256
                     ),
                     latestRelease: rel
                 )

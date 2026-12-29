@@ -20,6 +20,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Resolve version
         id: ver
@@ -32,8 +34,28 @@ jobs:
             VER="$(tr -d '[:space:]' < VERSION)"
           fi
           VER="${VER#v}"
+          IS_LATEST="$(VER="${VER}" python3 - <<'PY'
+          import os, re, subprocess
+          cur = os.environ["VER"]
+          def parse_stable(tag):
+              m = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", tag.strip())
+              return tuple(int(g) for g in m.groups()) if m else None
+          cur_v = parse_stable(cur)
+          if cur_v is None:
+              print("false")
+              raise SystemExit(0)
+          tags = subprocess.check_output(["git", "tag", "-l", "v*"], text=True).splitlines()
+          max_v = cur_v
+          for t in tags:
+              v = parse_stable(t)
+              if v is not None and v > max_v:
+                  max_v = v
+          print("true" if cur_v >= max_v else "false")
+          PY
+          )"
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
           echo "tag=v${VER}" >> "$GITHUB_OUTPUT"
+          echo "make_latest=${IS_LATEST}" >> "$GITHUB_OUTPUT"
 
       - name: Run unit test suite
         run: swift test
@@ -66,6 +88,8 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.ver.outputs.tag }}
+          name: Skydive ${{ steps.ver.outputs.tag }}
+          make_latest: ${{ steps.ver.outputs.make_latest }}
           generate_release_notes: true
           files: |
             dist/release/${{ steps.ver.outputs.tag }}/Skydive-${{ steps.ver.outputs.tag }}-macos-arm64.zip
