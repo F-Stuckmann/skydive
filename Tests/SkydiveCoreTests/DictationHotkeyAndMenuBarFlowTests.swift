@@ -921,9 +921,11 @@ final class DictationHotkeyAndMenuBarFlowTests: XCTestCase {
         // 3. Utterance ALREADY inside UniversalTextInjector.inject() (suspended on pasteboard write)
         //    when user stops the hotkey -> MUST cancel BEFORE Cmd+V and restore clipboard!
         orchestrator.setSpeechRefinementEnabled(false)
+        await pb.setWriteDelay(2_000_000_000)
+        await pb.armWriteEnteredSignal()
         await orchestrator.handlePrimaryHotkey()
         await speechMock.emitLiveTranscript("cancel me before cmd+v fires")
-        try? await Task.sleep(nanoseconds: 25_000_000) // Now suspended inside SlowWritePasteboardMock.writeString
+        await pb.waitUntilWriteEntered() // Guaranteed suspended inside SlowWritePasteboardMock.writeString
         await orchestrator.handlePrimaryHotkey() // Stop hotkey mid-injection!
         try? await Task.sleep(nanoseconds: 130_000_000)
 
@@ -1063,9 +1065,10 @@ final class DictationHotkeyAndMenuBarFlowTests: XCTestCase {
         // 5. Escape mid-injection (while UniversalTextInjector is suspended writing clipboard BEFORE Cmd+V) ->
         //    cancels paste before Cmd+V, restores user's original clipboard immediately, and KEEPS MIC ACTIVE!
         orchestrator.setSpeechRefinementEnabled(false)
-        await pb.setWriteDelay(100_000_000)
+        await pb.setWriteDelay(2_000_000_000)
+        await pb.armWriteEnteredSignal()
         await speechMock.emitLiveTranscript("abort me right before cmd+v")
-        try? await Task.sleep(nanoseconds: 25_000_000) // Suspended inside SlowWritePasteboardMock.writeString
+        await pb.waitUntilWriteEntered() // Guaranteed suspended inside SlowWritePasteboardMock.writeString
 
         let pasteAborted = await orchestrator.handleAbortCurrentInsertion()
         XCTAssertTrue(pasteAborted)
@@ -1539,6 +1542,8 @@ private actor SlowWritePasteboardMock: PasteboardDriver {
     private(set) var lastWrittenString: String?
     private var changeCount: Int = 1
     private var writeDelayNanoseconds: UInt64
+    private var writeEnteredContinuation: CheckedContinuation<Void, Never>?
+    private var writeEnteredPending = false
 
     init(initialItems: [PasteboardItemSnapshot], writeDelayNanoseconds: UInt64) {
         self.currentItems = initialItems
@@ -1549,10 +1554,31 @@ private actor SlowWritePasteboardMock: PasteboardDriver {
         writeDelayNanoseconds = nanoseconds
     }
 
+    func armWriteEnteredSignal() {
+        writeEnteredPending = false
+    }
+
+    func waitUntilWriteEntered() async {
+        if writeEnteredPending {
+            writeEnteredPending = false
+            return
+        }
+        await withCheckedContinuation { continuation in
+            writeEnteredContinuation = continuation
+        }
+    }
+
     func currentChangeCount() async -> Int { changeCount }
     func snapshotItems() async -> [PasteboardItemSnapshot] { currentItems }
 
     func writeString(_ text: String) async -> Int {
+        if let continuation = writeEnteredContinuation {
+            writeEnteredContinuation = nil
+            writeEnteredPending = false
+            continuation.resume()
+        } else {
+            writeEnteredPending = true
+        }
         if writeDelayNanoseconds > 0 {
             try? await Task.sleep(nanoseconds: writeDelayNanoseconds)
         }

@@ -1292,6 +1292,7 @@ public final class SkydiveOrchestrator {
         let (nextContext, effects) = SkydiveControlFSM.reduce(state: fsmContext, event: event)
         fsmContext = nextContext
         syncStateFromFSM()
+        let dispatchFocusEpoch = activeFocusEpoch
 
         let transitionRecord = FSMTransitionRecord(
             eventDescription: String(describing: event),
@@ -1319,6 +1320,12 @@ public final class SkydiveOrchestrator {
 
         await flightRecorder.recordFSMTransition(transitionRecord)
         for effect in effects {
+            switch effect {
+            case .executeActuator, .submitConfirmedDestructiveCommand:
+                guard dispatchFocusEpoch == activeFocusEpoch else { continue }
+            default:
+                break
+            }
             await performEffect(effect)
         }
         return effects
