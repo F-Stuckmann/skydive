@@ -9,6 +9,10 @@ public final class SkydiveViewModel: ObservableObject {
     @Published public var state: SkydiveStateSnapshot
     @Published public var showSessionsPanel: Bool = true
     @Published public var accessibilityTrusted: Bool = false
+    @Published public var accessibilityDiagnostics: AccessibilityPermissionDiagnostics? = nil
+    @Published public var isRepairingAccessibility: Bool = false
+    @Published public var accessibilityRepairFeedback: String? = nil
+    @Published public var hasPromptedAccessibilityInSession: Bool = false
     @Published public var microphoneStatus: AVAuthorizationStatus = .notDetermined
     @Published public var audioInputRouteSummary: String = "System Default"
     @Published public var hotkeyTapActive: Bool = false

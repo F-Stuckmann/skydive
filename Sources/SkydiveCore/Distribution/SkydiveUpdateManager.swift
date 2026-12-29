@@ -154,27 +154,34 @@ public enum UpdateChannel: String, Codable, Sendable, Equatable, CaseIterable, I
         }
     }
 
-    public static func loadPersisted(defaults: UserDefaults = .standard) -> UpdateChannel {
-        guard let raw = defaults.string(forKey: defaultsKey),
-              let parsed = parse(raw)
-        else {
-            return .releases
+    public static func loadPersisted(
+        defaults: UserDefaults = SkydiveMemoryBudgetMode.sharedPreferencesStore(),
+        buildInfo: SkydiveBuildInfo = .current()
+    ) -> UpdateChannel {
+        if let raw = defaults.string(forKey: defaultsKey),
+           let parsed = parse(raw)
+        {
+            return parsed
         }
-        return parsed
+        return buildInfo.updateChannel ?? .releases
     }
 
-    public static func persist(_ channel: UpdateChannel, defaults: UserDefaults = .standard) {
+    public static func persist(
+        _ channel: UpdateChannel,
+        defaults: UserDefaults = SkydiveMemoryBudgetMode.sharedPreferencesStore()
+    ) {
         defaults.set(channel.rawValue, forKey: defaultsKey)
     }
 
     public static func resolveCurrent(
         environment: [String: String] = ProcessInfo.processInfo.environment,
-        defaults: UserDefaults = .standard
+        defaults: UserDefaults = SkydiveMemoryBudgetMode.sharedPreferencesStore(),
+        buildInfo: SkydiveBuildInfo = .current()
     ) -> UpdateChannel {
         if let envRaw = environment[envKey], let parsed = parse(envRaw) {
             return parsed
         }
-        return loadPersisted(defaults: defaults)
+        return loadPersisted(defaults: defaults, buildInfo: buildInfo)
     }
 }
 
@@ -186,10 +193,11 @@ public enum UpdateSourcePreference: String, Codable, Sendable, Equatable {
 
     public func resolvedChannel(
         environment: [String: String] = ProcessInfo.processInfo.environment,
-        defaults: UserDefaults = .standard
+        defaults: UserDefaults = SkydiveMemoryBudgetMode.sharedPreferencesStore(),
+        buildInfo: SkydiveBuildInfo = .current()
     ) -> UpdateChannel {
         switch self {
-        case .auto: return UpdateChannel.resolveCurrent(environment: environment, defaults: defaults)
+        case .auto: return UpdateChannel.resolveCurrent(environment: environment, defaults: defaults, buildInfo: buildInfo)
         case .release: return .releases
         case .git: return .head
         }
@@ -333,7 +341,7 @@ public enum GitHubPublicParsers {
         return zips.first
     }
 
-    fileprivate static func extractCommitSHA(fromText text: String) -> String? {
+    public static func extractCommitSHA(fromText text: String) -> String? {
         // Look for 7..40 hex chars after explicit markers or standalone tokens in release metadata.
         for marker in ["Grit::Commit/", "/commit/"] {
             if let range = text.range(of: marker) {
@@ -342,6 +350,18 @@ public enum GitHubPublicParsers {
                 if let normalized = GitCommitMatcher.normalize(candidate) {
                     return normalized
                 }
+            }
+        }
+        // Match case-insensitive "commit <7..40 hex>" (e.g. release bodies like "...for commit <sha>.").
+        var searchRange = text.startIndex..<text.endIndex
+        while let range = text.range(of: "commit", options: [.caseInsensitive], range: searchRange) {
+            searchRange = range.upperBound..<text.endIndex
+            let tail = text[range.upperBound...]
+            guard let first = tail.first, first.isWhitespace else { continue }
+            let trimmedTail = tail.drop(while: { $0.isWhitespace })
+            let candidate = String(trimmedTail.prefix(while: { $0.isASCII && $0.isHexDigit }))
+            if let normalized = GitCommitMatcher.normalize(candidate) {
+                return normalized
             }
         }
         return nil
@@ -1135,14 +1155,16 @@ public enum DetachedAppSwapScriptBuilder {
         return standardized.hasPrefix(tempStd) || standardized.contains("skydive-update-")
     }
 
-    /// Generates a safe bash script that waits for `parentPID`, atomically swaps `stagedAppPath` into
-    /// `targetAppPath` with rollback on failure, removes quarantine, applies persistent local code signing
-    /// if ad-hoc signed, refreshes `~/.local/bin/skydive` when already linked, cleans up temp artifacts,
+    /// Generates a safe bash script that waits for `parentPID`, signs `stagedAppPath` persistently
+    /// before swapping when ad-hoc signed, atomically swaps `stagedAppPath` into `targetAppPath`
+    /// with rollback on failure, resets stale Accessibility TCC only when the designated requirement
+    /// changed, refreshes `~/.local/bin/skydive` when already linked, cleans up temp artifacts,
     /// relaunches the app, and removes its own transient LaunchAgent.
     public static func buildSwapAndRelaunchScript(
         stagedAppPath: String,
         targetAppPath: String,
         parentPID: Int32,
+        bundleIdentifier: String = SkydiveBuildInfo.defaultBundleIdentifier,
         cleanupWorkDirPath: String? = nil,
         repoEnsureIdentityScript: String? = nil,
         launchAgentLabel: String = SkydiveBuildInfo.defaultBundleIdentifier,
@@ -1152,6 +1174,7 @@ public enum DetachedAppSwapScriptBuilder {
         try validateTargetAppPath(targetAppPath)
         let qStaged = shellSingleQuote(stagedAppPath)
         let qTarget = shellSingleQuote(targetAppPath)
+        let qBundleID = shellSingleQuote(bundleIdentifier)
         let qLabel = shellSingleQuote(launchAgentLabel)
         let qRepoEnsure = repoEnsureIdentityScript.map(shellSingleQuote) ?? "''"
         let safeCleanup = cleanupWorkDirPath.flatMap { isSafeCleanupWorkDir($0) ? $0 : nil }
@@ -1168,6 +1191,7 @@ public enum DetachedAppSwapScriptBuilder {
             "echo \"=== [$(date -u +%FT%TZ)] Skydive updater starting ===\"",
             "TARGET_APP=\(qTarget)",
             "STAGED_APP=\(qStaged)",
+            "BUNDLE_ID=\(qBundleID)",
             "CLEANUP_DIR=\(qCleanup)",
             "PARENT_PID=\(parentPID)",
             "LAUNCH_LABEL=\(qLabel)",
@@ -1195,6 +1219,39 @@ public enum DetachedAppSwapScriptBuilder {
             "  echo \"Staged app binary missing: $STAGED_APP\" >&2",
             "  exit 1",
             "fi",
+            "OLD_DESIGNATED_REQ=\"\"",
+            "if [[ -d \"$TARGET_APP\" ]]; then",
+            "  OLD_DESIGNATED_REQ=\"$(codesign -dr - \"$TARGET_APP\" 2>&1 | sed -n 's/^.*designated => //p' | head -n 1 || true)\"",
+            "fi",
+            "xattr -dr com.apple.quarantine \"$STAGED_APP\" 2>/dev/null || true",
+            "CODESIGN_INFO=\"$(codesign -dvvv \"$STAGED_APP\" 2>&1 || true)\"",
+            "if echo \"$CODESIGN_INFO\" | grep -Eq 'Signature=adhoc|TeamIdentifier=not set'; then",
+            "  ENSURE_SCRIPT=\"$STAGED_APP/Contents/Resources/ensure_codesign_identity.sh\"",
+            "  if [[ ! -x \"$ENSURE_SCRIPT\" && -n \"$REPO_ENSURE_SCRIPT\" && -x \"$REPO_ENSURE_SCRIPT\" ]]; then",
+            "    ENSURE_SCRIPT=\"$REPO_ENSURE_SCRIPT\"",
+            "  fi",
+            "  if [[ -x \"$ENSURE_SCRIPT\" ]]; then",
+            "    CERT_SHA1=\"$(\"$ENSURE_SCRIPT\" || true)\"",
+            "    if [[ -n \"$CERT_SHA1\" ]]; then",
+            "      DESIGNATED_REQ=\"designated => identifier \\\"${BUNDLE_ID}\\\" and certificate leaf = H\\\"${CERT_SHA1}\\\"\"",
+            "      if [[ -x \"$STAGED_APP/Contents/Helpers/qwen3_metal_single_encoder\" ]]; then",
+            "        codesign --force --sign \"$CERT_SHA1\" \"$STAGED_APP/Contents/Helpers/qwen3_metal_single_encoder\" 2>/dev/null || true",
+            "      fi",
+            "      if [[ -x \"$STAGED_APP/Contents/MacOS/skydive\" ]]; then",
+            "        codesign --force --sign \"$CERT_SHA1\" \"$STAGED_APP/Contents/MacOS/skydive\" 2>/dev/null || true",
+            "      fi",
+            "      if codesign --force --deep --sign \"$CERT_SHA1\" --identifier \"$BUNDLE_ID\" --requirements \"=${DESIGNATED_REQ}\" \"$STAGED_APP\"; then",
+            "        if codesign --verify --deep --strict \"$STAGED_APP\"; then",
+            "          echo \"Applied persistent local code signing identity (${CERT_SHA1}) to staged app\"",
+            "        else",
+            "          echo \"Warning: codesign verification failed after persistent signing; continuing with relaunch\" >&2",
+            "        fi",
+            "      else",
+            "        echo \"Warning: persistent local signing failed; continuing with staged signature\" >&2",
+            "      fi",
+            "    fi",
+            "  fi",
+            "fi",
             "BACKUP_APP=\"${TARGET_APP}.bak.$$\"",
             "mkdir -p \"$(dirname \"$TARGET_APP\")\"",
             "if [[ -e \"$TARGET_APP\" ]]; then",
@@ -1206,26 +1263,10 @@ public enum DetachedAppSwapScriptBuilder {
             "  exit 1",
             "fi",
             "rm -rf \"$BACKUP_APP\"",
-            "xattr -dr com.apple.quarantine \"$TARGET_APP\" 2>/dev/null || true",
-            "CODESIGN_INFO=\"$(codesign -dvvv \"$TARGET_APP\" 2>&1 || true)\"",
-            "if echo \"$CODESIGN_INFO\" | grep -Eq 'Signature=adhoc|TeamIdentifier=not set'; then",
-            "  ENSURE_SCRIPT=\"$TARGET_APP/Contents/Resources/ensure_codesign_identity.sh\"",
-            "  if [[ ! -x \"$ENSURE_SCRIPT\" && -n \"$REPO_ENSURE_SCRIPT\" && -x \"$REPO_ENSURE_SCRIPT\" ]]; then",
-            "    ENSURE_SCRIPT=\"$REPO_ENSURE_SCRIPT\"",
-            "  fi",
-            "  if [[ -x \"$ENSURE_SCRIPT\" ]]; then",
-            "    CERT_SHA1=\"$(\"$ENSURE_SCRIPT\" || true)\"",
-            "    if [[ -n \"$CERT_SHA1\" ]]; then",
-            "      DESIGNATED_REQ=\"designated => identifier \\\"com.skydive.macos\\\" and certificate leaf = H\\\"${CERT_SHA1}\\\"\"",
-            "      if [[ -x \"$TARGET_APP/Contents/Helpers/qwen3_metal_single_encoder\" ]]; then",
-            "        codesign --force --sign \"$CERT_SHA1\" \"$TARGET_APP/Contents/Helpers/qwen3_metal_single_encoder\" 2>/dev/null || true",
-            "      fi",
-            "      if [[ -x \"$TARGET_APP/Contents/MacOS/skydive\" ]]; then",
-            "        codesign --force --sign \"$CERT_SHA1\" \"$TARGET_APP/Contents/MacOS/skydive\" 2>/dev/null || true",
-            "      fi",
-            "      codesign --force --deep --sign \"$CERT_SHA1\" --identifier \"com.skydive.macos\" --requirements \"=${DESIGNATED_REQ}\" \"$TARGET_APP\"",
-            "    fi",
-            "  fi",
+            "NEW_DESIGNATED_REQ=\"$(codesign -dr - \"$TARGET_APP\" 2>&1 | sed -n 's/^.*designated => //p' | head -n 1 || true)\"",
+            "if [[ -n \"$OLD_DESIGNATED_REQ\" && -n \"$NEW_DESIGNATED_REQ\" && \"$OLD_DESIGNATED_REQ\" != \"$NEW_DESIGNATED_REQ\" ]]; then",
+            "  echo \"Code signing designated requirement changed; resetting stale Accessibility TCC entry for ${BUNDLE_ID}\"",
+            "  /usr/bin/tccutil reset Accessibility \"$BUNDLE_ID\" || true",
             "fi",
             "CLI_LINK=\"${HOME}/.local/bin/skydive\"",
             "if [[ -L \"$CLI_LINK\" && -x \"$TARGET_APP/Contents/MacOS/skydive\" ]]; then",
@@ -1237,11 +1278,126 @@ public enum DetachedAppSwapScriptBuilder {
             "UID_NUM=\"$(id -u)\"",
             "LA_PLIST=\"${HOME}/Library/LaunchAgents/${LAUNCH_LABEL}.plist\"",
             "if [[ -f \"$LA_PLIST\" ]] && grep -q \"$TARGET_APP\" \"$LA_PLIST\" 2>/dev/null && launchctl print \"gui/${UID_NUM}/${LAUNCH_LABEL}\" >/dev/null 2>&1; then",
-            "  launchctl kickstart -k \"gui/${UID_NUM}/${LAUNCH_LABEL}\" || open -n \"$TARGET_APP\"",
+            "  launchctl kickstart -k \"gui/${UID_NUM}/${LAUNCH_LABEL}\" || open \"$TARGET_APP\"",
             "else",
-            "  open -n \"$TARGET_APP\"",
+            "  open \"$TARGET_APP\"",
             "fi",
             "echo \"=== [$(date -u +%FT%TZ)] Skydive updater finished ===\"",
+        ]
+
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// Generates a safe detached bash script that waits for `parentPID`, clones `targetAppPath` to a
+    /// sibling directory (fresh Mach-O inode to avoid kernel vnode `OS_REASON_CODESIGNING` cache hits),
+    /// applies the persistent local signing identity, verifies the signature, atomically swaps it
+    /// into place with rollback on failure, optionally resets stale Accessibility TCC, and relaunches.
+    public static func buildInPlaceResignAndResetScript(
+        targetAppPath: String,
+        parentPID: Int32,
+        bundleIdentifier: String = SkydiveBuildInfo.defaultBundleIdentifier,
+        resetTCC: Bool = true,
+        repoEnsureIdentityScript: String? = nil,
+        launchAgentLabel: String = SkydiveBuildInfo.defaultBundleIdentifier,
+        updaterLaunchAgentLabel: String? = nil,
+        updaterPlistPath: String? = nil
+    ) throws -> String {
+        try validateTargetAppPath(targetAppPath)
+        let qTarget = shellSingleQuote(targetAppPath)
+        let qBundleID = shellSingleQuote(bundleIdentifier)
+        let qLabel = shellSingleQuote(launchAgentLabel)
+        let qRepoEnsure = repoEnsureIdentityScript.map(shellSingleQuote) ?? "''"
+        let qUpdaterLabel = updaterLaunchAgentLabel.map(shellSingleQuote) ?? "''"
+        let qUpdaterPlist = updaterPlistPath.map(shellSingleQuote) ?? "''"
+
+        let lines: [String] = [
+            "#!/usr/bin/env bash",
+            "set -euo pipefail",
+            "LOG_DIR=\"${HOME}/.skydive/logs\"",
+            "mkdir -p \"$LOG_DIR\"",
+            "exec >> \"${LOG_DIR}/updater.log\" 2>&1",
+            "echo \"=== [$(date -u +%FT%TZ)] Skydive permission repair starting ===\"",
+            "TARGET_APP=\(qTarget)",
+            "BUNDLE_ID=\(qBundleID)",
+            "PARENT_PID=\(parentPID)",
+            "RESET_TCC=\(resetTCC ? "1" : "0")",
+            "LAUNCH_LABEL=\(qLabel)",
+            "REPO_ENSURE_SCRIPT=\(qRepoEnsure)",
+            "UPDATER_LABEL=\(qUpdaterLabel)",
+            "UPDATER_PLIST=\(qUpdaterPlist)",
+            "RESIGN_STAGE=\"${TARGET_APP}.resign.$$\"",
+            "cleanup_self() {",
+            "  if [[ -d \"$RESIGN_STAGE\" ]]; then",
+            "    rm -rf \"$RESIGN_STAGE\" 2>/dev/null || true",
+            "  fi",
+            "  if [[ -n \"$UPDATER_PLIST\" ]]; then",
+            "    rm -f \"$UPDATER_PLIST\" 2>/dev/null || true",
+            "  fi",
+            "  rm -f \"$0\" 2>/dev/null || true",
+            "  if [[ -n \"$UPDATER_LABEL\" ]]; then",
+            "    launchctl bootout \"gui/$(id -u)/${UPDATER_LABEL}\" 2>/dev/null || true",
+            "  fi",
+            "}",
+            "trap cleanup_self EXIT",
+            "for _ in $(seq 1 60); do",
+            "  if ! kill -0 \"$PARENT_PID\" 2>/dev/null; then break; fi",
+            "  sleep 0.25",
+            "done",
+            "if [[ ! -x \"$TARGET_APP/Contents/MacOS/skydive-app\" ]]; then",
+            "  echo \"Target app binary missing: $TARGET_APP\" >&2",
+            "  exit 1",
+            "fi",
+            "ENSURE_SCRIPT=\"$TARGET_APP/Contents/Resources/ensure_codesign_identity.sh\"",
+            "if [[ ! -x \"$ENSURE_SCRIPT\" && -n \"$REPO_ENSURE_SCRIPT\" && -x \"$REPO_ENSURE_SCRIPT\" ]]; then",
+            "  ENSURE_SCRIPT=\"$REPO_ENSURE_SCRIPT\"",
+            "fi",
+            "RESIGNED=0",
+            "if [[ -x \"$ENSURE_SCRIPT\" ]]; then",
+            "  CERT_SHA1=\"$(\"$ENSURE_SCRIPT\" || true)\"",
+            "  if [[ -n \"$CERT_SHA1\" ]]; then",
+            "    rm -rf \"$RESIGN_STAGE\"",
+            "    ditto \"$TARGET_APP\" \"$RESIGN_STAGE\"",
+            "    xattr -dr com.apple.quarantine \"$RESIGN_STAGE\" 2>/dev/null || true",
+            "    DESIGNATED_REQ=\"designated => identifier \\\"${BUNDLE_ID}\\\" and certificate leaf = H\\\"${CERT_SHA1}\\\"\"",
+            "    if [[ -x \"$RESIGN_STAGE/Contents/Helpers/qwen3_metal_single_encoder\" ]]; then",
+            "      codesign --force --sign \"$CERT_SHA1\" \"$RESIGN_STAGE/Contents/Helpers/qwen3_metal_single_encoder\" 2>/dev/null || true",
+            "    fi",
+            "    if [[ -x \"$RESIGN_STAGE/Contents/MacOS/skydive\" ]]; then",
+            "      codesign --force --sign \"$CERT_SHA1\" \"$RESIGN_STAGE/Contents/MacOS/skydive\" 2>/dev/null || true",
+            "    fi",
+            "    if codesign --force --deep --sign \"$CERT_SHA1\" --identifier \"$BUNDLE_ID\" --requirements \"=${DESIGNATED_REQ}\" \"$RESIGN_STAGE\" && codesign --verify --deep --strict \"$RESIGN_STAGE\"; then",
+            "      BACKUP_APP=\"${TARGET_APP}.bak.$$\"",
+            "      mv \"$TARGET_APP\" \"$BACKUP_APP\"",
+            "      if mv \"$RESIGN_STAGE\" \"$TARGET_APP\"; then",
+            "        rm -rf \"$BACKUP_APP\"",
+            "        RESIGNED=1",
+            "        echo \"Re-signed app persistently (${CERT_SHA1}) via sibling swap\"",
+            "      else",
+            "        echo \"Failed to swap re-signed app into place; rolling back\" >&2",
+            "        mv \"$BACKUP_APP\" \"$TARGET_APP\" || true",
+            "      fi",
+            "    else",
+            "      echo \"Persistent signing or verification failed; leaving existing app untouched\" >&2",
+            "      rm -rf \"$RESIGN_STAGE\"",
+            "    fi",
+            "  else",
+            "    echo \"Could not obtain persistent signing identity SHA-1\" >&2",
+            "  fi",
+            "else",
+            "  echo \"ensure_codesign_identity.sh not found\" >&2",
+            "fi",
+            "if [[ \"$RESET_TCC\" == \"1\" ]]; then",
+            "  echo \"Resetting Accessibility TCC entry for ${BUNDLE_ID} (resigned=${RESIGNED})\"",
+            "  /usr/bin/tccutil reset Accessibility \"$BUNDLE_ID\" || true",
+            "fi",
+            "UID_NUM=\"$(id -u)\"",
+            "LA_PLIST=\"${HOME}/Library/LaunchAgents/${LAUNCH_LABEL}.plist\"",
+            "if [[ -f \"$LA_PLIST\" ]] && grep -q \"$TARGET_APP\" \"$LA_PLIST\" 2>/dev/null && launchctl print \"gui/${UID_NUM}/${LAUNCH_LABEL}\" >/dev/null 2>&1; then",
+            "  launchctl kickstart -k \"gui/${UID_NUM}/${LAUNCH_LABEL}\" || open \"$TARGET_APP\"",
+            "else",
+            "  open \"$TARGET_APP\"",
+            "fi",
+            "echo \"=== [$(date -u +%FT%TZ)] Skydive permission repair finished ===\"",
         ]
 
         return lines.joined(separator: "\n") + "\n"
@@ -1294,13 +1450,14 @@ public struct SkydiveUpdateManager: Sendable {
                 throw SkydiveUpdateError.releaseAssetMissing(rel.tagName)
             }
             let currentSemVer = SemanticVersion.parse(buildInfo.version)
-            let isNewer: Bool = {
-                if forceReinstall { return true }
+            let isSwitchingFromHead = buildInfo.updateChannel == .head
+            let shouldInstallRelease: Bool = {
+                if forceReinstall || isSwitchingFromHead { return true }
                 guard let relVer = rel.parsedVersion else { return false }
                 guard let curVer = currentSemVer else { return true }
                 return relVer > curVer
             }()
-            if isNewer {
+            if shouldInstallRelease {
                 return UpdateCheckResult(
                     channel: .releases,
                     currentVersion: buildInfo.version,
@@ -1412,24 +1569,13 @@ public struct SkydiveUpdateManager: Sendable {
                 }
 
                 if let manifest = nightlyManifest {
-                    if !forceReinstall && GitCommitMatcher.matches(buildInfo.gitCommit, manifest.fullCommit ?? manifest.commit) {
-                        return UpdateCheckResult(
-                            channel: .head,
-                            currentVersion: buildInfo.version,
-                            currentCommit: buildInfo.gitCommit,
-                            strategy: .upToDate(
-                                channel: .head,
-                                currentVersion: buildInfo.version,
-                                latestVersion: manifest.commit,
-                                detail: "Up to date with latest prebuilt Nightly (\(manifest.commit))"
-                            )
-                        )
-                    }
-                    return makeNightlyArchiveResult(manifest: manifest)
+                    throw SkydiveUpdateError.noUpdateSourceAvailable(
+                        "Prebuilt Nightly (\(manifest.commit)) is behind repo Head (\(headCommit.shortSHA)). Wait for CI to finish publishing Head, or install Xcode Command Line Tools to build Head from source."
+                    )
                 }
 
                 throw SkydiveUpdateError.noUpdateSourceAvailable(
-                    "No prebuilt Nightly release is published yet and Xcode Command Line Tools are not installed to build Head from source."
+                    "No prebuilt Nightly release for Head (\(headCommit.shortSHA)) is published yet and Xcode Command Line Tools are not installed to build Head from source."
                 )
             }
 
@@ -1611,6 +1757,8 @@ public struct SkydiveUpdateManager: Sendable {
                     executable: "/bin/bash",
                     arguments: [
                         sourceRoot.appendingPathComponent("scripts/build_app_bundle.sh").path,
+                        "--release-bundle",
+                        "--sign-identity", "local",
                         "--install-dir", stagedDir.path,
                         "--no-launch-agent",
                         "--commit", commit.shortSHA,

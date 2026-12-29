@@ -81,6 +81,7 @@ BUILD_ARGS=(
   --sign-identity "${SIGN_IDENTITY}"
   --github-repo "${GITHUB_REPO}"
   --version "${VERSION}"
+  --commit "${SHORT_COMMIT}"
   --channel "${UPDATE_CHANNEL}"
 )
 if [[ "${SKIP_METAL_HELPER}" == "1" ]]; then
@@ -115,34 +116,80 @@ else
   INSTALL_DIR="${HOME}/Applications"
 fi
 TARGET_APP="${INSTALL_DIR}/Skydive.app"
+BUNDLE_ID="com.skydive.macos"
+TMP_STAGE="$(mktemp -d /tmp/skydive-dmg-install-XXXXXX)"
+trap 'rm -rf "${TMP_STAGE}"' EXIT
+STAGED_APP="${TMP_STAGE}/Skydive.app"
 
 echo "=== Installing Skydive to ${TARGET_APP} ==="
+ditto "${SRC_APP}" "${STAGED_APP}"
+xattr -dr com.apple.quarantine "${STAGED_APP}" 2>/dev/null || true
+
+CODESIGN_INFO="$(codesign -dvvv "${STAGED_APP}" 2>&1 || true)"
+if echo "${CODESIGN_INFO}" | grep -Eq 'Signature=adhoc|TeamIdentifier=not set'; then
+  ENSURE_SCRIPT="${STAGED_APP}/Contents/Resources/ensure_codesign_identity.sh"
+  if [[ -x "${ENSURE_SCRIPT}" ]]; then
+    CERT_SHA1="$("${ENSURE_SCRIPT}" || true)"
+    if [[ -n "${CERT_SHA1}" ]]; then
+      DESIGNATED_REQ="designated => identifier \"${BUNDLE_ID}\" and certificate leaf = H\"${CERT_SHA1}\""
+      if [[ -x "${STAGED_APP}/Contents/Helpers/qwen3_metal_single_encoder" ]]; then
+        codesign --force --sign "${CERT_SHA1}" "${STAGED_APP}/Contents/Helpers/qwen3_metal_single_encoder" 2>/dev/null || true
+      fi
+      if [[ -x "${STAGED_APP}/Contents/MacOS/skydive" ]]; then
+        codesign --force --sign "${CERT_SHA1}" "${STAGED_APP}/Contents/MacOS/skydive" 2>/dev/null || true
+      fi
+      if codesign --force --deep --sign "${CERT_SHA1}" --identifier "${BUNDLE_ID}" --requirements "=${DESIGNATED_REQ}" "${STAGED_APP}" && codesign --verify --deep --strict "${STAGED_APP}"; then
+        echo "Applied persistent local code signing identity (${CERT_SHA1})"
+      else
+        echo "Warning: persistent local signing failed; continuing with staged signature" >&2
+      fi
+    fi
+  fi
+fi
+
+OLD_DESIGNATED_REQ=""
+if [[ -d "${TARGET_APP}" ]]; then
+  OLD_DESIGNATED_REQ="$(codesign -dr - "${TARGET_APP}" 2>&1 | sed -n 's/^.*designated => //p' | head -n 1 || true)"
+fi
+
+UID_NUM="$(id -u)"
+if launchctl print "gui/${UID_NUM}/${BUNDLE_ID}" >/dev/null 2>&1; then
+  launchctl bootout "gui/${UID_NUM}/${BUNDLE_ID}" 2>/dev/null || true
+fi
+if pgrep -x skydive-app >/dev/null 2>&1; then
+  pkill -x skydive-app 2>/dev/null || true
+  for _ in $(seq 1 20); do
+    if ! pgrep -x skydive-app >/dev/null 2>&1; then break; fi
+    sleep 0.25
+  done
+fi
+
 mkdir -p "${INSTALL_DIR}"
 rm -rf "${TARGET_APP}.bak"
 if [[ -e "${TARGET_APP}" ]]; then
   mv "${TARGET_APP}" "${TARGET_APP}.bak"
 fi
-ditto "${SRC_APP}" "${TARGET_APP}"
-rm -rf "${TARGET_APP}.bak"
-xattr -dr com.apple.quarantine "${TARGET_APP}" 2>/dev/null || true
-
-CODESIGN_INFO="$(codesign -dvvv "${TARGET_APP}" 2>&1 || true)"
-if echo "${CODESIGN_INFO}" | grep -q 'Signature=adhoc\|TeamIdentifier=not set'; then
-  ENSURE_SCRIPT="${TARGET_APP}/Contents/Resources/ensure_codesign_identity.sh"
-  if [[ -x "${ENSURE_SCRIPT}" ]]; then
-    CERT_SHA1="$("${ENSURE_SCRIPT}" || true)"
-    if [[ -n "${CERT_SHA1}" ]]; then
-      DESIGNATED_REQ="designated => identifier \"com.skydive.macos\" and certificate leaf = H\"${CERT_SHA1}\""
-      if [[ -x "${TARGET_APP}/Contents/Helpers/qwen3_metal_single_encoder" ]]; then
-        codesign --force --sign "${CERT_SHA1}" "${TARGET_APP}/Contents/Helpers/qwen3_metal_single_encoder" 2>/dev/null || true
-      fi
-      if [[ -x "${TARGET_APP}/Contents/MacOS/skydive" ]]; then
-        codesign --force --sign "${CERT_SHA1}" "${TARGET_APP}/Contents/MacOS/skydive" 2>/dev/null || true
-      fi
-      codesign --force --deep --sign "${CERT_SHA1}" --identifier "com.skydive.macos" --requirements "=${DESIGNATED_REQ}" "${TARGET_APP}" 2>/dev/null || true
-    fi
+if ! mv "${STAGED_APP}" "${TARGET_APP}"; then
+  if [[ -e "${TARGET_APP}.bak" ]]; then
+    mv "${TARGET_APP}.bak" "${TARGET_APP}"
   fi
+  echo "Failed to move Skydive.app into ${INSTALL_DIR}" >&2
+  exit 1
 fi
+rm -rf "${TARGET_APP}.bak"
+
+NEW_DESIGNATED_REQ="$(codesign -dr - "${TARGET_APP}" 2>&1 | sed -n 's/^.*designated => //p' | head -n 1 || true)"
+if [[ -n "${OLD_DESIGNATED_REQ}" && -n "${NEW_DESIGNATED_REQ}" && "${OLD_DESIGNATED_REQ}" != "${NEW_DESIGNATED_REQ}" ]]; then
+  echo "Code signing identity changed; resetting stale Accessibility TCC entry for ${BUNDLE_ID}..."
+  /usr/bin/tccutil reset Accessibility "${BUNDLE_ID}" || true
+  echo "Note: Re-enable Skydive in System Settings > Privacy & Security > Accessibility when prompted."
+fi
+
+for OTHER_APP in "/Applications/Skydive.app" "${HOME}/Applications/Skydive.app"; do
+  if [[ "${OTHER_APP}" != "${TARGET_APP}" && -d "${OTHER_APP}" ]]; then
+    echo "Warning: Another Skydive.app exists at ${OTHER_APP}. Remove duplicates so macOS permissions apply to ${TARGET_APP}." >&2
+  fi
+done
 
 mkdir -p "${HOME}/.local/bin"
 ln -sf "${TARGET_APP}/Contents/MacOS/skydive" "${HOME}/.local/bin/skydive"
@@ -153,7 +200,7 @@ echo "=== Downloading default local models (Whisper ANE + Qwen3-1.7B-4bit) ==="
 
 echo ""
 echo "=== Launching Skydive ==="
-open -n "${TARGET_APP}"
+open "${TARGET_APP}"
 echo "Done! You can now eject the Skydive disk image."
 CMD
   chmod +x "${DMG_STAGE_DIR}/Install Skydive & Default Models.command"

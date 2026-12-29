@@ -9,6 +9,8 @@ set -euo pipefail
 # installs the LaunchAgent, and launches Skydive.
 
 VERSION="latest"
+CHANNEL=""
+EXPLICIT_CHANNEL="0"
 REPO="${SKYDIVE_GITHUB_REPO:-F-Stuckmann/skydive}"
 if [[ -w "/Applications" ]]; then
   INSTALL_DIR="/Applications"
@@ -25,6 +27,11 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --version)
       VERSION="$2"
+      shift 2
+      ;;
+    --channel)
+      CHANNEL="$2"
+      EXPLICIT_CHANNEL="1"
       shift 2
       ;;
     --repo)
@@ -58,8 +65,9 @@ while [[ $# -gt 0 ]]; do
     -h|--help)
       cat <<USAGE
 Usage: install.sh [options]
-  --version <tag|latest>    GitHub release tag to install (default: latest)
-  --repo <owner/repo>       GitHub repository (default: F-Stuckmann/skydive)
+  --version <tag|latest|nightly>  GitHub release tag to install (default: latest)
+  --channel <releases|head>       Update channel to install and persist (releases | head | nightly)
+  --repo <owner/repo>             GitHub repository (default: F-Stuckmann/skydive)
   --install-dir <dir>       Install destination (default: /Applications if writable else ~/Applications)
   --from-local-zip <path>   Install offline from a local Skydive-*.zip release bundle
   --low-memory              Enable ≤ 4 GB Low-Memory Mode (skips 1.6 GB Large-v3 verifier download)
@@ -79,6 +87,34 @@ done
 TMP_DIR="$(mktemp -d /tmp/skydive-install-XXXXXX)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
+if [[ -n "${CHANNEL}" ]]; then
+  CHANNEL_LOWER="$(echo "${CHANNEL}" | tr '[:upper:]' '[:lower:]')"
+  case "${CHANNEL_LOWER}" in
+    releases|release|stable)
+      CHANNEL="releases"
+      ;;
+    head|nightly|git|main|master)
+      CHANNEL="head"
+      if [[ "${VERSION}" == "latest" ]]; then
+        VERSION="nightly"
+      fi
+      ;;
+    *)
+      echo "Unknown channel '${CHANNEL}'. Expected: releases | head | nightly" >&2
+      exit 1
+      ;;
+  esac
+fi
+
+VERSION_LOWER="$(echo "${VERSION}" | tr '[:upper:]' '[:lower:]')"
+TAG=""
+if [[ "${VERSION_LOWER}" == "nightly" || "${VERSION_LOWER}" == "head" ]]; then
+  TAG="nightly"
+  if [[ -z "${CHANNEL}" ]]; then
+    CHANNEL="head"
+  fi
+fi
+
 if [[ -n "${FROM_LOCAL_ZIP}" ]]; then
   if [[ ! -f "${FROM_LOCAL_ZIP}" ]]; then
     echo "Local release zip not found: ${FROM_LOCAL_ZIP}" >&2
@@ -87,18 +123,55 @@ if [[ -n "${FROM_LOCAL_ZIP}" ]]; then
   ZIP_PATH="${FROM_LOCAL_ZIP}"
   echo "Installing Skydive from local bundle: ${ZIP_PATH}"
 else
-  if [[ "${VERSION}" == "latest" ]]; then
-    API_URL="https://api.github.com/repos/${REPO}/releases/latest"
-  else
-    TAG="${VERSION}"
-    [[ "${TAG}" == v* ]] || TAG="v${TAG}"
-    API_URL="https://api.github.com/repos/${REPO}/releases/tags/${TAG}"
+  ZIP_NAME=""
+  ZIP_URL=""
+  SUMS_URL=""
+  EXPECTED_HASH=""
+
+  if [[ "${TAG}" == "nightly" ]]; then
+    MANIFEST_URL="https://github.com/${REPO}/releases/download/nightly/nightly.json"
+    echo "Fetching Head (Nightly) manifest from ${MANIFEST_URL}..."
+    if MANIFEST_JSON="$(curl -fsSL "${MANIFEST_URL}" 2>/dev/null)"; then
+      ZIP_INFO="$(MANIFEST_JSON="${MANIFEST_JSON}" REPO="${REPO}" python3 - <<'PY'
+import json, os, sys
+data = json.loads(os.environ["MANIFEST_JSON"])
+repo = os.environ["REPO"]
+asset = (data.get("assetName") or "").strip()
+if not asset:
+    sys.exit(1)
+tag = (data.get("tag") or "nightly").strip()
+sha = (data.get("sha256") or "").strip().lower()
+base = f"https://github.com/{repo}/releases/download/{tag}"
+print(asset)
+print(f"{base}/{asset}")
+print(f"{base}/SHA256SUMS.txt")
+print(sha)
+PY
+)" || true
+      if [[ -n "${ZIP_INFO}" ]]; then
+        ZIP_NAME="$(echo "${ZIP_INFO}" | sed -n '1p')"
+        ZIP_URL="$(echo "${ZIP_INFO}" | sed -n '2p')"
+        SUMS_URL="$(echo "${ZIP_INFO}" | sed -n '3p')"
+        EXPECTED_HASH="$(echo "${ZIP_INFO}" | sed -n '4p')"
+      fi
+    fi
   fi
 
-  echo "Fetching release metadata from ${API_URL}..."
-  RELEASE_JSON="$(curl -fsSL -H "Accept: application/vnd.github+json" "${API_URL}")"
+  if [[ -z "${ZIP_URL}" ]]; then
+    if [[ "${TAG}" == "nightly" ]]; then
+      API_URL="https://api.github.com/repos/${REPO}/releases/tags/nightly"
+    elif [[ "${VERSION}" == "latest" ]]; then
+      API_URL="https://api.github.com/repos/${REPO}/releases/latest"
+    else
+      TAG="${VERSION}"
+      [[ "${TAG}" == v* ]] || TAG="v${TAG}"
+      API_URL="https://api.github.com/repos/${REPO}/releases/tags/${TAG}"
+    fi
 
-  ZIP_INFO="$(RELEASE_JSON="${RELEASE_JSON}" python3 - <<'PY'
+    echo "Fetching release metadata from ${API_URL}..."
+    RELEASE_JSON="$(curl -fsSL -H "Accept: application/vnd.github+json" "${API_URL}")"
+
+    ZIP_INFO="$(RELEASE_JSON="${RELEASE_JSON}" python3 - <<'PY'
 import json, os, sys
 data = json.loads(os.environ["RELEASE_JSON"])
 assets = data.get("assets", [])
@@ -112,15 +185,24 @@ print(target["browser_download_url"])
 print(sums["browser_download_url"] if sums else "")
 PY
 )"
-  ZIP_NAME="$(echo "${ZIP_INFO}" | sed -n '1p')"
-  ZIP_URL="$(echo "${ZIP_INFO}" | sed -n '2p')"
-  SUMS_URL="$(echo "${ZIP_INFO}" | sed -n '3p')"
+    ZIP_NAME="$(echo "${ZIP_INFO}" | sed -n '1p')"
+    ZIP_URL="$(echo "${ZIP_INFO}" | sed -n '2p')"
+    SUMS_URL="$(echo "${ZIP_INFO}" | sed -n '3p')"
+  fi
 
   ZIP_PATH="${TMP_DIR}/${ZIP_NAME}"
   echo "Downloading ${ZIP_NAME}..."
   curl -fL --progress-bar -o "${ZIP_PATH}" "${ZIP_URL}"
 
-  if [[ -n "${SUMS_URL}" ]]; then
+  if [[ -n "${EXPECTED_HASH}" && ${#EXPECTED_HASH} -eq 64 ]]; then
+    echo "Verifying SHA-256 checksum..."
+    ACTUAL_HASH="$(shasum -a 256 "${ZIP_PATH}" | awk '{ print $1 }')"
+    if [[ "${EXPECTED_HASH}" != "${ACTUAL_HASH}" ]]; then
+      echo "Checksum mismatch for ${ZIP_NAME}! Expected ${EXPECTED_HASH}, got ${ACTUAL_HASH}" >&2
+      exit 1
+    fi
+    echo "Checksum OK (${ACTUAL_HASH})"
+  elif [[ -n "${SUMS_URL}" ]]; then
     SUMS_PATH="${TMP_DIR}/SHA256SUMS.txt"
     echo "Verifying SHA-256 checksum..."
     curl -fsSL -o "${SUMS_PATH}" "${SUMS_URL}"
@@ -150,6 +232,55 @@ fi
 mkdir -p "${INSTALL_DIR}"
 TARGET_APP="${INSTALL_DIR}/Skydive.app"
 BACKUP_APP="${TMP_DIR}/Skydive.app.bak"
+BUNDLE_ID="com.skydive.macos"
+
+# Strip quarantine and apply persistent local code signing on the staged bundle
+# BEFORE swapping it into TARGET_APP so TCC permissions survive future updates.
+xattr -dr com.apple.quarantine "${STAGED_APP}" 2>/dev/null || true
+
+CODESIGN_INFO="$(codesign -dvvv "${STAGED_APP}" 2>&1 || true)"
+if echo "${CODESIGN_INFO}" | grep -Eq 'Signature=adhoc|TeamIdentifier=not set'; then
+  ENSURE_SCRIPT="${STAGED_APP}/Contents/Resources/ensure_codesign_identity.sh"
+  if [[ -x "${ENSURE_SCRIPT}" ]]; then
+    CERT_SHA1="$("${ENSURE_SCRIPT}" || true)"
+    if [[ -n "${CERT_SHA1}" ]]; then
+      DESIGNATED_REQ="designated => identifier \"${BUNDLE_ID}\" and certificate leaf = H\"${CERT_SHA1}\""
+      if [[ -x "${STAGED_APP}/Contents/Helpers/qwen3_metal_single_encoder" ]]; then
+        codesign --force --sign "${CERT_SHA1}" "${STAGED_APP}/Contents/Helpers/qwen3_metal_single_encoder" 2>/dev/null || true
+      fi
+      if [[ -x "${STAGED_APP}/Contents/MacOS/skydive" ]]; then
+        codesign --force --sign "${CERT_SHA1}" "${STAGED_APP}/Contents/MacOS/skydive" 2>/dev/null || true
+      fi
+      if codesign --force --deep \
+        --sign "${CERT_SHA1}" \
+        --identifier "${BUNDLE_ID}" \
+        --requirements "=${DESIGNATED_REQ}" \
+        "${STAGED_APP}" && codesign --verify --deep --strict "${STAGED_APP}"; then
+        echo "Applied persistent local code signing identity (${CERT_SHA1})"
+      else
+        echo "Warning: persistent local signing failed; continuing with staged signature" >&2
+      fi
+    fi
+  fi
+fi
+
+OLD_DESIGNATED_REQ=""
+if [[ -d "${TARGET_APP}" ]]; then
+  OLD_DESIGNATED_REQ="$(codesign -dr - "${TARGET_APP}" 2>&1 | sed -n 's/^.*designated => //p' | head -n 1 || true)"
+fi
+
+# Stop any running Skydive instance before swapping to avoid duplicate instances or stale vnode caches.
+UID_NUM="$(id -u)"
+if launchctl print "gui/${UID_NUM}/${BUNDLE_ID}" >/dev/null 2>&1; then
+  launchctl bootout "gui/${UID_NUM}/${BUNDLE_ID}" 2>/dev/null || true
+fi
+if pgrep -x skydive-app >/dev/null 2>&1; then
+  pkill -x skydive-app 2>/dev/null || true
+  for _ in $(seq 1 20); do
+    if ! pgrep -x skydive-app >/dev/null 2>&1; then break; fi
+    sleep 0.25
+  done
+fi
 
 echo "Installing to ${TARGET_APP}..."
 if [[ -e "${TARGET_APP}" ]]; then
@@ -163,31 +294,18 @@ if ! mv "${STAGED_APP}" "${TARGET_APP}"; then
   exit 1
 fi
 
-xattr -dr com.apple.quarantine "${TARGET_APP}" 2>/dev/null || true
-
-# Ensure persistent local code signing if ad-hoc signed so TCC permissions survive future updates.
-CODESIGN_INFO="$(codesign -dvvv "${TARGET_APP}" 2>&1 || true)"
-if echo "${CODESIGN_INFO}" | grep -Eq 'Signature=adhoc|TeamIdentifier=not set'; then
-  ENSURE_SCRIPT="${TARGET_APP}/Contents/Resources/ensure_codesign_identity.sh"
-  if [[ -x "${ENSURE_SCRIPT}" ]]; then
-    CERT_SHA1="$("${ENSURE_SCRIPT}" || true)"
-    if [[ -n "${CERT_SHA1}" ]]; then
-      DESIGNATED_REQ="designated => identifier \"com.skydive.macos\" and certificate leaf = H\"${CERT_SHA1}\""
-      if [[ -x "${TARGET_APP}/Contents/Helpers/qwen3_metal_single_encoder" ]]; then
-        codesign --force --sign "${CERT_SHA1}" "${TARGET_APP}/Contents/Helpers/qwen3_metal_single_encoder" 2>/dev/null || true
-      fi
-      if [[ -x "${TARGET_APP}/Contents/MacOS/skydive" ]]; then
-        codesign --force --sign "${CERT_SHA1}" "${TARGET_APP}/Contents/MacOS/skydive" 2>/dev/null || true
-      fi
-      codesign --force --deep \
-        --sign "${CERT_SHA1}" \
-        --identifier "com.skydive.macos" \
-        --requirements "=${DESIGNATED_REQ}" \
-        "${TARGET_APP}" 2>/dev/null || true
-      echo "Applied persistent local code signing identity (${CERT_SHA1})"
-    fi
-  fi
+NEW_DESIGNATED_REQ="$(codesign -dr - "${TARGET_APP}" 2>&1 | sed -n 's/^.*designated => //p' | head -n 1 || true)"
+if [[ -n "${OLD_DESIGNATED_REQ}" && -n "${NEW_DESIGNATED_REQ}" && "${OLD_DESIGNATED_REQ}" != "${NEW_DESIGNATED_REQ}" ]]; then
+  echo "Code signing identity changed; resetting stale Accessibility TCC entry for ${BUNDLE_ID}..."
+  /usr/bin/tccutil reset Accessibility "${BUNDLE_ID}" || true
+  echo "Note: Re-enable Skydive in System Settings > Privacy & Security > Accessibility when prompted."
 fi
+
+for OTHER_APP in "/Applications/Skydive.app" "${HOME}/Applications/Skydive.app"; do
+  if [[ "${OTHER_APP}" != "${TARGET_APP}" && -d "${OTHER_APP}" ]]; then
+    echo "Warning: Another Skydive.app exists at ${OTHER_APP}. Remove duplicates so macOS permissions apply to ${TARGET_APP}." >&2
+  fi
+done
 
 # Symlink `skydive` CLI into ~/.local/bin
 CLI_BIN="${TARGET_APP}/Contents/MacOS/skydive"
@@ -243,6 +361,12 @@ if [[ "${LOW_MEMORY}" == "1" && -x "${CLI_BIN}" ]]; then
   "${CLI_BIN}" memory low
 fi
 
+# Persist update channel when explicitly chosen or when installing nightly/head.
+if [[ -n "${CHANNEL}" && ( "${EXPLICIT_CHANNEL}" == "1" || "${TAG}" == "nightly" ) ]]; then
+  defaults write com.skydive.macos com.skydive.macos.updateChannel "${CHANNEL}"
+  echo "Persisted update channel: ${CHANNEL}"
+fi
+
 # Download default local models (Whisper ANE + Qwen3-1.7B-4bit Metal+ANE)
 if [[ "${SKIP_MODELS}" == "0" && -x "${CLI_BIN}" ]]; then
   if [[ "${LOW_MEMORY}" == "1" ]]; then
@@ -256,7 +380,12 @@ fi
 
 if [[ "${LAUNCH_APP}" == "1" ]]; then
   echo "Launching Skydive..."
-  open -n "${TARGET_APP}"
+  LAUNCH_AGENT_PLIST="${HOME}/Library/LaunchAgents/com.skydive.macos.plist"
+  if [[ "${INSTALL_LAUNCH_AGENT}" == "1" && -f "${LAUNCH_AGENT_PLIST}" ]]; then
+    launchctl bootstrap "gui/$(id -u)" "${LAUNCH_AGENT_PLIST}" 2>/dev/null || launchctl kickstart -k "gui/$(id -u)/com.skydive.macos" 2>/dev/null || open "${TARGET_APP}"
+  else
+    open "${TARGET_APP}"
+  fi
 fi
 
 echo "Skydive installation complete!"

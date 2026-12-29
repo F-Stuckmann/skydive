@@ -8,6 +8,9 @@ set -euo pipefail
 
 IDENTITY_NAME="${SKYDIVE_CODESIGN_IDENTITY:-Skydive Local Code Signing}"
 KEYCHAIN="${HOME}/Library/Keychains/login.keychain-db"
+if [[ ! -f "${KEYCHAIN}" && -f "${HOME}/Library/Keychains/login.keychain" ]]; then
+  KEYCHAIN="${HOME}/Library/Keychains/login.keychain"
+fi
 
 find_identity_sha1() {
   security find-identity -p codesigning "${KEYCHAIN}" 2>/dev/null \

@@ -110,6 +110,11 @@ MACOS_DIR="${CONTENTS_DIR}/MacOS"
 HELPERS_DIR="${CONTENTS_DIR}/Helpers"
 RESOURCES_DIR="${CONTENTS_DIR}/Resources"
 
+OLD_DESIGNATED_REQ=""
+if [[ "${RELEASE_BUNDLE}" == "0" && -d "${APP_BUNDLE}" ]]; then
+  OLD_DESIGNATED_REQ="$(codesign -dr - "${APP_BUNDLE}" 2>&1 | sed -n 's/^.*designated => //p' | head -n 1 || true)"
+fi
+
 echo "Building skydive-app and skydive CLI v${VERSION} (${CONFIG}, channel=${UPDATE_CHANNEL}, commit=${GIT_COMMIT})..."
 cd "${REPO_ROOT}"
 if [[ -z "${CI:-}" ]] && command -v macq >/dev/null 2>&1; then
@@ -252,6 +257,14 @@ fi
 
 codesign --verify --deep --strict "${APP_BUNDLE}"
 echo "Built and signed (${SIGNED_DESC}) v${VERSION} (${GIT_COMMIT}): ${APP_BUNDLE}"
+
+if [[ "${RELEASE_BUNDLE}" == "0" && -n "${OLD_DESIGNATED_REQ}" ]]; then
+  NEW_DESIGNATED_REQ="$(codesign -dr - "${APP_BUNDLE}" 2>&1 | sed -n 's/^.*designated => //p' | head -n 1 || true)"
+  if [[ -n "${NEW_DESIGNATED_REQ}" && "${OLD_DESIGNATED_REQ}" != "${NEW_DESIGNATED_REQ}" ]]; then
+    echo "Code signing designated requirement changed; resetting stale Accessibility TCC entry for com.skydive.macos..."
+    /usr/bin/tccutil reset Accessibility com.skydive.macos || true
+  fi
+fi
 
 if [[ "${INSTALL_LAUNCH_AGENT}" == "1" ]]; then
   LAUNCH_AGENTS_DIR="${HOME}/Library/LaunchAgents"
