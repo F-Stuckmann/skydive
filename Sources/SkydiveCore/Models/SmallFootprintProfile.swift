@@ -206,7 +206,7 @@ public enum SmallFootprintModelCatalog {
                     recommendedModelID: "Parakeet-TDT-0.6B-v3 / whisper-large-v3-turbo-q4",
                     estimatedMemoryMB: 480,
                     residencyPolicy: "resident on Metal/ANE",
-                    notes: "CoreAudio hardware AEC + HysteresisVAD + developer initial_prompt biasing."
+                    notes: "CoreAudio hardware AEC + Silero VAD v6.2 (CPU) / HysteresisVAD + developer initial_prompt biasing."
                 ),
                 ModalityModelRecommendation(
                     modality: .vision,
@@ -455,10 +455,10 @@ public enum SkydiveMemoryBudgetMode: String, Codable, Sendable, CaseIterable, Eq
                         notes: "File-backed embed_fp16 mmap (-593 MB dirty RAM); unloads immediately after Context LLM run or 45 s idle"
                     ),
                     SystemMemoryComponentBudget(
-                        name: "SkydiveApp + CoreAudio + Vision OCR + Ring Buffer",
+                        name: "SkydiveApp + CoreAudio + Silero VAD + Vision OCR + Ring Buffer",
                         activeMB: 280,
                         idleMB: 280,
-                        notes: "30 s / 3 utterance ring buffer, 4 cached context windows, 960x600 captures"
+                        notes: "Silero VAD v6.2 (~2 MB CPU · 0% ANE/GPU), 30 s / 3 utterance ring buffer, 4 cached context windows, 960x600 captures"
                     ),
                 ]
             )
@@ -480,10 +480,10 @@ public enum SkydiveMemoryBudgetMode: String, Codable, Sendable, CaseIterable, Eq
                         notes: "Persistent warm stdio LLM engines for instant latency"
                     ),
                     SystemMemoryComponentBudget(
-                        name: "SkydiveApp + CoreAudio + Vision OCR + Ring Buffer",
+                        name: "SkydiveApp + CoreAudio + Silero VAD + Vision OCR + Ring Buffer",
                         activeMB: 300,
                         idleMB: 300,
-                        notes: "60 s / 8 utterance ring buffer, 16 cached context windows"
+                        notes: "Silero VAD v6.2 (~2 MB CPU · 0% ANE/GPU), 60 s / 8 utterance ring buffer, 16 cached context windows"
                     ),
                 ]
             )
@@ -698,6 +698,7 @@ public struct LowMemoryAllocationPlan: Codable, Sendable, Equatable {
     public let useDrafterContextMutex: Bool
     public let pauseContextLLMWhileListening: Bool
     public let contextLLMUnloadImmediatelyAfterSummary: Bool
+    public let neuralVADEnabled: Bool
     public let llmBudgetMB: Int
     public let sttBudgetMB: Int
     public let appOverheadMB: Int
@@ -717,6 +718,7 @@ public struct LowMemoryAllocationPlan: Codable, Sendable, Equatable {
                 useDrafterContextMutex: false,
                 pauseContextLLMWhileListening: true,
                 contextLLMUnloadImmediatelyAfterSummary: false,
+                neuralVADEnabled: true,
                 llmBudgetMB: 0,
                 sttBudgetMB: 3816,
                 appOverheadMB: 280,
@@ -735,6 +737,7 @@ public struct LowMemoryAllocationPlan: Codable, Sendable, Equatable {
                 useDrafterContextMutex: true,
                 pauseContextLLMWhileListening: true,
                 contextLLMUnloadImmediatelyAfterSummary: true,
+                neuralVADEnabled: true,
                 llmBudgetMB: 1310,
                 sttBudgetMB: 3816,
                 appOverheadMB: 280,
@@ -752,6 +755,7 @@ public struct LowMemoryAllocationPlan: Codable, Sendable, Equatable {
             useDrafterContextMutex: false,
             pauseContextLLMWhileListening: true,
             contextLLMUnloadImmediatelyAfterSummary: false,
+            neuralVADEnabled: true,
             llmBudgetMB: 1310,
             sttBudgetMB: 2506,
             appOverheadMB: 280,

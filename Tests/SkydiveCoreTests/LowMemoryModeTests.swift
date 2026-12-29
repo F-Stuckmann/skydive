@@ -547,6 +547,76 @@ final class LowMemoryModeTests: XCTestCase {
             }
         }
     }
+
+    func testLowMemoryModePreservesSileroNeuralVADAcrossAllAllocationPlansAndLifecycleOps() async {
+        // 1. All 4 Low-Memory workload combinations keep Silero Neural VAD enabled within 4 GB.
+        let cases: [LowMemoryWorkloadFeatures] = [
+            .init(deliveryMode: .directCursorDictation, speechRefinementEnabled: false, windowContextLLMEnabled: false),
+            .init(deliveryMode: .directCursorDictation, speechRefinementEnabled: false, windowContextLLMEnabled: true),
+            .init(deliveryMode: .directCursorDictation, speechRefinementEnabled: true, windowContextLLMEnabled: false),
+            .init(deliveryMode: .agentAndDictation, speechRefinementEnabled: true, windowContextLLMEnabled: true),
+        ]
+        for features in cases {
+            let plan = LowMemoryAllocationPlan.resolve(for: features)
+            XCTAssertTrue(plan.neuralVADEnabled, "Silero Neural VAD must stay enabled in Low-Memory plan: \(plan.summaryLabel)")
+            XCTAssertTrue(plan.fitsWithinHardBudget)
+            XCTAssertTrue(
+                DefaultModelDescriptor.defaults(for: .lowMemory4GB, allocation: plan).contains(.sileroVAD),
+                "Low-Memory default models must always include .sileroVAD"
+            )
+        }
+        XCTAssertTrue(DefaultModelDescriptor.defaults(for: .lowMemory4GB).contains(.sileroVAD))
+
+        // 2. Budget breakdown explicitly accounts for Silero VAD and stays within hard budget.
+        let lowBreakdown = SkydiveMemoryBudgetMode.lowMemory4GB.budgetBreakdown
+        XCTAssertTrue(lowBreakdown.fitsWithinHardBudget)
+        XCTAssertTrue(lowBreakdown.components.contains { $0.name.localizedCaseInsensitiveContains("Silero VAD") })
+        let fullBreakdown = SkydiveMemoryBudgetMode.fullPerformance.budgetBreakdown
+        XCTAssertTrue(fullBreakdown.components.contains { $0.name.localizedCaseInsensitiveContains("Silero VAD") })
+
+        // 3. Explicit SKYDIVE_VAD_MODE=energy override falls back cleanly to energy VAD.
+        let energyFallback = HysteresisVAD.makeLiveDictationVAD(
+            maxUtteranceSeconds: 28.0,
+            environment: ["SKYDIVE_VAD_MODE": "energy"]
+        )
+        XCTAssertFalse(energyFallback.usesNeuralVAD)
+
+        // 4. When Silero VAD is installed locally, both Low-Memory STT backends keep it enabled
+        //    across suspendDrafterForLowMemoryLLM() and unloadModels().
+        if SileroCoreMLSpeechScorer.loadDefault() != nil {
+            let turboCfg = WhisperCoreMLANEConfiguration(variant: .largeV3Turbo, modelDirectory: "/nonexistent/turbo")
+            let largeCfg = WhisperCoreMLANEConfiguration(variant: .largeV3, modelDirectory: "/nonexistent/large")
+            let pairBackend = WhisperSpeculativePairBackend(
+                configuration: WhisperSpeculativePairConfiguration(drafter: turboCfg, verifier: largeCfg)
+            )
+            let pairBefore = await pairBackend.debugUsesNeuralVAD()
+            XCTAssertTrue(pairBefore)
+            await pairBackend.suspendDrafterForLowMemoryLLM()
+            let pairAfterSuspend = await pairBackend.debugUsesNeuralVAD()
+            XCTAssertTrue(pairAfterSuspend, "Suspending Turbo drafter for Context LLM must keep Silero VAD active")
+            await pairBackend.unloadModels()
+            let pairAfterUnload = await pairBackend.debugUsesNeuralVAD()
+            XCTAssertTrue(pairAfterUnload)
+
+            let standalone = WhisperCoreMLANEBackend(configuration: largeCfg, memoryMode: .lowMemory4GB)
+            let standaloneBefore = await standalone.debugUsesNeuralVAD()
+            XCTAssertTrue(standaloneBefore)
+            await standalone.unloadModels()
+            let standaloneAfter = await standalone.debugUsesNeuralVAD()
+            XCTAssertTrue(standaloneAfter)
+
+            let qwen = Qwen3ASRHybridBackend(
+                configuration: Qwen3ASRConfiguration(
+                    aneModelDirectory: "/nonexistent/ane",
+                    metalBinaryPath: "/nonexistent/metal",
+                    metalWeightsPath: "/nonexistent/weights",
+                    tokenizerPath: "/nonexistent/tokenizer"
+                )
+            )
+            let qwenUsesNeural = await qwen.debugUsesNeuralVAD()
+            XCTAssertTrue(qwenUsesNeural)
+        }
+    }
 }
 
 private actor EventTraceRecorder {

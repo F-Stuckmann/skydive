@@ -594,6 +594,10 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
         speculativeHangoverTask != nil
     }
 
+    internal func debugUsesNeuralVAD() -> Bool {
+        vad.usesNeuralVAD
+    }
+
     internal func debugProcessUtterance(
         samples: [Float],
         hangoverResult: (sampleCount: Int, largePreEncoded: PreEncodedWhisperChunk?, draftTokens: [Int])? = nil,

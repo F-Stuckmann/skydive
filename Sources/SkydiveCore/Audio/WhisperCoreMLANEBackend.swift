@@ -4184,6 +4184,10 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
         vad = HysteresisVAD.makeContinuousDictationVAD(maxUtteranceSeconds: 28.0)
     }
 
+    internal func debugUsesNeuralVAD() -> Bool {
+        vad.usesNeuralVAD
+    }
+
     /// Transcribes raw 16 kHz mono Float32 samples directly on ANE (`0% GPU`).
     public func transcribe(
         samples: [Float],

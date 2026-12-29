@@ -1090,6 +1090,10 @@ public actor Qwen3ASRHybridBackend: OfflineCapableSpeechInputBackend {
         vad = HysteresisVAD.makeContinuousDictationVAD(maxUtteranceSeconds: 18.0)
     }
 
+    internal func debugUsesNeuralVAD() -> Bool {
+        vad.usesNeuralVAD
+    }
+
     internal func debugIngestSyntheticAudio(
         samples: [Float],
         sampleRate: Double = VoiceProcessingAudioCapture.targetSampleRate,
