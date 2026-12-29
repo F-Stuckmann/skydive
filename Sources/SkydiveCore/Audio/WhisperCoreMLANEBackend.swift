@@ -710,6 +710,9 @@ public struct WhisperANETranscriptionResult: Codable, Sendable, Equatable {
     public let usedPreEncode: Bool
     public let preEncodeMelMs: Double
     public let preEncodeEncoderMs: Double
+    public let encoderWeightsMB: Double
+    public let decoderWeightsMB: Double
+    public let crossKVActivationMB: Double
 
     public init(
         text: String,
@@ -745,7 +748,10 @@ public struct WhisperANETranscriptionResult: Codable, Sendable, Equatable {
         echoGuardRedecodeMs: Double = 0.0,
         usedPreEncode: Bool = false,
         preEncodeMelMs: Double = 0.0,
-        preEncodeEncoderMs: Double = 0.0
+        preEncodeEncoderMs: Double = 0.0,
+        encoderWeightsMB: Double = 0.0,
+        decoderWeightsMB: Double = 0.0,
+        crossKVActivationMB: Double = 0.0
     ) {
         self.text = text
         self.variant = variant
@@ -781,6 +787,9 @@ public struct WhisperANETranscriptionResult: Codable, Sendable, Equatable {
         self.usedPreEncode = usedPreEncode
         self.preEncodeMelMs = preEncodeMelMs
         self.preEncodeEncoderMs = preEncodeEncoderMs
+        self.encoderWeightsMB = encoderWeightsMB
+        self.decoderWeightsMB = decoderWeightsMB
+        self.crossKVActivationMB = crossKVActivationMB
     }
 
     public init(from decoder: Decoder) throws {
@@ -819,6 +828,9 @@ public struct WhisperANETranscriptionResult: Codable, Sendable, Equatable {
         self.usedPreEncode = try c.decodeIfPresent(Bool.self, forKey: .usedPreEncode) ?? false
         self.preEncodeMelMs = try c.decodeIfPresent(Double.self, forKey: .preEncodeMelMs) ?? 0.0
         self.preEncodeEncoderMs = try c.decodeIfPresent(Double.self, forKey: .preEncodeEncoderMs) ?? 0.0
+        self.encoderWeightsMB = try c.decodeIfPresent(Double.self, forKey: .encoderWeightsMB) ?? 0.0
+        self.decoderWeightsMB = try c.decodeIfPresent(Double.self, forKey: .decoderWeightsMB) ?? 0.0
+        self.crossKVActivationMB = try c.decodeIfPresent(Double.self, forKey: .crossKVActivationMB) ?? 0.0
     }
 }
 
@@ -1713,6 +1725,10 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
     private let decLayers: Int
     private let stackedState: Bool
     private let verifyT: Int
+    private let encoderWeightsMB: Double
+    private let crossKVWeightsMB: Double
+    private let decoderWeightsMB: Double
+    private let crossKVActivationMB: Double
     private let state: MLState
     private var beamStates: [MLState]
     private let tokenizer: WhisperBPETokenizer
@@ -1756,6 +1772,14 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
         let encUnits = configuration.computePreference.encoderComputeUnits
         let decUnits = configuration.computePreference.decoderComputeUnits
         let isSplitEncoder = configuration.hasFastSplitEncoderCrossKV
+
+        let encWeightURL = isSplitEncoder ? configuration.encoderModelURL : configuration.encoderV2ModelURL
+        self.encoderWeightsMB = Double(SkydivePerformanceLogger.coreMLWeightBytes(at: encWeightURL)) / 1_000_000.0
+        self.crossKVWeightsMB = isSplitEncoder
+            ? Double(SkydivePerformanceLogger.coreMLWeightBytes(at: configuration.crossKVV2ModelURL)) / 1_000_000.0
+            : 0.0
+        self.decoderWeightsMB = Double(SkydivePerformanceLogger.coreMLWeightBytes(at: configuration.decoderV2ModelURL)) / 1_000_000.0
+        self.crossKVActivationMB = Double(parsedDecLayers * 1500 * Self.dModel * 2 * 2) / 1_000_000.0
 
         let tMelLoad0 = CFAbsoluteTimeGetCurrent()
         let melCfg = MLModelConfiguration()
@@ -1834,7 +1858,12 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
                 verifyLoadMs: verifyLoadMs,
                 tokenizerLoadMs: tokenizerLoadMs,
                 totalMs: totalLoadMs,
-                wasReload: wasReload
+                wasReload: wasReload,
+                encoderWeightsMB: self.encoderWeightsMB,
+                crossKVWeightsMB: self.crossKVWeightsMB,
+                decoderWeightsMB: self.decoderWeightsMB,
+                crossKVActivationMB: self.crossKVActivationMB,
+                totalWeightsMB: self.encoderWeightsMB + self.crossKVWeightsMB + self.decoderWeightsMB
             )
         )
 
@@ -2098,7 +2127,10 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
             echoGuardRedecodeMs: totalEchoGuardMs,
             usedPreEncode: anyUsedPreEncode,
             preEncodeMelMs: totalPreEncodeMelMs,
-            preEncodeEncoderMs: totalPreEncodeEncMs
+            preEncodeEncoderMs: totalPreEncodeEncMs,
+            encoderWeightsMB: encoderWeightsMB + crossKVWeightsMB,
+            decoderWeightsMB: decoderWeightsMB,
+            crossKVActivationMB: crossKVActivationMB
         )
     }
 
@@ -3179,7 +3211,10 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
             echoGuardRedecodeMs: finalPass.echoGuardRedecodeMs,
             usedPreEncode: usedPreEncode,
             preEncodeMelMs: preEncodeMelMs,
-            preEncodeEncoderMs: preEncodeEncoderMs
+            preEncodeEncoderMs: preEncodeEncoderMs,
+            encoderWeightsMB: encoderWeightsMB + crossKVWeightsMB,
+            decoderWeightsMB: decoderWeightsMB,
+            crossKVActivationMB: crossKVActivationMB
         )
     }
 }
@@ -4966,6 +5001,15 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
             let genToks = result.generatedTokenCount
             let msPerToken = genToks > 0 ? (result.decodeLoopMs / Double(genToks)) : 0.0
             let encTotalMs = result.encoderCoreMs + result.crossKVMs
+            let effectiveEncTotalMs = encTotalMs > 0 ? encTotalMs : (result.usedPreEncode ? result.preEncodeEncoderMs : result.encoderMs)
+            let effectiveDecLoopMs = result.decodeLoopMs > 0 ? result.decodeLoopMs : result.decodeMs
+            let encReadMB = result.encoderWeightsMB + result.crossKVActivationMB
+            let decReadMB = result.decoderWeightsMB + result.crossKVActivationMB
+            let encBWGBs = (effectiveEncTotalMs > 0 && encReadMB > 0) ? (encReadMB / effectiveEncTotalMs) : 0.0
+            let decCalls = max(1, genToks)
+            let decBWGBs = (effectiveDecLoopMs > 0 && decReadMB > 0) ? ((decReadMB * Double(decCalls)) / effectiveDecLoopMs) : 0.0
+            let audioRTFx = (sttWallMs > 0 && result.audioDurationSeconds > 0) ? (result.audioDurationSeconds / (sttWallMs / 1000.0)) : 0.0
+            let decTokS = (effectiveDecLoopMs > 0 && genToks > 0) ? (Double(genToks) / (effectiveDecLoopMs / 1000.0)) : 0.0
             let perfSnapshot = STTUtterancePerfSnapshot(
                 engine: "whisper_single",
                 variant: configuration.variant.rawValue,
@@ -4983,12 +5027,12 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
                 melMs: result.usedPreEncode ? result.preEncodeMelMs : result.melMs,
                 encoderCoreMs: result.encoderCoreMs,
                 crossKVMs: result.crossKVMs,
-                encoderTotalMs: encTotalMs > 0 ? encTotalMs : (result.usedPreEncode ? result.preEncodeEncoderMs : result.encoderMs),
+                encoderTotalMs: effectiveEncTotalMs,
                 sotDetectMs: result.sotDetectMs,
                 prefillMs: result.prefillMs,
                 prefillChunks: result.prefillChunks,
                 promptTokens: result.promptTokens,
-                decodeLoopMs: result.decodeLoopMs > 0 ? result.decodeLoopMs : result.decodeMs,
+                decodeLoopMs: effectiveDecLoopMs,
                 echoGuardRedecodeMs: result.echoGuardRedecodeMs,
                 generatedTokens: genToks,
                 usedBeamRescore: result.usedBeamRescore,
@@ -4999,6 +5043,13 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
                 vadAvgFrameMs: job.vadAvgFrameMs,
                 vadMaxFrameMs: job.vadMaxFrameMs,
                 suppressedReason: result.suppressionReason,
+                encoderWeightsMB: result.encoderWeightsMB,
+                decoderWeightsMB: result.decoderWeightsMB,
+                crossKVActivationMB: result.crossKVActivationMB,
+                effectiveEncoderBWGBs: encBWGBs.isFinite ? encBWGBs : 0.0,
+                effectiveDecoderBWGBs: decBWGBs.isFinite ? decBWGBs : 0.0,
+                audioRTFx: audioRTFx.isFinite ? audioRTFx : 0.0,
+                decodeTokensPerSecond: decTokS.isFinite ? decTokS : 0.0,
                 emittedAtUptimeSeconds: nowUptime
             )
             SkydivePerformanceLogger.shared.recordSTTUtterance(perfSnapshot)

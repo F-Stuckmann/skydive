@@ -3783,19 +3783,21 @@ struct SkydiveCLI {
 
     private static func runPerf(args: [String]) async {
         let sub = args.first?.lowercased() ?? "summary"
+        let knownSubs = ["summary", "export", "compare", "tail", "snapshot", "clear", "help", "-h", "--help"]
         let rest: [String]
-        if ["summary", "export", "tail", "snapshot", "clear", "help", "-h", "--help"].contains(sub) {
+        if knownSubs.contains(sub) {
             rest = Array(args.dropFirst())
         } else {
             rest = args
         }
-        let effectiveSub = ["summary", "export", "tail", "snapshot", "clear", "help", "-h", "--help"].contains(sub) ? sub : "summary"
+        let effectiveSub = knownSubs.contains(sub) ? sub : "summary"
 
         var limit = 2000
         var sinceMinutes: Double?
         var customLogURL: URL?
         var outputURL: URL?
         var asJSON = false
+        var positional: [String] = []
 
         var idx = 0
         while idx < rest.count {
@@ -3823,7 +3825,7 @@ struct SkydiveCLI {
             case "--json":
                 asJSON = true
             default:
-                break
+                positional.append(rest[idx])
             }
             idx += 1
         }
@@ -3857,8 +3859,16 @@ struct SkydiveCLI {
             print(String(format: "Memory           : %.1f GB unified", hw.physicalMemoryGB))
             print("CPU              : \(hw.logicalCPUCount) logical (\(hw.performanceCoreCount)P + \(hw.efficiencyCoreCount)E)")
             if let gpu = hw.gpuName {
+                let coreStr = hw.gpuCoreCount.map { " (\($0) cores)" } ?? ""
                 let ws = hw.gpuRecommendedMaxWorkingSetMB.map { " (max working set: \($0) MB)" } ?? ""
-                print("GPU              : \(gpu)\(ws)")
+                print("GPU              : \(gpu)\(coreStr)\(ws)")
+            } else if let cores = hw.gpuCoreCount {
+                print("GPU Cores        : \(cores)")
+            }
+            let roof = hw.rooflineSpecs
+            if roof.theoreticalMemoryBandwidthGBs > 0 {
+                print(String(format: "Memory BW Ceiling: %.0f GB/s (%@)", roof.theoreticalMemoryBandwidthGBs, roof.specConfidence))
+                print(String(format: "ANE Ceiling      : %.1f TOPS", roof.theoreticalANETops))
             }
             print("macOS            : \(hw.osVersion)")
             print("Skydive          : \(hw.appVersion)")
@@ -3887,15 +3897,58 @@ struct SkydiveCLI {
 
         case "export":
             do {
-                let url = try SkydivePerformanceAnalyzer.exportMarkdownReport(
-                    from: logger,
-                    to: outputURL,
-                    limit: limit,
-                    since: sinceDate
-                )
-                print("Exported privacy-safe performance report: \(url.path)")
+                if asJSON {
+                    let url = try SkydivePerformanceAnalyzer.exportJSONReport(
+                        from: logger,
+                        to: outputURL,
+                        limit: limit,
+                        since: sinceDate
+                    )
+                    print("Exported privacy-safe JSON performance report: \(url.path)")
+                } else {
+                    let url = try SkydivePerformanceAnalyzer.exportMarkdownReport(
+                        from: logger,
+                        to: outputURL,
+                        limit: limit,
+                        since: sinceDate
+                    )
+                    let sidecar = url.deletingPathExtension().appendingPathExtension("json")
+                    if sidecar != url {
+                        _ = try? SkydivePerformanceAnalyzer.exportJSONReport(
+                            from: logger,
+                            to: sidecar,
+                            limit: limit,
+                            since: sinceDate
+                        )
+                    }
+                    print("Exported privacy-safe performance report: \(url.path)")
+                }
             } catch {
                 fputs("Failed to export performance report: \(error.localizedDescription)\n", stderr)
+                exit(1)
+            }
+
+        case "compare":
+            guard positional.count >= 2 else {
+                fputs("Usage: skydive perf compare <baseline.json|perf.jsonl> <target.json|perf.jsonl> [--json]\n", stderr)
+                exit(1)
+            }
+            let baseURL = URL(fileURLWithPath: (positional[0] as NSString).expandingTildeInPath)
+            let targetURL = URL(fileURLWithPath: (positional[1] as NSString).expandingTildeInPath)
+            do {
+                let baseReport = try SkydivePerformanceAnalyzer.loadReport(from: baseURL)
+                let targetReport = try SkydivePerformanceAnalyzer.loadReport(from: targetURL)
+                let comparison = SkydiveMetricsMiner.compare(baseline: baseReport, target: targetReport)
+                if asJSON {
+                    let enc = JSONEncoder()
+                    enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+                    let data = try enc.encode(comparison)
+                    print(String(decoding: data, as: UTF8.self))
+                } else {
+                    print(SkydiveMetricsMiner.renderComparisonMarkdown(comparison))
+                }
+            } catch {
+                fputs("Failed to compare performance reports: \(error.localizedDescription)\n", stderr)
                 exit(1)
             }
 
@@ -3919,7 +3972,8 @@ struct SkydiveCLI {
             print("""
             USAGE:
               skydive perf [summary] [--since <min>] [--limit <N>] [--log <path>] [--json]
-              skydive perf export [--out <path>] [--since <min>] [--limit <N>] [--log <path>]
+              skydive perf export [--json] [--out <path>] [--since <min>] [--limit <N>] [--log <path>]
+              skydive perf compare <baseline.json|perf.jsonl> <target.json|perf.jsonl> [--json]
               skydive perf tail [--limit <N>] [--since <min>] [--log <path>]
               skydive perf snapshot [--json]
               skydive perf clear [--log <path>]
@@ -3957,8 +4011,8 @@ struct SkydiveCLI {
                                               Export compact 5-modality fine-tuning datasets & MLX LoRA recipes
           logs <list|show|flag|analyze|promote>
                                               Inspect flight-recorder logs, flag bugs & promote to Benchmarks/fine-tuning
-          perf <summary|export|tail|snapshot|clear>
-                                              Analyze & export privacy-safe end-to-end performance telemetry
+          perf <summary|export|compare|tail|snapshot|clear>
+                                              Mine bandwidth/roofline telemetry, export reports & compare machines
           harness <contracts|replay|verify>   Export versioned prompt contracts, replay recorded traces offline & enforce CI gates
           gui <inspect [--ocr]|click <id>>    Inspect 3-tier macOS GUI elements (AX Tree -> ANE Vision OCR -> SoM VLM) & actuate
           version                             Print version, git commit, bundle path, and models directory

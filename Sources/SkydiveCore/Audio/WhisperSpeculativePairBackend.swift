@@ -943,6 +943,13 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
             let encTotalMs = (result.encoderCoreMs + result.crossKVMs) > 0
                 ? (result.encoderCoreMs + result.crossKVMs)
                 : (result.usedPreEncode ? result.preEncodeEncoderMs : result.encoderMs)
+            let encReadMB = result.encoderWeightsMB + result.crossKVActivationMB
+            let decReadMB = result.decoderWeightsMB + result.crossKVActivationMB
+            let encBWGBs = (encTotalMs > 0 && encReadMB > 0) ? (encReadMB / encTotalMs) : 0.0
+            let decCalls = usedSpecVerify ? max(1, verifyCalls) : max(1, genToks)
+            let decBWGBs = (decodeLoopMs > 0 && decReadMB > 0) ? ((decReadMB * Double(decCalls)) / decodeLoopMs) : 0.0
+            let audioRTFx = (sttWallMs > 0 && result.audioDurationSeconds > 0) ? (result.audioDurationSeconds / (sttWallMs / 1000.0)) : 0.0
+            let decTokS = (decodeLoopMs > 0 && genToks > 0) ? (Double(genToks) / (decodeLoopMs / 1000.0)) : 0.0
             let perfSnapshot = STTUtterancePerfSnapshot(
                 engine: "whisper_spec",
                 variant: configuration.verifier.variant.rawValue,
@@ -985,6 +992,13 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
                 vadAvgFrameMs: job.vadAvgFrameMs,
                 vadMaxFrameMs: job.vadMaxFrameMs,
                 suppressedReason: result.suppressionReason,
+                encoderWeightsMB: result.encoderWeightsMB,
+                decoderWeightsMB: result.decoderWeightsMB,
+                crossKVActivationMB: result.crossKVActivationMB,
+                effectiveEncoderBWGBs: encBWGBs.isFinite ? encBWGBs : 0.0,
+                effectiveDecoderBWGBs: decBWGBs.isFinite ? decBWGBs : 0.0,
+                audioRTFx: audioRTFx.isFinite ? audioRTFx : 0.0,
+                decodeTokensPerSecond: decTokS.isFinite ? decTokS : 0.0,
                 emittedAtUptimeSeconds: nowUptime
             )
             SkydivePerformanceLogger.shared.recordSTTUtterance(perfSnapshot)

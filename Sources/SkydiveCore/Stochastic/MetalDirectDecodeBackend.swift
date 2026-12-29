@@ -477,6 +477,8 @@ private actor PersistentMetalStdioSession {
             spawnCount += 1
             wasColdSpawn = true
             let weightsName = URL(fileURLWithPath: key.weightsPath).lastPathComponent
+            let weightBytes = ((try? FileManager.default.attributesOfItem(atPath: key.weightsPath)[.size]) as? NSNumber)?.doubleValue ?? 0
+            let totalWeightsMB = weightBytes > 0 ? (weightBytes / 1_000_000.0) : nil
             let childPID = active?.process.processIdentifier
             SkydivePerformanceLogger.shared.recordModelLoad(
                 ModelLoadPerfPayload(
@@ -484,7 +486,8 @@ private actor PersistentMetalStdioSession {
                     variant: weightsName,
                     computeUnits: key.disableANE ? "metal_only" : "metal_ane",
                     totalMs: spawnMs,
-                    wasReload: spawnCount > 1
+                    wasReload: spawnCount > 1,
+                    totalWeightsMB: totalWeightsMB
                 ),
                 pressure: .capture(childPIDs: childPID.map { [$0] } ?? [])
             )

@@ -711,14 +711,24 @@ public final class SkydiveOrchestrator {
         return SkydivePerformanceAnalyzer.renderMarkdownReport(for: report)
     }
 
-    /// Exports a privacy-safe Markdown performance report (defaulting to `~/Desktop/skydive-perf-report-<chip>-<timestamp>.md`).
+    /// Exports a privacy-safe Markdown performance report (defaulting to `~/Desktop/skydive-perf-report-<chip>-<timestamp>.md`)
+    /// plus a companion `.json` sidecar for cross-machine `skydive perf compare` diffing.
     @discardableResult
     public func exportPerformanceReport(to destinationURL: URL? = nil, limit: Int = 2000) throws -> URL {
-        try SkydivePerformanceAnalyzer.exportMarkdownReport(
+        let mdURL = try SkydivePerformanceAnalyzer.exportMarkdownReport(
             from: .shared,
             to: destinationURL,
             limit: limit
         )
+        let sidecarURL = mdURL.deletingPathExtension().appendingPathExtension("json")
+        if sidecarURL != mdURL {
+            _ = try? SkydivePerformanceAnalyzer.exportJSONReport(
+                from: .shared,
+                to: sidecarURL,
+                limit: limit
+            )
+        }
+        return mdURL
     }
 
     @discardableResult

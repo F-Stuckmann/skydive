@@ -178,6 +178,7 @@ public struct SkydivePerformanceReport: Codable, Sendable, Equatable {
     public let timeRangeStart: Date?
     public let timeRangeEnd: Date?
     public let hardware: SkydiveHardwareProfile?
+    public let hardwareRoofline: AppleSiliconRooflineSpecs?
     public let latestConfig: SessionHeaderPerfPayload?
     public let pressureSummary: PressureSummary
     public let turnSummary: TurnPerfSummary
@@ -185,6 +186,7 @@ public struct SkydivePerformanceReport: Codable, Sendable, Equatable {
     public let llmSummary: LLMPerfSummary
     public let contextSummary: ContextSummaryPerfSummary
     public let startupSummary: StartupPerfSummary
+    public let minedMetrics: MinedPerformanceMetrics
     public let findings: [PerformanceDiagnosticFinding]
 }
 
@@ -334,12 +336,25 @@ public enum SkydivePerformanceAnalyzer {
             startup: startupSummary
         )
 
+        let hardwareRoofline = hardware?.rooflineSpecs
+        let minedMetrics = SkydiveMetricsMiner.mine(
+            events: events,
+            hardware: hardware,
+            pressure: pressureSummary,
+            turn: turnSummary,
+            stt: sttSummary,
+            llm: llmSummary,
+            context: contextSummary,
+            startup: startupSummary
+        )
+
         return SkydivePerformanceReport(
             generatedAt: now,
             eventCount: events.count,
             timeRangeStart: timeStart,
             timeRangeEnd: timeEnd,
             hardware: hardware,
+            hardwareRoofline: hardwareRoofline,
             latestConfig: latestConfig,
             pressureSummary: pressureSummary,
             turnSummary: turnSummary,
@@ -347,6 +362,7 @@ public enum SkydivePerformanceAnalyzer {
             llmSummary: llmSummary,
             contextSummary: contextSummary,
             startupSummary: startupSummary,
+            minedMetrics: minedMetrics,
             findings: findings
         )
     }
@@ -635,8 +651,18 @@ public enum SkydivePerformanceAnalyzer {
             lines.append(String(format: "- **Memory:** %.1f GB unified", hw.physicalMemoryGB))
             lines.append("- **CPU:** \(hw.logicalCPUCount) logical (\(hw.performanceCoreCount)P + \(hw.efficiencyCoreCount)E)")
             if let gpu = hw.gpuName {
-                let wsStr = hw.gpuRecommendedMaxWorkingSetMB.map { " (max working set: \($0) MB)" } ?? ""
-                lines.append("- **GPU:** \(gpu)\(wsStr)")
+                let coreStr = hw.gpuCoreCount.map { " (\($0) cores)" } ?? ""
+                let wsStr = hw.gpuRecommendedMaxWorkingSetMB.map { " · max working set: \($0) MB" } ?? ""
+                lines.append("- **GPU:** \(gpu)\(coreStr)\(wsStr)")
+            } else if let cores = hw.gpuCoreCount {
+                lines.append("- **GPU Cores:** \(cores)")
+            }
+            if let roof = report.hardwareRoofline, roof.theoreticalMemoryBandwidthGBs > 0 {
+                let tflopsStr = roof.estimatedGPUFP16TFLOPS.map { String(format: " · GPU FP16 ~%.1f TFLOPS", $0) } ?? ""
+                lines.append(String(
+                    format: "- **Roofline Ceiling:** %.0f GB/s BW · %.1f TOPS ANE%@ (`%@`)",
+                    roof.theoreticalMemoryBandwidthGBs, roof.theoreticalANETops, tflopsStr, roof.specConfidence
+                ))
             }
             lines.append("- **macOS:** \(hw.osVersion)")
             lines.append("- **Skydive:** \(hw.appVersion)")
@@ -799,8 +825,165 @@ public enum SkydivePerformanceAnalyzer {
             }
         }
 
+        appendMinedMetricsMarkdown(into: &lines, mined: report.minedMetrics)
+
         lines.append("")
         return lines.joined(separator: "\n")
+    }
+
+    private static func appendMinedMetricsMarkdown(into lines: inout [String], mined: MinedPerformanceMetrics) {
+        // 1. Roofline & Bandwidth Utilization
+        let rf = mined.roofline
+        lines.append("")
+        lines.append("## Roofline & Bandwidth Utilization")
+        lines.append("- **Bottleneck Regime:** `\(rf.bottleneckRegime)`")
+        if rf.hardwareCeilingBWGBs > 0 {
+            lines.append(String(
+                format: "- **Hardware Ceiling:** %.0f GB/s BW · %.1f TOPS ANE",
+                rf.hardwareCeilingBWGBs, rf.hardwareCeilingANETops
+            ))
+        }
+        if rf.whisperEncoderBWGBs.count > 0 || rf.whisperDecoderBWGBs.count > 0 || rf.llmEffectiveBWGBs.count > 0 || rf.whisperAudioRTFx.count > 0 {
+            lines.append("")
+            lines.append("| Metric | Count | p50 | p90 | p99 | Max | % Ceiling |")
+            lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: |")
+            lines.append(roofRow("Whisper Encoder BW (GB/s)", rf.whisperEncoderBWGBs, utilPct: rf.whisperEncoderBWUtilizationPct, decimals: 1))
+            lines.append(roofRow("Whisper Encoder Eff TOPS", rf.whisperEncoderEffectiveTOPS, utilPct: rf.whisperEncoderANETOPSUtilizationPct, decimals: 2))
+            lines.append(roofRow("Whisper Decoder BW (GB/s)", rf.whisperDecoderBWGBs, utilPct: rf.whisperDecoderBWUtilizationPct, decimals: 1))
+            lines.append(roofRow("Whisper Decoder (tok/s)", rf.whisperDecoderTokensPerSec, utilPct: 0, decimals: 1))
+            lines.append(roofRow("Whisper Audio RTFx (x)", rf.whisperAudioRTFx, utilPct: 0, decimals: 2))
+            if rf.llmEffectiveBWGBs.count > 0 {
+                lines.append(roofRow("LLM Effective BW (GB/s)", rf.llmEffectiveBWGBs, utilPct: rf.llmBWUtilizationPct, decimals: 1))
+                lines.append(roofRow("LLM Decode (tok/s)", rf.llmDecodeTokensPerSec, utilPct: 0, decimals: 1))
+            }
+        }
+
+        // 2. Latency Budget Attribution
+        let attr = mined.stageAttribution
+        if !attr.items.isEmpty {
+            lines.append("")
+            lines.append("## Latency Budget Attribution")
+            lines.append(String(
+                format: "- **Dominant Stage:** `%@` (%.1f%% of %.0f ms mean post-VAD)",
+                attr.dominantStage, attr.dominantStagePct, attr.totalMeanPostVadMs
+            ))
+            lines.append("")
+            lines.append("| Stage | Mean (ms) | Share (%) |")
+            lines.append("| :--- | ---: | ---: |")
+            for item in attr.items {
+                lines.append(String(format: "| %@ | %.1f | %.1f%% |", item.stage, item.meanMs, item.sharePct))
+            }
+        }
+
+        // 3. Speculative Hangover & Pre-Encode Margin
+        let sh = mined.speculativeHangover
+        if sh.preEncodeHitCount > 0 || sh.preEncodeMissCount > 0 || sh.effectiveHangoverWorkMs.count > 0 {
+            lines.append("")
+            lines.append("## Speculative Hangover & Pre-Encode Margin")
+            lines.append(String(
+                format: "- **Margin (p50 / mean):** %.0f ms / %.0f ms · **Spill Rate:** %.0f%% (mean spill: %.0f ms)",
+                sh.p50HangoverMarginMs, sh.meanHangoverMarginMs, sh.hangoverSpillRate * 100.0, sh.meanHangoverSpillMs
+            ))
+            lines.append(String(
+                format: "- **Pre-Encode Hit vs Miss (p50):** hit %.0f ms (n=%d) vs miss %.0f ms (n=%d) · **Penalty:** %.0f ms",
+                sh.preEncodeHitP50Ms, sh.preEncodeHitCount, sh.preEncodeMissP50Ms, sh.preEncodeMissCount, sh.preEncodeMissPenaltyMs
+            ))
+            if sh.meanTokensPerVerifyCall > 0 {
+                lines.append(String(
+                    format: "- **Speculative Verify:** %.2f tok/verify · est. speedup **%.2fx**",
+                    sh.meanTokensPerVerifyCall, sh.estimatedSpecSpeedupFactor
+                ))
+            }
+        }
+
+        // 4. Stratified Performance Slices
+        func appendSliceTable(_ title: String, _ slices: [StratifiedPerfSlice]) {
+            guard !slices.isEmpty else { return }
+            let hasSecondary = slices.contains { $0.secondaryLabel != nil }
+            lines.append("")
+            lines.append("### \(title)")
+            if hasSecondary {
+                lines.append("| Slice | Count | p50 (ms) | p90 (ms) | Mean (ms) | Secondary |")
+                lines.append("| :--- | ---: | ---: | ---: | ---: | :--- |")
+                for s in slices {
+                    let sec: String
+                    if let lbl = s.secondaryLabel, let val = s.secondaryValue {
+                        sec = String(format: "%@: %.1f", lbl, val)
+                    } else {
+                        sec = "-"
+                    }
+                    lines.append(String(format: "| %@ | %d | %.0f | %.0f | %.0f | %@ |", s.label, s.count, s.p50Ms, s.p90Ms, s.meanMs, sec))
+                }
+            } else {
+                lines.append("| Slice | Count | p50 (ms) | p90 (ms) | Mean (ms) |")
+                lines.append("| :--- | ---: | ---: | ---: | ---: |")
+                for s in slices {
+                    lines.append(String(format: "| %@ | %d | %.0f | %.0f | %.0f |", s.label, s.count, s.p50Ms, s.p90Ms, s.meanMs))
+                }
+            }
+        }
+        let hasAnySlice = !mined.byEngineAndComputeMode.isEmpty || !mined.byAudioDurationBucket.isEmpty
+            || !mined.byTargetApp.isEmpty || !mined.byThermalState.isEmpty || !mined.bySwapTier.isEmpty || !mined.byPromptContext.isEmpty
+        if hasAnySlice {
+            lines.append("")
+            lines.append("## Stratified Performance Slices")
+            appendSliceTable("By Engine & Compute Mode", mined.byEngineAndComputeMode)
+            appendSliceTable("By Audio Duration", mined.byAudioDurationBucket)
+            appendSliceTable("By Prompt Context", mined.byPromptContext)
+            appendSliceTable("By Thermal State", mined.byThermalState)
+            appendSliceTable("By Swap Tier", mined.bySwapTier)
+            appendSliceTable("By Target App (Top 8)", mined.byTargetApp)
+        }
+
+        // 5. Driver Correlations
+        if !mined.correlations.isEmpty {
+            lines.append("")
+            lines.append("## Driver Correlations (Pearson r)")
+            lines.append("| Metric A | Metric B | n | r | Strength |")
+            lines.append("| :--- | :--- | ---: | ---: | :--- |")
+            for c in mined.correlations {
+                lines.append(String(format: "| %@ | %@ | %d | %+.3f | `%@` |", c.metricA, c.metricB, c.sampleCount, c.pearsonR, c.strength))
+            }
+        }
+
+        // 6. Slow Outliers
+        if !mined.slowOutliers.isEmpty {
+            lines.append("")
+            lines.append("## Top Slowest Outliers")
+            lines.append("| App | Mode | Dur (s) | Tok | Pre | Thermal | Swap (MB) | STT (ms) | FB (ms) | Enc (ms) | Dec (ms) | Cur (ms) | Act (ms) | E2E (ms) |")
+            lines.append("| :--- | :--- | ---: | ---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+            for o in mined.slowOutliers {
+                let preStr = o.preEncodeHit ? "hit" : "miss(\(o.preEncodeMissReason))"
+                lines.append(String(
+                    format: "| %@ | %@ | %.1f | %d | %@ | %@ | %.0f | %.0f | %.0f | %.0f | %.0f | %.0f | %.0f | %.0f |",
+                    o.appName, o.computeMode, o.audioDurationSec, o.generatedTokens, preStr,
+                    o.thermalState, o.swapUsedMB, o.sttWallMs, o.fallbackTotalMs, o.encoderTotalMs,
+                    o.decodeLoopMs, o.cursorInspectMs, o.actuatorMs, o.endToEndPostVadMs
+                ))
+            }
+        }
+
+        // 7. Ranked Tuning Opportunities
+        if !mined.tuningOpportunities.isEmpty {
+            lines.append("")
+            lines.append("## Ranked Tuning Opportunities (Estimated Headroom)")
+            for opp in mined.tuningOpportunities {
+                lines.append(String(
+                    format: "- **%@** (`%@`) — est. **-%.0f ms/turn** (%.0f%% affected, weighted **-%.0f ms**)",
+                    opp.title, opp.id, opp.estimatedSavingsMsPerTurn, opp.affectedTurnRatio * 100.0, opp.weightedImpactMs
+                ))
+                lines.append("  - Action: \(opp.action)")
+            }
+        }
+    }
+
+    private static func roofRow(_ label: String, _ d: LatencyDistribution, utilPct: Double, decimals: Int = 1) -> String {
+        guard d.count > 0 else {
+            return "| \(label) | 0 | - | - | - | - | - |"
+        }
+        let fmt = "%.\(decimals)f"
+        let utilStr = utilPct > 0 ? String(format: "%.1f%%", utilPct) : "-"
+        return "| \(label) | \(d.count) | \(String(format: fmt, d.p50)) | \(String(format: fmt, d.p90)) | \(String(format: fmt, d.p99)) | \(String(format: fmt, d.max)) | \(utilStr) |"
     }
 
     @discardableResult
@@ -834,6 +1017,62 @@ public enum SkydivePerformanceAnalyzer {
         )
         try Data(markdown.utf8).write(to: targetURL, options: .atomic)
         return targetURL
+    }
+
+    @discardableResult
+    public static func exportJSONReport(
+        from logger: SkydivePerformanceLogger = .shared,
+        to destinationURL: URL? = nil,
+        limit: Int = 2000,
+        since: Date? = nil
+    ) throws -> URL {
+        let events = logger.readEvents(limit: limit, since: since)
+        let report = analyze(events: events)
+        let targetURL: URL
+        if let explicit = destinationURL {
+            targetURL = explicit
+        } else {
+            let fmt = DateFormatter()
+            fmt.locale = Locale(identifier: "en_US_POSIX")
+            fmt.dateFormat = "yyyyMMdd-HHmmss"
+            let chipSlug = (report.hardware ?? SkydiveHardwareProfile.current()).sanitizedChipSlug
+            let fileName = "skydive-perf-report-\(chipSlug)-\(fmt.string(from: Date())).json"
+            targetURL = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Desktop")
+                .appendingPathComponent(fileName)
+        }
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .iso8601
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try enc.encode(report)
+        try FileManager.default.createDirectory(
+            at: targetURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try data.write(to: targetURL, options: .atomic)
+        return targetURL
+    }
+
+    /// Loads a `SkydivePerformanceReport` from either an exported `.json` report OR a raw `perf.jsonl` log file.
+    public static func loadReport(from url: URL) throws -> SkydivePerformanceReport {
+        let ext = url.pathExtension.lowercased()
+        if ext == "jsonl" {
+            let logger = SkydivePerformanceLogger(logFileURL: url, enabled: true)
+            return analyze(events: logger.readEvents(limit: 10_000))
+        }
+        let data = try Data(contentsOf: url)
+        let dec = JSONDecoder()
+        dec.dateDecodingStrategy = .iso8601
+        if let decoded = try? dec.decode(SkydivePerformanceReport.self, from: data) {
+            return decoded
+        }
+        // Fallback: try parsing as JSONL even if extension wasn't `.jsonl`
+        let logger = SkydivePerformanceLogger(logFileURL: url, enabled: true)
+        let events = logger.readEvents(limit: 10_000)
+        if !events.isEmpty {
+            return analyze(events: events)
+        }
+        return try dec.decode(SkydivePerformanceReport.self, from: data)
     }
 
     private static func distRow(_ label: String, _ d: LatencyDistribution, decimals: Int = 0) -> String {

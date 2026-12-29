@@ -746,6 +746,267 @@ final class PerformanceLoggerTests: XCTestCase {
         XCTAssertEqual(vad.lastCompletionReason, .flushed)
         XCTAssertEqual(vad.lastUtteranceHangoverMs, 0.0)
     }
+
+    // MARK: - 6. Roofline Specs, Weight Telemetry & Metrics Mining
+
+    func testAppleSiliconRooflineSpecsLookup() {
+        let m4 = SkydiveHardwareProfile(
+            chipName: "Apple M4", modelIdentifier: "Mac16,1", physicalMemoryGB: 16,
+            logicalCPUCount: 10, performanceCoreCount: 4, efficiencyCoreCount: 6,
+            osVersion: "26.0", appVersion: "v0.3.5"
+        ).rooflineSpecs
+        XCTAssertEqual(m4.theoreticalMemoryBandwidthGBs, 120.0)
+        XCTAssertEqual(m4.theoreticalANETops, 38.0)
+        XCTAssertEqual(m4.specConfidence, "family_estimate")
+
+        let m4Pro = SkydiveHardwareProfile(
+            chipName: "Apple M4 Pro", modelIdentifier: "Mac16,7", physicalMemoryGB: 24,
+            logicalCPUCount: 12, performanceCoreCount: 8, efficiencyCoreCount: 4,
+            osVersion: "26.0", appVersion: "v0.3.5"
+        ).rooflineSpecs
+        XCTAssertEqual(m4Pro.theoreticalMemoryBandwidthGBs, 273.0)
+
+        let m4Max32 = SkydiveHardwareProfile(
+            chipName: "Apple M4 Max", modelIdentifier: "Mac16,5", physicalMemoryGB: 36,
+            logicalCPUCount: 14, performanceCoreCount: 10, efficiencyCoreCount: 4,
+            gpuCoreCount: 32, osVersion: "26.0", appVersion: "v0.3.5"
+        ).rooflineSpecs
+        XCTAssertEqual(m4Max32.theoreticalMemoryBandwidthGBs, 410.0)
+        XCTAssertEqual(m4Max32.specConfidence, "exact_sku")
+
+        let m4Max40 = SkydiveHardwareProfile(
+            chipName: "Apple M4 Max", modelIdentifier: "Mac16,5", physicalMemoryGB: 64,
+            logicalCPUCount: 16, performanceCoreCount: 12, efficiencyCoreCount: 4,
+            gpuCoreCount: 40, osVersion: "26.0", appVersion: "v0.3.5"
+        ).rooflineSpecs
+        XCTAssertEqual(m4Max40.theoreticalMemoryBandwidthGBs, 546.0)
+
+        let m3Max = SkydiveHardwareProfile(
+            chipName: "Apple M3 Max", modelIdentifier: "Mac15,9", physicalMemoryGB: 64,
+            logicalCPUCount: 16, performanceCoreCount: 12, efficiencyCoreCount: 4,
+            osVersion: "26.0", appVersion: "v0.3.5"
+        ).rooflineSpecs
+        XCTAssertEqual(m3Max.theoreticalMemoryBandwidthGBs, 400.0)
+        XCTAssertEqual(m3Max.theoreticalANETops, 18.0)
+
+        let m1 = SkydiveHardwareProfile(
+            chipName: "Apple M1", modelIdentifier: "MacBookAir10,1", physicalMemoryGB: 8,
+            logicalCPUCount: 8, performanceCoreCount: 4, efficiencyCoreCount: 4,
+            osVersion: "26.0", appVersion: "v0.3.5"
+        ).rooflineSpecs
+        XCTAssertEqual(m1.theoreticalMemoryBandwidthGBs, 68.25)
+
+        let unknown = SkydiveHardwareProfile(
+            chipName: "Intel Core i9", modelIdentifier: "MacBookPro16,1", physicalMemoryGB: 16,
+            logicalCPUCount: 16, performanceCoreCount: 8, efficiencyCoreCount: 8,
+            osVersion: "26.0", appVersion: "v0.3.5"
+        ).rooflineSpecs
+        XCTAssertEqual(unknown.theoreticalMemoryBandwidthGBs, 0)
+        XCTAssertEqual(unknown.specConfidence, "unknown")
+    }
+
+    func testCoreMLWeightBytesAndLegacySnapshotDecoding() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        XCTAssertEqual(SkydivePerformanceLogger.coreMLWeightBytes(at: dir.appendingPathComponent("missing.mlmodelc")), 0)
+
+        let bundle1 = dir.appendingPathComponent("primary.mlmodelc")
+        try FileManager.default.createDirectory(at: bundle1.appendingPathComponent("weights"), withIntermediateDirectories: true)
+        try Data(repeating: 1, count: 4096).write(to: bundle1.appendingPathComponent("weights/weight.bin"))
+        XCTAssertEqual(SkydivePerformanceLogger.coreMLWeightBytes(at: bundle1), 4096)
+
+        let bundle2 = dir.appendingPathComponent("fallback.mlmodelc")
+        try FileManager.default.createDirectory(at: bundle2.appendingPathComponent("weights"), withIntermediateDirectories: true)
+        try Data(repeating: 2, count: 1000).write(to: bundle2.appendingPathComponent("weights/shard0.bin"))
+        try Data(repeating: 3, count: 500).write(to: bundle2.appendingPathComponent("weights/shard1.bin"))
+        XCTAssertEqual(SkydivePerformanceLogger.coreMLWeightBytes(at: bundle2), 1500)
+
+        // Legacy JSON missing new bandwidth/weight fields must decode cleanly with 0 defaults.
+        let legacyJSON = """
+        {"engine":"whisper_spec","variant":"whisper_large_v3_ane","computeMode":"ane","vadMode":"silero","sttWallMs":250}
+        """
+        let decoded = try JSONDecoder().decode(STTUtterancePerfSnapshot.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decoded.engine, "whisper_spec")
+        XCTAssertEqual(decoded.encoderWeightsMB, 0)
+        XCTAssertEqual(decoded.effectiveDecoderBWGBs, 0)
+        XCTAssertEqual(decoded.audioRTFx, 0)
+    }
+
+    func testPearsonCorrelationEdgeCases() {
+        XCTAssertNil(SkydiveMetricsMiner.pearsonCorrelation(xs: [1, 2, 3], ys: [1, 2, 3]))
+        XCTAssertNil(SkydiveMetricsMiner.pearsonCorrelation(xs: [5, 5, 5, 5], ys: [1, 2, 3, 4]))
+        let pos = SkydiveMetricsMiner.pearsonCorrelation(xs: [1, 2, 3, 4, 5], ys: [2, 4, 6, 8, 10])
+        XCTAssertNotNil(pos)
+        XCTAssertEqual(pos!, 1.0, accuracy: 0.0001)
+        let neg = SkydiveMetricsMiner.pearsonCorrelation(xs: [1, 2, 3, 4, 5], ys: [10, 8, 6, 4, 2])
+        XCTAssertNotNil(neg)
+        XCTAssertEqual(neg!, -1.0, accuracy: 0.0001)
+    }
+
+    func testMetricsMiningAndCrossMachineComparisonEndToEnd() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let emptyReport = SkydivePerformanceAnalyzer.analyze(events: [])
+        XCTAssertEqual(emptyReport.minedMetrics.roofline.bottleneckRegime, "insufficient_data")
+        XCTAssertTrue(emptyReport.minedMetrics.stageAttribution.items.isEmpty)
+        XCTAssertTrue(emptyReport.minedMetrics.slowOutliers.isEmpty)
+
+        // Build M4 Max baseline events
+        let baseTime = Date(timeIntervalSince1970: 1_700_000_000)
+        let maxLogger = SkydivePerformanceLogger(logFileURL: dir.appendingPathComponent("m4max.jsonl"), enabled: true)
+        maxLogger.record(SkydivePerfEvent(
+            timestamp: baseTime,
+            kind: .sessionHeader,
+            pressure: makePressure(swapMB: 0),
+            sessionHeader: SessionHeaderPerfPayload(
+                reason: "launch",
+                hardware: SkydiveHardwareProfile(
+                    chipName: "Apple M4 Max", modelIdentifier: "Mac16,5", physicalMemoryGB: 36,
+                    logicalCPUCount: 14, performanceCoreCount: 10, efficiencyCoreCount: 4,
+                    gpuCoreCount: 32, osVersion: "26.0", appVersion: "v0.3.5"
+                ),
+                sttBackend: "Whisper Spec V2", llmBackend: "Metal Direct",
+                whisperComputeMode: "gpu", lowMemoryMode: false,
+                deliveryMode: "direct_cursor_dictation", speechRefinementEnabled: false,
+                windowContextLLMEnabled: false, windowContextMaxChars: 2400,
+                vadMode: "silero_auto", audioRoute: "MacBook Pro Mic"
+            )
+        ))
+        for i in 0..<5 {
+            let dur = 1.5 + Double(i) * 1.2
+            let toks = 6 + i * 4
+            let decMs = 60.0 + Double(i) * 15.0
+            let wallMs = 110.0 + Double(i) * 20.0
+            maxLogger.record(SkydivePerfEvent(
+                timestamp: baseTime.addingTimeInterval(Double(i + 1)),
+                kind: .sttUtterance,
+                pressure: makePressure(swapMB: 0),
+                sttUtterance: STTUtterancePerfSnapshot(
+                    engine: "whisper_spec", variant: "whisper_large_v3_ane", computeMode: "gpu", vadMode: "silero",
+                    audioDurationSec: dur, hangoverDurationMs: 750, preEncodeHit: true,
+                    hangoverWaitMs: 10, hangoverPreEncodeMs: 90, hangoverDraftMs: 60,
+                    encoderTotalMs: 90, sotDetectMs: 5, prefillMs: 10, promptTokens: i % 2 == 0 ? 0 : 18,
+                    decodeLoopMs: decMs, generatedTokens: toks, verifyCalls: 2, draftTokens: toks,
+                    acceptedDraftTokens: max(1, toks - 1), acceptanceRate: 0.9, usedSpecVerify: true,
+                    msPerVerifyCall: decMs / 2.0, sttWallMs: wallMs,
+                    encoderWeightsMB: 744, decoderWeightsMB: 803, crossKVActivationMB: 245.76
+                )
+            ))
+            maxLogger.record(SkydivePerfEvent(
+                timestamp: baseTime.addingTimeInterval(Double(i + 1) + 0.1),
+                kind: .turnEndToEnd,
+                pressure: makePressure(swapMB: 0),
+                turnEndToEnd: TurnEndToEndPerfPayload(
+                    appName: i % 2 == 0 ? "Terminal" : "Xcode",
+                    deliveryMode: "direct_cursor_dictation", speechRefinementEnabled: false,
+                    injectionMethod: "pasteboard_cmd_v", wordCount: toks, charCount: toks * 5,
+                    sttEngine: "whisper_spec", sttComputeMode: "gpu", preEncodeHit: true, usedSpecVerify: true,
+                    audioDurationSec: dur, hangoverDurationMs: 750, sttWallMs: wallMs,
+                    dispatchHopMs: 2, cursorInspectMs: 6, ocrContextMs: 0, refineMs: 0, routeMs: 0.1,
+                    actuatorMs: 18, recordAndRefreshMs: 4, orchestratorTotalMs: 28,
+                    endToEndPostVadMs: wallMs + 26, perceivedTotalMs: 750 + wallMs + 26
+                )
+            ))
+        }
+
+        // Build slower M4 target events with ANE misses, fallback draft, swap
+        let m4Logger = SkydivePerformanceLogger(logFileURL: dir.appendingPathComponent("m4.jsonl"), enabled: true)
+        m4Logger.record(SkydivePerfEvent(
+            timestamp: baseTime,
+            kind: .sessionHeader,
+            pressure: makePressure(swapMB: 1800),
+            sessionHeader: SessionHeaderPerfPayload(
+                reason: "launch",
+                hardware: makeHardware(chip: "Apple M4"),
+                sttBackend: "Whisper Spec V2", llmBackend: "Metal Direct",
+                whisperComputeMode: "ane", lowMemoryMode: false,
+                deliveryMode: "direct_cursor_dictation", speechRefinementEnabled: false,
+                windowContextLLMEnabled: true, windowContextMaxChars: 2400,
+                vadMode: "silero_auto", audioRoute: "MacBook Air Mic"
+            )
+        ))
+        for i in 0..<5 {
+            let isMiss = (i >= 2)
+            let wallMs = isMiss ? 780.0 + Double(i) * 40.0 : 340.0
+            m4Logger.record(SkydivePerfEvent(
+                timestamp: baseTime.addingTimeInterval(Double(i + 1)),
+                kind: .sttUtterance,
+                pressure: makePressure(thermal: i >= 3 ? "fair" : "nominal", swapMB: i >= 2 ? 1800 : 200),
+                sttUtterance: STTUtterancePerfSnapshot(
+                    engine: "whisper_spec", variant: "whisper_large_v3_ane", computeMode: "ane", vadMode: "silero",
+                    audioDurationSec: 2.5 + Double(i), hangoverDurationMs: 750,
+                    preEncodeHit: !isMiss, preEncodeMissReason: isMiss ? "empty_result" : "none",
+                    hangoverWaitMs: isMiss ? 260 : 80, hangoverPreEncodeMs: 280, hangoverDraftMs: 390,
+                    fallbackPreEncodeMs: isMiss ? 180 : 0, fallbackDraftMs: isMiss ? 210 : 0,
+                    encoderTotalMs: 260, decodeLoopMs: 280 + Double(i) * 20.0,
+                    generatedTokens: 12 + i * 2, verifyCalls: 4, usedSpecVerify: true,
+                    msPerVerifyCall: (280 + Double(i) * 20.0) / 4.0, sttWallMs: wallMs
+                )
+            ))
+            m4Logger.record(SkydivePerfEvent(
+                timestamp: baseTime.addingTimeInterval(Double(i + 1) + 0.1),
+                kind: .turnEndToEnd,
+                pressure: makePressure(thermal: i >= 3 ? "fair" : "nominal", swapMB: i >= 2 ? 1800 : 200),
+                turnEndToEnd: TurnEndToEndPerfPayload(
+                    appName: "Antigravity",
+                    deliveryMode: "direct_cursor_dictation", speechRefinementEnabled: false,
+                    injectionMethod: "pasteboard_cmd_v", wordCount: 10, charCount: 55,
+                    sttEngine: "whisper_spec", sttComputeMode: "ane", preEncodeHit: !isMiss, usedSpecVerify: true,
+                    audioDurationSec: 2.5 + Double(i), hangoverDurationMs: 750, sttWallMs: wallMs,
+                    dispatchHopMs: 4, cursorInspectMs: 25, ocrContextMs: 0, refineMs: 0, routeMs: 0.2,
+                    actuatorMs: 30, recordAndRefreshMs: 6, orchestratorTotalMs: 62,
+                    endToEndPostVadMs: wallMs + 59, perceivedTotalMs: 750 + wallMs + 59
+                )
+            ))
+        }
+
+        // Export M4 Max as JSON, load M4 from JSONL directly, and compare!
+        let maxJSON = try SkydivePerformanceAnalyzer.exportJSONReport(from: maxLogger, to: dir.appendingPathComponent("m4max.json"))
+        let baseReport = try SkydivePerformanceAnalyzer.loadReport(from: maxJSON)
+        let targetReport = try SkydivePerformanceAnalyzer.loadReport(from: dir.appendingPathComponent("m4.jsonl"))
+
+        // Verify mined metrics on M4 Max
+        XCTAssertGreaterThan(baseReport.minedMetrics.roofline.whisperEncoderBWGBs.p50, 0)
+        XCTAssertGreaterThan(baseReport.minedMetrics.roofline.whisperDecoderBWGBs.p50, 0)
+        XCTAssertGreaterThan(baseReport.minedMetrics.roofline.whisperAudioRTFx.p50, 1.0)
+        XCTAssertFalse(baseReport.minedMetrics.stageAttribution.items.isEmpty)
+        XCTAssertEqual(baseReport.minedMetrics.slowOutliers.count, 5)
+        XCTAssertEqual(baseReport.minedMetrics.byPromptContext.count, 2)
+        XCTAssertTrue(baseReport.minedMetrics.correlations.contains { $0.metricA == "sttWallMs" && $0.metricB == "generatedTokens" && $0.pearsonR > 0.9 })
+
+        // Verify mined metrics on M4 (including canonical weight fallback when event weights == 0)
+        XCTAssertGreaterThan(targetReport.minedMetrics.roofline.whisperEncoderBWGBs.p50, 0)
+        XCTAssertGreaterThan(targetReport.minedMetrics.speculativeHangover.hangoverSpillRate, 0.5)
+        XCTAssertGreaterThan(targetReport.minedMetrics.speculativeHangover.preEncodeMissPenaltyMs, 100)
+        XCTAssertFalse(targetReport.minedMetrics.tuningOpportunities.isEmpty)
+        XCTAssertEqual(targetReport.minedMetrics.tuningOpportunities.first?.weightedImpactMs ?? 0, targetReport.minedMetrics.tuningOpportunities.map(\.weightedImpactMs).max() ?? 0, accuracy: 0.01)
+
+        // Verify rendered Markdown includes all mined sections
+        let md = SkydivePerformanceAnalyzer.renderMarkdownReport(for: targetReport)
+        XCTAssertTrue(md.contains("## Roofline & Bandwidth Utilization"))
+        XCTAssertTrue(md.contains("## Latency Budget Attribution"))
+        XCTAssertTrue(md.contains("## Speculative Hangover & Pre-Encode Margin"))
+        XCTAssertTrue(md.contains("## Stratified Performance Slices"))
+        XCTAssertTrue(md.contains("## Driver Correlations (Pearson r)"))
+        XCTAssertTrue(md.contains("## Top Slowest Outliers"))
+        XCTAssertTrue(md.contains("## Ranked Tuning Opportunities"))
+
+        // Verify cross-machine comparison
+        let cmp = SkydiveMetricsMiner.compare(baseline: baseReport, target: targetReport)
+        XCTAssertEqual(cmp.baselineChip, "Apple M4 Max")
+        XCTAssertEqual(cmp.targetChip, "Apple M4")
+        let e2eRow = try XCTUnwrap(cmp.latencyRows.first { $0.metric.contains("Post-VAD E2E") })
+        XCTAssertGreaterThan(e2eRow.ratio, 3.0)
+        let bwRow = try XCTUnwrap(cmp.hardwareRows.first { $0.metric == "Memory BW Ceiling" })
+        XCTAssertEqual(bwRow.baselineValue, 410.0)
+        XCTAssertEqual(bwRow.targetValue, 120.0)
+        let cmpMD = SkydiveMetricsMiner.renderComparisonMarkdown(cmp)
+        XCTAssertTrue(cmpMD.contains("# Skydive Performance Comparison"))
+        XCTAssertTrue(cmpMD.contains("Apple M4 Max"))
+        XCTAssertTrue(cmpMD.contains("Apple M4"))
+    }
 }
 
 // MARK: - Test Doubles

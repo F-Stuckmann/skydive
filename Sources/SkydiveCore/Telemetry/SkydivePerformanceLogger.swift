@@ -1,10 +1,43 @@
 import Darwin
 import Foundation
+import IOKit
 #if canImport(Metal)
 import Metal
 #endif
 
-// MARK: - Hardware Profile & System Pressure Snapshots
+// MARK: - Hardware Profile, Roofline Specs & System Pressure Snapshots
+
+/// Theoretical Apple Silicon roofline specifications used to compute achieved bandwidth & TOPS utilization.
+public struct AppleSiliconRooflineSpecs: Codable, Sendable, Equatable {
+    public let theoreticalMemoryBandwidthGBs: Double
+    public let theoreticalANETops: Double
+    public let estimatedGPUCoreCount: Int?
+    public let estimatedGPUFP16TFLOPS: Double?
+    /// `"exact_sku"`, `"family_estimate"`, or `"unknown"`.
+    public let specConfidence: String
+
+    public init(
+        theoreticalMemoryBandwidthGBs: Double,
+        theoreticalANETops: Double,
+        estimatedGPUCoreCount: Int? = nil,
+        estimatedGPUFP16TFLOPS: Double? = nil,
+        specConfidence: String
+    ) {
+        self.theoreticalMemoryBandwidthGBs = theoreticalMemoryBandwidthGBs
+        self.theoreticalANETops = theoreticalANETops
+        self.estimatedGPUCoreCount = estimatedGPUCoreCount
+        self.estimatedGPUFP16TFLOPS = estimatedGPUFP16TFLOPS
+        self.specConfidence = specConfidence
+    }
+
+    public static let unknown = AppleSiliconRooflineSpecs(
+        theoreticalMemoryBandwidthGBs: 0,
+        theoreticalANETops: 0,
+        estimatedGPUCoreCount: nil,
+        estimatedGPUFP16TFLOPS: nil,
+        specConfidence: "unknown"
+    )
+}
 
 /// Static hardware & build profile attached to session headers for cross-machine comparisons (e.g. M4 vs M4 Max).
 public struct SkydiveHardwareProfile: Codable, Sendable, Equatable {
@@ -15,6 +48,7 @@ public struct SkydiveHardwareProfile: Codable, Sendable, Equatable {
     public let performanceCoreCount: Int
     public let efficiencyCoreCount: Int
     public let gpuName: String?
+    public let gpuCoreCount: Int?
     public let gpuRecommendedMaxWorkingSetMB: Int?
     public let osVersion: String
     public let appVersion: String
@@ -27,6 +61,7 @@ public struct SkydiveHardwareProfile: Codable, Sendable, Equatable {
         performanceCoreCount: Int,
         efficiencyCoreCount: Int,
         gpuName: String? = nil,
+        gpuCoreCount: Int? = nil,
         gpuRecommendedMaxWorkingSetMB: Int? = nil,
         osVersion: String,
         appVersion: String
@@ -38,9 +73,91 @@ public struct SkydiveHardwareProfile: Codable, Sendable, Equatable {
         self.performanceCoreCount = performanceCoreCount
         self.efficiencyCoreCount = efficiencyCoreCount
         self.gpuName = gpuName
+        self.gpuCoreCount = gpuCoreCount
         self.gpuRecommendedMaxWorkingSetMB = gpuRecommendedMaxWorkingSetMB
         self.osVersion = osVersion
         self.appVersion = appVersion
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.chipName = try c.decode(String.self, forKey: .chipName)
+        self.modelIdentifier = try c.decode(String.self, forKey: .modelIdentifier)
+        self.physicalMemoryGB = try c.decode(Double.self, forKey: .physicalMemoryGB)
+        self.logicalCPUCount = try c.decode(Int.self, forKey: .logicalCPUCount)
+        self.performanceCoreCount = try c.decode(Int.self, forKey: .performanceCoreCount)
+        self.efficiencyCoreCount = try c.decode(Int.self, forKey: .efficiencyCoreCount)
+        self.gpuName = try c.decodeIfPresent(String.self, forKey: .gpuName)
+        self.gpuCoreCount = try c.decodeIfPresent(Int.self, forKey: .gpuCoreCount)
+        self.gpuRecommendedMaxWorkingSetMB = try c.decodeIfPresent(Int.self, forKey: .gpuRecommendedMaxWorkingSetMB)
+        self.osVersion = try c.decode(String.self, forKey: .osVersion)
+        self.appVersion = try c.decode(String.self, forKey: .appVersion)
+    }
+
+    public var rooflineSpecs: AppleSiliconRooflineSpecs {
+        let lower = chipName.lowercased()
+        let isExactCores = (gpuCoreCount != nil)
+
+        func makeSpecs(bw: Double, ane: Double, defaultCores: Int, tflopsPerCore: Double) -> AppleSiliconRooflineSpecs {
+            let cores = gpuCoreCount ?? defaultCores
+            let tflops = ((Double(cores) * tflopsPerCore) * 10.0).rounded() / 10.0
+            return AppleSiliconRooflineSpecs(
+                theoreticalMemoryBandwidthGBs: bw,
+                theoreticalANETops: ane,
+                estimatedGPUCoreCount: cores,
+                estimatedGPUFP16TFLOPS: tflops,
+                specConfidence: isExactCores ? "exact_sku" : "family_estimate"
+            )
+        }
+
+        // M5 family (45 TOPS ANE)
+        if lower.contains("m5") {
+            if lower.contains("ultra") { return makeSpecs(bw: 1092.0, ane: 90.0, defaultCores: 80, tflopsPerCore: 0.50) }
+            if lower.contains("max") { return makeSpecs(bw: 546.0, ane: 45.0, defaultCores: 40, tflopsPerCore: 0.50) }
+            if lower.contains("pro") { return makeSpecs(bw: 300.0, ane: 45.0, defaultCores: 20, tflopsPerCore: 0.50) }
+            return makeSpecs(bw: 153.0, ane: 45.0, defaultCores: 10, tflopsPerCore: 0.50)
+        }
+        // M4 family (38 TOPS ANE)
+        if lower.contains("m4") {
+            if lower.contains("ultra") { return makeSpecs(bw: 819.0, ane: 76.0, defaultCores: 64, tflopsPerCore: 0.46) }
+            if lower.contains("max") {
+                let isLowerBin = gpuCoreCount.map { $0 <= 32 } ?? (physicalMemoryGB <= 40.0 || performanceCoreCount <= 10)
+                if isLowerBin {
+                    return makeSpecs(bw: 410.0, ane: 38.0, defaultCores: 32, tflopsPerCore: 0.46)
+                }
+                return makeSpecs(bw: 546.0, ane: 38.0, defaultCores: 40, tflopsPerCore: 0.46)
+            }
+            if lower.contains("pro") { return makeSpecs(bw: 273.0, ane: 38.0, defaultCores: 16, tflopsPerCore: 0.46) }
+            return makeSpecs(bw: 120.0, ane: 38.0, defaultCores: 10, tflopsPerCore: 0.46)
+        }
+        // M3 family (18 TOPS ANE; Ultra 36 TOPS)
+        if lower.contains("m3") {
+            if lower.contains("ultra") { return makeSpecs(bw: 800.0, ane: 36.0, defaultCores: 60, tflopsPerCore: 0.36) }
+            if lower.contains("max") {
+                let isLowerBin = gpuCoreCount.map { $0 <= 30 } ?? (physicalMemoryGB <= 40.0 || performanceCoreCount <= 10)
+                if isLowerBin {
+                    return makeSpecs(bw: 300.0, ane: 18.0, defaultCores: 30, tflopsPerCore: 0.36)
+                }
+                return makeSpecs(bw: 400.0, ane: 18.0, defaultCores: 40, tflopsPerCore: 0.36)
+            }
+            if lower.contains("pro") { return makeSpecs(bw: 150.0, ane: 18.0, defaultCores: 14, tflopsPerCore: 0.36) }
+            return makeSpecs(bw: 100.0, ane: 18.0, defaultCores: 10, tflopsPerCore: 0.36)
+        }
+        // M2 family (15.8 TOPS ANE; Ultra 31.6 TOPS)
+        if lower.contains("m2") {
+            if lower.contains("ultra") { return makeSpecs(bw: 800.0, ane: 31.6, defaultCores: 60, tflopsPerCore: 0.35) }
+            if lower.contains("max") { return makeSpecs(bw: 400.0, ane: 15.8, defaultCores: 30, tflopsPerCore: 0.35) }
+            if lower.contains("pro") { return makeSpecs(bw: 200.0, ane: 15.8, defaultCores: 16, tflopsPerCore: 0.35) }
+            return makeSpecs(bw: 100.0, ane: 15.8, defaultCores: 10, tflopsPerCore: 0.35)
+        }
+        // M1 family (11 TOPS ANE; Ultra 22 TOPS)
+        if lower.contains("m1") {
+            if lower.contains("ultra") { return makeSpecs(bw: 800.0, ane: 22.0, defaultCores: 48, tflopsPerCore: 0.32) }
+            if lower.contains("max") { return makeSpecs(bw: 400.0, ane: 11.0, defaultCores: 24, tflopsPerCore: 0.32) }
+            if lower.contains("pro") { return makeSpecs(bw: 200.0, ane: 11.0, defaultCores: 14, tflopsPerCore: 0.32) }
+            return makeSpecs(bw: 68.25, ane: 11.0, defaultCores: 8, tflopsPerCore: 0.32)
+        }
+        return .unknown
     }
 
     private static let cachedLock = NSLock()
@@ -62,6 +179,7 @@ public struct SkydiveHardwareProfile: Codable, Sendable, Equatable {
         let eCores = sysctlInt("hw.perflevel1.physicalcpu") ?? 0
         let osVersion = ProcessInfo.processInfo.operatingSystemVersionString
         let appVersion = SkydiveBuildInfo.current().displayVersionWithCommit
+        let gpuCores = queryAGXGPUCoreCount()
 
         var gpuName: String?
         var gpuMaxWS: Int?
@@ -83,12 +201,34 @@ public struct SkydiveHardwareProfile: Codable, Sendable, Equatable {
             performanceCoreCount: pCores,
             efficiencyCoreCount: eCores,
             gpuName: gpuName,
+            gpuCoreCount: gpuCores,
             gpuRecommendedMaxWorkingSetMB: gpuMaxWS,
             osVersion: osVersion,
             appVersion: appVersion
         )
         cachedProfile = profile
         return profile
+    }
+
+    private static func queryAGXGPUCoreCount() -> Int? {
+        guard let matching = IOServiceMatching("AGXAccelerator") else { return nil }
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, matching)
+        guard service != IO_OBJECT_NULL else { return nil }
+        defer { IOObjectRelease(service) }
+        guard let cfProp = IORegistryEntryCreateCFProperty(
+            service,
+            "gpu-core-count" as CFString,
+            kCFAllocatorDefault,
+            0
+        ) else {
+            return nil
+        }
+        let value = cfProp.takeRetainedValue()
+        if let num = value as? NSNumber {
+            let count = num.intValue
+            return count > 0 ? count : nil
+        }
+        return nil
     }
 
     /// Short filename-safe chip slug (e.g. `apple-m4-max`).
@@ -305,6 +445,11 @@ public struct ModelLoadPerfPayload: Codable, Sendable, Equatable {
     public let tokenizerLoadMs: Double?
     public let totalMs: Double
     public let wasReload: Bool
+    public let encoderWeightsMB: Double?
+    public let crossKVWeightsMB: Double?
+    public let decoderWeightsMB: Double?
+    public let crossKVActivationMB: Double?
+    public let totalWeightsMB: Double?
 
     public init(
         component: String,
@@ -321,7 +466,12 @@ public struct ModelLoadPerfPayload: Codable, Sendable, Equatable {
         verifyLoadMs: Double? = nil,
         tokenizerLoadMs: Double? = nil,
         totalMs: Double,
-        wasReload: Bool
+        wasReload: Bool,
+        encoderWeightsMB: Double? = nil,
+        crossKVWeightsMB: Double? = nil,
+        decoderWeightsMB: Double? = nil,
+        crossKVActivationMB: Double? = nil,
+        totalWeightsMB: Double? = nil
     ) {
         self.component = component
         self.variant = variant
@@ -338,6 +488,11 @@ public struct ModelLoadPerfPayload: Codable, Sendable, Equatable {
         self.tokenizerLoadMs = tokenizerLoadMs
         self.totalMs = totalMs
         self.wasReload = wasReload
+        self.encoderWeightsMB = encoderWeightsMB
+        self.crossKVWeightsMB = crossKVWeightsMB
+        self.decoderWeightsMB = decoderWeightsMB
+        self.crossKVActivationMB = crossKVActivationMB
+        self.totalWeightsMB = totalWeightsMB
     }
 }
 
@@ -411,6 +566,13 @@ public struct STTUtterancePerfSnapshot: Codable, Sendable, Equatable {
     public let vadAvgFrameMs: Double
     public let vadMaxFrameMs: Double
     public let suppressedReason: String?
+    public let encoderWeightsMB: Double
+    public let decoderWeightsMB: Double
+    public let crossKVActivationMB: Double
+    public let effectiveEncoderBWGBs: Double
+    public let effectiveDecoderBWGBs: Double
+    public let audioRTFx: Double
+    public let decodeTokensPerSecond: Double
 
     /// Transient monotonic timestamp (`CFAbsoluteTimeGetCurrent()`) used in-process to compute `dispatchHopMs`.
     /// Excluded from JSONL encoding.
@@ -430,6 +592,9 @@ public struct STTUtterancePerfSnapshot: Codable, Sendable, Equatable {
         case sttWallMs, sttPostSpeechEstimateMs
         case vadFramesScored, vadAvgFrameMs, vadMaxFrameMs
         case suppressedReason
+        case encoderWeightsMB, decoderWeightsMB, crossKVActivationMB
+        case effectiveEncoderBWGBs, effectiveDecoderBWGBs
+        case audioRTFx, decodeTokensPerSecond
     }
 
     public init(
@@ -474,6 +639,13 @@ public struct STTUtterancePerfSnapshot: Codable, Sendable, Equatable {
         vadAvgFrameMs: Double = 0,
         vadMaxFrameMs: Double = 0,
         suppressedReason: String? = nil,
+        encoderWeightsMB: Double = 0,
+        decoderWeightsMB: Double = 0,
+        crossKVActivationMB: Double = 0,
+        effectiveEncoderBWGBs: Double = 0,
+        effectiveDecoderBWGBs: Double = 0,
+        audioRTFx: Double = 0,
+        decodeTokensPerSecond: Double = 0,
         emittedAtUptimeSeconds: Double? = nil
     ) {
         self.engine = engine
@@ -517,7 +689,67 @@ public struct STTUtterancePerfSnapshot: Codable, Sendable, Equatable {
         self.vadAvgFrameMs = vadAvgFrameMs
         self.vadMaxFrameMs = vadMaxFrameMs
         self.suppressedReason = suppressedReason
+        self.encoderWeightsMB = encoderWeightsMB
+        self.decoderWeightsMB = decoderWeightsMB
+        self.crossKVActivationMB = crossKVActivationMB
+        self.effectiveEncoderBWGBs = effectiveEncoderBWGBs
+        self.effectiveDecoderBWGBs = effectiveDecoderBWGBs
+        self.audioRTFx = audioRTFx
+        self.decodeTokensPerSecond = decodeTokensPerSecond
         self.emittedAtUptimeSeconds = emittedAtUptimeSeconds
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.engine = try c.decode(String.self, forKey: .engine)
+        self.variant = try c.decode(String.self, forKey: .variant)
+        self.computeMode = try c.decode(String.self, forKey: .computeMode)
+        self.vadMode = try c.decode(String.self, forKey: .vadMode)
+        self.completionReason = try c.decodeIfPresent(String.self, forKey: .completionReason) ?? "unknown"
+        self.audioDurationSec = try c.decodeIfPresent(Double.self, forKey: .audioDurationSec) ?? 0
+        self.hangoverDurationMs = try c.decodeIfPresent(Double.self, forKey: .hangoverDurationMs) ?? 0
+        self.queueWaitMs = try c.decodeIfPresent(Double.self, forKey: .queueWaitMs) ?? 0
+        self.preEncodeHit = try c.decodeIfPresent(Bool.self, forKey: .preEncodeHit) ?? false
+        self.preEncodeMissReason = try c.decodeIfPresent(String.self, forKey: .preEncodeMissReason) ?? "none"
+        self.hangoverWaitMs = try c.decodeIfPresent(Double.self, forKey: .hangoverWaitMs) ?? 0
+        self.hangoverPreEncodeMs = try c.decodeIfPresent(Double.self, forKey: .hangoverPreEncodeMs) ?? 0
+        self.hangoverDraftMs = try c.decodeIfPresent(Double.self, forKey: .hangoverDraftMs) ?? 0
+        self.fallbackPreEncodeMs = try c.decodeIfPresent(Double.self, forKey: .fallbackPreEncodeMs) ?? 0
+        self.fallbackDraftMs = try c.decodeIfPresent(Double.self, forKey: .fallbackDraftMs) ?? 0
+        self.normalizeMs = try c.decodeIfPresent(Double.self, forKey: .normalizeMs) ?? 0
+        self.melMs = try c.decodeIfPresent(Double.self, forKey: .melMs) ?? 0
+        self.encoderCoreMs = try c.decodeIfPresent(Double.self, forKey: .encoderCoreMs) ?? 0
+        self.crossKVMs = try c.decodeIfPresent(Double.self, forKey: .crossKVMs) ?? 0
+        self.encoderTotalMs = try c.decodeIfPresent(Double.self, forKey: .encoderTotalMs) ?? 0
+        self.sotDetectMs = try c.decodeIfPresent(Double.self, forKey: .sotDetectMs) ?? 0
+        self.prefillMs = try c.decodeIfPresent(Double.self, forKey: .prefillMs) ?? 0
+        self.prefillChunks = try c.decodeIfPresent(Int.self, forKey: .prefillChunks) ?? 0
+        self.promptTokens = try c.decodeIfPresent(Int.self, forKey: .promptTokens) ?? 0
+        self.decodeLoopMs = try c.decodeIfPresent(Double.self, forKey: .decodeLoopMs) ?? 0
+        self.echoGuardRedecodeMs = try c.decodeIfPresent(Double.self, forKey: .echoGuardRedecodeMs) ?? 0
+        self.generatedTokens = try c.decodeIfPresent(Int.self, forKey: .generatedTokens) ?? 0
+        self.verifyCalls = try c.decodeIfPresent(Int.self, forKey: .verifyCalls) ?? 0
+        self.draftTokens = try c.decodeIfPresent(Int.self, forKey: .draftTokens) ?? 0
+        self.acceptedDraftTokens = try c.decodeIfPresent(Int.self, forKey: .acceptedDraftTokens) ?? 0
+        self.acceptanceRate = try c.decodeIfPresent(Double.self, forKey: .acceptanceRate) ?? 0
+        self.usedSpecVerify = try c.decodeIfPresent(Bool.self, forKey: .usedSpecVerify) ?? false
+        self.usedBeamRescore = try c.decodeIfPresent(Bool.self, forKey: .usedBeamRescore) ?? false
+        self.msPerToken = try c.decodeIfPresent(Double.self, forKey: .msPerToken) ?? 0
+        self.msPerVerifyCall = try c.decodeIfPresent(Double.self, forKey: .msPerVerifyCall) ?? 0
+        self.sttWallMs = try c.decodeIfPresent(Double.self, forKey: .sttWallMs) ?? 0
+        self.sttPostSpeechEstimateMs = try c.decodeIfPresent(Double.self, forKey: .sttPostSpeechEstimateMs) ?? 0
+        self.vadFramesScored = try c.decodeIfPresent(Int.self, forKey: .vadFramesScored) ?? 0
+        self.vadAvgFrameMs = try c.decodeIfPresent(Double.self, forKey: .vadAvgFrameMs) ?? 0
+        self.vadMaxFrameMs = try c.decodeIfPresent(Double.self, forKey: .vadMaxFrameMs) ?? 0
+        self.suppressedReason = try c.decodeIfPresent(String.self, forKey: .suppressedReason)
+        self.encoderWeightsMB = try c.decodeIfPresent(Double.self, forKey: .encoderWeightsMB) ?? 0
+        self.decoderWeightsMB = try c.decodeIfPresent(Double.self, forKey: .decoderWeightsMB) ?? 0
+        self.crossKVActivationMB = try c.decodeIfPresent(Double.self, forKey: .crossKVActivationMB) ?? 0
+        self.effectiveEncoderBWGBs = try c.decodeIfPresent(Double.self, forKey: .effectiveEncoderBWGBs) ?? 0
+        self.effectiveDecoderBWGBs = try c.decodeIfPresent(Double.self, forKey: .effectiveDecoderBWGBs) ?? 0
+        self.audioRTFx = try c.decodeIfPresent(Double.self, forKey: .audioRTFx) ?? 0
+        self.decodeTokensPerSecond = try c.decodeIfPresent(Double.self, forKey: .decodeTokensPerSecond) ?? 0
+        self.emittedAtUptimeSeconds = nil
     }
 }
 
@@ -758,6 +990,37 @@ public final class SkydivePerformanceLogger: @unchecked Sendable {
     public static let shared = SkydivePerformanceLogger()
 
     public static let defaultMaxFileBytes: Int = 5 * 1024 * 1024 // 5 MiB (<= 10 MiB with .1 backup)
+
+    /// Returns total CoreML weight bytes for a `.mlmodelc` bundle (prefers `weights/weight.bin`, else sums regular files).
+    public static func coreMLWeightBytes(at bundleURL: URL) -> UInt64 {
+        let fm = FileManager.default
+        let primary = bundleURL.appendingPathComponent("weights/weight.bin")
+        if let attrs = try? fm.attributesOfItem(atPath: primary.path),
+           let size = attrs[.size] as? NSNumber
+        {
+            return size.uint64Value
+        }
+        let weightsDir = bundleURL.appendingPathComponent("weights")
+        let scanRoot = fm.fileExists(atPath: weightsDir.path) ? weightsDir : bundleURL
+        guard let enumerator = fm.enumerator(
+            at: scanRoot,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return 0
+        }
+        var total: UInt64 = 0
+        for case let fileURL as URL in enumerator {
+            guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  values.isRegularFile == true,
+                  let size = values.fileSize, size > 0
+            else {
+                continue
+            }
+            total &+= UInt64(size)
+        }
+        return total
+    }
 
     private let lock = NSLock()
     private var logFileURL: URL
