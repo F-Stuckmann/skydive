@@ -1,0 +1,50 @@
+name: Build Nightly macOS Bundle
+
+on:
+  push:
+    branches:
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-nightly:
+    runs-on: macos-26
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run unit test suite
+        run: swift test
+
+      - name: Build macOS nightly bundle
+        env:
+          APPLE_CODESIGN_IDENTITY: ${{ secrets.APPLE_CODESIGN_IDENTITY }}
+        run: |
+          SIGN_ID="adhoc"
+          if [[ -n "${APPLE_CODESIGN_IDENTITY}" ]]; then
+            SIGN_ID="${APPLE_CODESIGN_IDENTITY}"
+          fi
+          ./scripts/build_release_bundle.sh \
+            --nightly \
+            --sign-identity "${SIGN_ID}" \
+            --github-repo "${{ github.repository }}"
+
+      - name: Verify checksums
+        working-directory: dist/release/nightly
+        run: shasum -a 256 -c SHA256SUMS.txt
+
+      - name: Publish Nightly prerelease
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: nightly
+          name: Skydive Head (Nightly)
+          prerelease: true
+          make_latest: false
+          generate_release_notes: false
+          files: |
+            dist/release/nightly/Skydive-nightly-macos-arm64.zip
+            dist/release/nightly/SHA256SUMS.txt
+            dist/release/nightly/nightly.json

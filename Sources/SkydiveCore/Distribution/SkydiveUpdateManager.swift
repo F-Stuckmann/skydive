@@ -126,6 +126,266 @@ public struct SemanticVersion: Comparable, Codable, Sendable, Equatable, CustomS
     }
 }
 
+/// Update channel selectable from the Menu Bar, CLI, or `SKYDIVE_UPDATE_CHANNEL`.
+public enum UpdateChannel: String, Codable, Sendable, Equatable, CaseIterable, Identifiable {
+    case releases
+    case head
+
+    public static let defaultsKey = "com.skydive.macos.updateChannel"
+    public static let envKey = "SKYDIVE_UPDATE_CHANNEL"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .releases: return "Releases"
+        case .head: return "Head (Nightly)"
+        }
+    }
+
+    public static func parse(_ raw: String) -> UpdateChannel? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "releases", "release", "stable":
+            return .releases
+        case "head", "nightly", "git", "main", "master":
+            return .head
+        default:
+            return nil
+        }
+    }
+
+    public static func loadPersisted(defaults: UserDefaults = .standard) -> UpdateChannel {
+        guard let raw = defaults.string(forKey: defaultsKey),
+              let parsed = parse(raw)
+        else {
+            return .releases
+        }
+        return parsed
+    }
+
+    public static func persist(_ channel: UpdateChannel, defaults: UserDefaults = .standard) {
+        defaults.set(channel.rawValue, forKey: defaultsKey)
+    }
+
+    public static func resolveCurrent(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        defaults: UserDefaults = .standard
+    ) -> UpdateChannel {
+        if let envRaw = environment[envKey], let parsed = parse(envRaw) {
+            return parsed
+        }
+        return loadPersisted(defaults: defaults)
+    }
+}
+
+/// Backwards-compatible CLI alias mapping onto `UpdateChannel`.
+public enum UpdateSourcePreference: String, Codable, Sendable, Equatable {
+    case auto
+    case release
+    case git
+
+    public func resolvedChannel(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        defaults: UserDefaults = .standard
+    ) -> UpdateChannel {
+        switch self {
+        case .auto: return UpdateChannel.resolveCurrent(environment: environment, defaults: defaults)
+        case .release: return .releases
+        case .git: return .head
+        }
+    }
+}
+
+/// Commit metadata resolved from GitHub's public Atom feed or API fallback.
+public struct GitCommitInfo: Codable, Sendable, Equatable {
+    public let sha: String
+    public let shortSHA: String
+    public let message: String?
+    public let date: String?
+
+    public init(sha: String, shortSHA: String? = nil, message: String? = nil, date: String? = nil) {
+        let trimmed = sha.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.sha = trimmed
+        if let shortSHA, !shortSHA.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            self.shortSHA = shortSHA.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        } else {
+            self.shortSHA = String(trimmed.prefix(7))
+        }
+        self.message = message
+        self.date = date
+    }
+}
+
+/// Manifest published alongside the `nightly` GitHub prerelease asset (`nightly.json`).
+public struct NightlyReleaseManifest: Codable, Sendable, Equatable {
+    public let tag: String
+    public let version: String
+    public let commit: String
+    public let fullCommit: String?
+    public let publishedAt: String?
+    public let assetName: String
+    public let sha256: String?
+
+    public init(
+        tag: String,
+        version: String,
+        commit: String,
+        fullCommit: String? = nil,
+        publishedAt: String? = nil,
+        assetName: String,
+        sha256: String? = nil
+    ) {
+        self.tag = tag
+        self.version = version
+        self.commit = commit
+        self.fullCommit = fullCommit
+        self.publishedAt = publishedAt
+        self.assetName = assetName
+        self.sha256 = sha256
+    }
+}
+
+/// Safe commit SHA normalization and prefix comparison helper.
+public enum GitCommitMatcher {
+    public static func normalize(_ commit: String?) -> String? {
+        guard let raw = commit?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !raw.isEmpty,
+              raw != "unknown",
+              raw.count >= 7,
+              raw.count <= 40,
+              raw.allSatisfy({ $0.isASCII && $0.isHexDigit })
+        else {
+            return nil
+        }
+        return raw
+    }
+
+    public static func matches(_ lhs: String?, _ rhs: String?) -> Bool {
+        guard let a = normalize(lhs), let b = normalize(rhs) else { return false }
+        return a.hasPrefix(b) || b.hasPrefix(a)
+    }
+}
+
+/// Pure, zero-auth parsers for public GitHub HTTPS endpoints.
+public enum GitHubPublicParsers {
+    public static func validateRepositorySlug(_ slug: String) throws {
+        let trimmed = slug.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = trimmed.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2 else {
+            throw SkydiveUpdateError.invalidRepositorySlug(slug)
+        }
+        let validSegment: (Substring) -> Bool = { seg in
+            guard !seg.isEmpty, seg != ".", seg != "..", !seg.contains("..") else { return false }
+            return seg.allSatisfy { ch in
+                ch.isASCII && (ch.isLetter || ch.isNumber || ch == "_" || ch == "." || ch == "-")
+            }
+        }
+        guard validSegment(parts[0]), validSegment(parts[1]) else {
+            throw SkydiveUpdateError.invalidRepositorySlug(slug)
+        }
+    }
+
+    /// Extracts percent-decoded `<tag>` from a redirect URL pointing to `/releases/tag/<tag>`.
+    /// Returns `nil` when redirected to `/releases` (no published releases yet) or an unrecognized path.
+    public static func parseReleaseTag(fromRedirectURL url: URL) -> String? {
+        let path = url.path
+        let marker = "/releases/tag/"
+        guard let range = path.range(of: marker) else { return nil }
+        var remainder = String(path[range.upperBound...])
+        if let slashIdx = remainder.firstIndex(of: "/") {
+            remainder = String(remainder[..<slashIdx])
+        }
+        let decoded = remainder.removingPercentEncoding ?? remainder
+        let trimmed = decoded.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// Parses the most recent commit from GitHub's public `commits.atom` feed.
+    public static func parseLatestCommit(fromAtomFeed xml: String) -> GitCommitInfo? {
+        guard let entryStart = xml.range(of: "<entry"),
+              let entryTagClose = xml.range(of: ">", range: entryStart.upperBound..<xml.endIndex),
+              let entryEnd = xml.range(of: "</entry>", range: entryTagClose.upperBound..<xml.endIndex)
+        else {
+            return nil
+        }
+        let entry = String(xml[entryTagClose.upperBound..<entryEnd.lowerBound])
+
+        let sha = extractCommitSHA(fromAtomEntry: entry)
+        guard let validSHA = sha else { return nil }
+
+        let title = extractXMLTag("title", in: entry).map(unescapeXMLEntities)
+        let updated = extractXMLTag("updated", in: entry)
+        return GitCommitInfo(sha: validSHA, shortSHA: String(validSHA.prefix(7)), message: title, date: updated)
+    }
+
+    /// Selects the preferred macOS Apple Silicon (or universal) `.zip` release bundle filename.
+    public static func selectPreferredMacOSZipName(from filenames: [String]) -> String? {
+        let zips = filenames.filter { name in
+            let lower = name.lowercased()
+            return lower.hasSuffix(".zip") && lower.contains("skydive") && lower.contains("macos")
+        }
+        if let arm = zips.first(where: { $0.lowercased().contains("arm64") }) {
+            return arm
+        }
+        if let universal = zips.first(where: { $0.lowercased().contains("universal") }) {
+            return universal
+        }
+        return zips.first
+    }
+
+    fileprivate static func extractCommitSHA(fromText text: String) -> String? {
+        // Look for 7..40 hex chars after explicit markers or standalone tokens in release metadata.
+        for marker in ["Grit::Commit/", "/commit/"] {
+            if let range = text.range(of: marker) {
+                let tail = text[range.upperBound...]
+                let candidate = String(tail.prefix(while: { $0.isASCII && $0.isHexDigit }))
+                if let normalized = GitCommitMatcher.normalize(candidate) {
+                    return normalized
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func extractCommitSHA(fromAtomEntry entry: String) -> String? {
+        if let sha = extractCommitSHA(fromText: entry) {
+            return sha
+        }
+        // Fallback: check <id>...</id> tail after '/'
+        if let idText = extractXMLTag("id", in: entry),
+           let lastSlash = idText.lastIndex(of: "/")
+        {
+            let tail = String(idText[idText.index(after: lastSlash)...])
+            if let normalized = GitCommitMatcher.normalize(tail) {
+                return normalized
+            }
+        }
+        return nil
+    }
+
+    private static func extractXMLTag(_ tag: String, in text: String) -> String? {
+        guard let openStart = text.range(of: "<\(tag)"),
+              let openEnd = text.range(of: ">", range: openStart.upperBound..<text.endIndex),
+              let closeStart = text.range(of: "</\(tag)>", range: openEnd.upperBound..<text.endIndex)
+        else {
+            return nil
+        }
+        let raw = text[openEnd.upperBound..<closeStart.lowerBound]
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw.isEmpty ? nil : raw
+    }
+
+    private static func unescapeXMLEntities(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&apos;", with: "'")
+    }
+}
+
 public struct GitHubReleaseAsset: Codable, Sendable, Equatable {
     public let name: String
     public let browserDownloadURL: URL
@@ -155,6 +415,7 @@ public struct GitHubReleaseInfo: Codable, Sendable, Equatable {
     public let publishedAt: String?
     public let isDraft: Bool
     public let isPrerelease: Bool
+    public let targetCommitish: String?
     public let assets: [GitHubReleaseAsset]
 
     enum CodingKeys: String, CodingKey {
@@ -165,6 +426,7 @@ public struct GitHubReleaseInfo: Codable, Sendable, Equatable {
         case publishedAt = "published_at"
         case isDraft = "draft"
         case isPrerelease = "prerelease"
+        case targetCommitish = "target_commitish"
         case assets
     }
 
@@ -176,6 +438,7 @@ public struct GitHubReleaseInfo: Codable, Sendable, Equatable {
         publishedAt: String?,
         isDraft: Bool,
         isPrerelease: Bool,
+        targetCommitish: String? = nil,
         assets: [GitHubReleaseAsset]
     ) {
         self.tagName = tagName
@@ -185,6 +448,7 @@ public struct GitHubReleaseInfo: Codable, Sendable, Equatable {
         self.publishedAt = publishedAt
         self.isDraft = isDraft
         self.isPrerelease = isPrerelease
+        self.targetCommitish = targetCommitish
         self.assets = assets
     }
 
@@ -194,17 +458,10 @@ public struct GitHubReleaseInfo: Codable, Sendable, Equatable {
 
     /// Selects the preferred macOS Apple Silicon (or universal) `.zip` release bundle asset.
     public var preferredMacOSZipAsset: GitHubReleaseAsset? {
-        let zips = assets.filter { asset in
-            let lower = asset.name.lowercased()
-            return lower.hasSuffix(".zip") && lower.contains("skydive") && lower.contains("macos")
+        guard let preferredName = GitHubPublicParsers.selectPreferredMacOSZipName(from: assets.map(\.name)) else {
+            return nil
         }
-        if let arm = zips.first(where: { $0.name.lowercased().contains("arm64") }) {
-            return arm
-        }
-        if let universal = zips.first(where: { $0.name.lowercased().contains("universal") }) {
-            return universal
-        }
-        return zips.first
+        return assets.first { $0.name == preferredName }
     }
 
     public var checksumAsset: GitHubReleaseAsset? {
@@ -212,19 +469,30 @@ public struct GitHubReleaseInfo: Codable, Sendable, Equatable {
     }
 }
 
-public enum UpdateSourcePreference: String, Codable, Sendable, Equatable {
-    case auto
-    case release
-    case git
-}
-
 public enum AppUpdateStrategy: Sendable, Equatable {
-    case githubReleaseArchive(release: GitHubReleaseInfo, asset: GitHubReleaseAsset, checksumAsset: GitHubReleaseAsset?)
-    case gitPullAndRebuild(repoRoot: String, branch: String, behindCount: Int, latestCommit: String)
-    case upToDate(currentVersion: String, latestVersion: String?, detail: String)
+    case releaseArchive(
+        channel: UpdateChannel,
+        displayTag: String,
+        commit: String?,
+        asset: GitHubReleaseAsset,
+        checksumAsset: GitHubReleaseAsset?,
+        expectedSHA256: String?
+    )
+    case sourceTarballBuild(
+        commit: GitCommitInfo,
+        tarballURL: URL,
+        versionHint: String?
+    )
+    case upToDate(
+        channel: UpdateChannel,
+        currentVersion: String,
+        latestVersion: String?,
+        detail: String
+    )
 }
 
 public struct UpdateCheckResult: Sendable, Equatable {
+    public let channel: UpdateChannel
     public let currentVersion: String
     public let currentCommit: String?
     public let strategy: AppUpdateStrategy
@@ -232,12 +500,14 @@ public struct UpdateCheckResult: Sendable, Equatable {
     public let warningMessage: String?
 
     public init(
+        channel: UpdateChannel,
         currentVersion: String,
         currentCommit: String?,
         strategy: AppUpdateStrategy,
-        latestRelease: GitHubReleaseInfo?,
+        latestRelease: GitHubReleaseInfo? = nil,
         warningMessage: String? = nil
     ) {
+        self.channel = channel
         self.currentVersion = currentVersion
         self.currentCommit = currentCommit
         self.strategy = strategy
@@ -247,7 +517,7 @@ public struct UpdateCheckResult: Sendable, Equatable {
 
     public var hasUpdate: Bool {
         switch strategy {
-        case .githubReleaseArchive, .gitPullAndRebuild: return true
+        case .releaseArchive, .sourceTarballBuild: return true
         case .upToDate: return false
         }
     }
@@ -296,8 +566,7 @@ public enum UpdateInstallOutcome: Sendable, Equatable {
 public enum SkydiveUpdateError: Error, LocalizedError, Sendable, Equatable {
     case invalidRepositorySlug(String)
     case invalidTargetAppPath(String)
-    case dirtyWorkingTree(String)
-    case gitCommandFailed(String)
+    case targetNotWritable(String)
     case buildFailed(String)
     case releaseAssetMissing(String)
     case extractedAppNotFound
@@ -311,10 +580,8 @@ public enum SkydiveUpdateError: Error, LocalizedError, Sendable, Equatable {
             return "Invalid GitHub repository slug: '\(slug)'"
         case .invalidTargetAppPath(let path):
             return "Refusing unsafe target app path: '\(path)'"
-        case .dirtyWorkingTree(let repo):
-            return "Local git repository at \(repo) has uncommitted changes. Commit or stash them before updating."
-        case .gitCommandFailed(let detail):
-            return "Git update failed: \(detail)"
+        case .targetNotWritable(let path):
+            return "Install directory is not writable: '\(path)'"
         case .buildFailed(let detail):
             return "Rebuild failed: \(detail)"
         case .releaseAssetMissing(let tag):
@@ -346,6 +613,8 @@ public struct ShellCommandResult: Sendable, Equatable {
 
 public protocol GitHubReleaseTransport: Sendable {
     func fetchLatestRelease(repository: String, headers: [String: String]) async throws -> GitHubReleaseInfo?
+    func fetchNightlyManifest(repository: String, headers: [String: String]) async throws -> NightlyReleaseManifest?
+    func fetchLatestHeadCommit(repository: String, headers: [String: String]) async throws -> GitCommitInfo?
     func fetchData(from url: URL, headers: [String: String]) async throws -> (Data, Int)
     func downloadFile(
         from url: URL,
@@ -356,10 +625,50 @@ public protocol GitHubReleaseTransport: Sendable {
 }
 
 public protocol UpdateShellCommandRunning: Sendable {
-    func run(executable: String, arguments: [String], currentDirectory: URL?) async throws -> ShellCommandResult
-    func spawnDetachedBashScript(scriptPath: URL) throws
+    func run(
+        executable: String,
+        arguments: [String],
+        currentDirectory: URL?,
+        environment: [String: String]?
+    ) async throws -> ShellCommandResult
+    func isSwiftToolchainAvailable() async -> Bool
+    func spawnDetachedUpdaterScript(
+        scriptPath: URL,
+        updaterLabel: String,
+        updaterPlistPath: URL?
+    ) throws
 }
 
+public extension UpdateShellCommandRunning {
+    func run(
+        executable: String,
+        arguments: [String],
+        currentDirectory: URL?
+    ) async throws -> ShellCommandResult {
+        try await run(
+            executable: executable,
+            arguments: arguments,
+            currentDirectory: currentDirectory,
+            environment: nil
+        )
+    }
+}
+
+/// URLSession delegate that suppresses automatic redirects so `Location` headers can be inspected directly.
+private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
+/// Zero-auth, rate-limit-resilient GitHub transport that checks public HTTPS web/CDN endpoints first
+/// and falls back to `api.github.com` only when needed.
 public struct LiveGitHubReleaseTransport: GitHubReleaseTransport {
     private let downloader: any ModelDownloadTransport
 
@@ -368,17 +677,149 @@ public struct LiveGitHubReleaseTransport: GitHubReleaseTransport {
     }
 
     public func fetchLatestRelease(repository: String, headers: [String: String]) async throws -> GitHubReleaseInfo? {
-        guard let url = URL(string: "https://api.github.com/repos/\(repository)/releases/latest") else {
+        try GitHubPublicParsers.validateRepositorySlug(repository)
+        let webHeaders = Self.publicWebHeaders(from: headers)
+
+        var webError: Error?
+        if let latestWebURL = URL(string: "https://github.com/\(repository)/releases/latest") {
+            do {
+                let (status, location) = try await fetchNoRedirect(url: latestWebURL, method: "GET", headers: webHeaders)
+                if status == 404 {
+                    return nil
+                }
+                if (300...399).contains(status), let location,
+                   let redirectURL = URL(string: location, relativeTo: latestWebURL)?.absoluteURL
+                {
+                    guard let tag = GitHubPublicParsers.parseReleaseTag(fromRedirectURL: redirectURL) else {
+                        // GitHub redirects `/releases/latest` -> `/releases` when no published releases exist.
+                        return nil
+                    }
+                    return try await resolveRelease(repository: repository, tag: tag, apiHeaders: headers, webHeaders: webHeaders)
+                }
+            } catch {
+                webError = error
+            }
+        }
+
+        // Fallback to REST API if the public web redirect path did not resolve cleanly.
+        guard let apiURL = URL(string: "https://api.github.com/repos/\(repository)/releases/latest") else {
             throw SkydiveUpdateError.invalidRepositorySlug(repository)
         }
-        let (data, status) = try await downloader.fetchData(from: url, headers: headers)
-        if status == 404 {
+        do {
+            let (data, status) = try await downloader.fetchData(from: apiURL, headers: headers)
+            if status == 404 {
+                return nil
+            }
+            guard (200...299).contains(status) else {
+                throw SkydiveUpdateError.httpError(statusCode: status, url: apiURL.absoluteString)
+            }
+            return try JSONDecoder().decode(GitHubReleaseInfo.self, from: data)
+        } catch {
+            if let webError {
+                throw webError
+            }
+            throw error
+        }
+    }
+
+    public func fetchNightlyManifest(repository: String, headers: [String: String]) async throws -> NightlyReleaseManifest? {
+        try GitHubPublicParsers.validateRepositorySlug(repository)
+        let webHeaders = Self.publicWebHeaders(from: headers)
+
+        if let manifestURL = URL(string: "https://github.com/\(repository)/releases/download/nightly/nightly.json") {
+            let (data, status) = try await downloader.fetchData(from: manifestURL, headers: webHeaders)
+            if (200...299).contains(status),
+               let manifest = try? JSONDecoder().decode(NightlyReleaseManifest.self, from: data)
+            {
+                return manifest
+            }
+            if status != 404 && !(200...299).contains(status) {
+                // Non-404 on CDN: fall through to API fallback.
+            }
+        }
+
+        // Optional fallback to GitHub API for `nightly` prerelease metadata; tolerate 404/403 so HEAD Atom can proceed.
+        guard let apiURL = URL(string: "https://api.github.com/repos/\(repository)/releases/tags/nightly") else {
             return nil
         }
-        guard (200...299).contains(status) else {
-            throw SkydiveUpdateError.httpError(statusCode: status, url: url.absoluteString)
+        guard let (data, status) = try? await downloader.fetchData(from: apiURL, headers: headers),
+              (200...299).contains(status),
+              let rel = try? JSONDecoder().decode(GitHubReleaseInfo.self, from: data),
+              let asset = rel.preferredMacOSZipAsset
+        else {
+            return nil
         }
-        return try JSONDecoder().decode(GitHubReleaseInfo.self, from: data)
+        let extractedCommit = GitCommitMatcher.normalize(rel.targetCommitish)
+            ?? GitHubPublicParsers.extractCommitSHA(fromText: rel.body)
+            ?? GitHubPublicParsers.extractCommitSHA(fromText: rel.name)
+            ?? ""
+        guard let shortCommit = GitCommitMatcher.normalize(extractedCommit).map({ String($0.prefix(7)) }) else {
+            return nil
+        }
+        return NightlyReleaseManifest(
+            tag: rel.tagName,
+            version: SemanticVersion.parse(rel.name)?.description ?? SkydiveBuildInfo.defaultVersion,
+            commit: shortCommit,
+            fullCommit: GitCommitMatcher.normalize(extractedCommit),
+            publishedAt: rel.publishedAt,
+            assetName: asset.name,
+            sha256: nil
+        )
+    }
+
+    public func fetchLatestHeadCommit(repository: String, headers: [String: String]) async throws -> GitCommitInfo? {
+        try GitHubPublicParsers.validateRepositorySlug(repository)
+        let webHeaders = Self.publicWebHeaders(from: headers)
+
+        var atomError: Error?
+        if let atomURL = URL(string: "https://github.com/\(repository)/commits.atom") {
+            do {
+                let (data, status) = try await downloader.fetchData(from: atomURL, headers: webHeaders)
+                if status == 404 {
+                    return nil
+                }
+                if (200...299).contains(status),
+                   let xml = String(data: data, encoding: .utf8),
+                   let info = GitHubPublicParsers.parseLatestCommit(fromAtomFeed: xml)
+                {
+                    return info
+                }
+                atomError = SkydiveUpdateError.httpError(statusCode: status, url: atomURL.absoluteString)
+            } catch {
+                atomError = error
+            }
+        }
+
+        // Fallback to REST API.
+        guard let apiURL = URL(string: "https://api.github.com/repos/\(repository)/commits/HEAD") else {
+            throw SkydiveUpdateError.invalidRepositorySlug(repository)
+        }
+        do {
+            let (data, status) = try await downloader.fetchData(from: apiURL, headers: headers)
+            if status == 404 {
+                return nil
+            }
+            guard (200...299).contains(status) else {
+                throw SkydiveUpdateError.httpError(statusCode: status, url: apiURL.absoluteString)
+            }
+            struct APICommit: Decodable {
+                struct Inner: Decodable {
+                    struct Author: Decodable { let date: String? }
+                    let message: String?
+                    let committer: Author?
+                }
+                let sha: String
+                let commit: Inner?
+            }
+            let decoded = try JSONDecoder().decode(APICommit.self, from: data)
+            let headline = decoded.commit?.message?.split(whereSeparator: \.isNewline).first.map(String.init)
+            return GitCommitInfo(sha: decoded.sha, message: headline, date: decoded.commit?.committer?.date)
+        } catch {
+            if let atomError {
+                throw atomError
+            }
+            throw error
+        }
     }
 
     public func fetchData(from url: URL, headers: [String: String]) async throws -> (Data, Int) {
@@ -393,46 +834,271 @@ public struct LiveGitHubReleaseTransport: GitHubReleaseTransport {
     ) async throws {
         try await downloader.downloadFile(from: url, to: destination, headers: headers, onProgress: onProgress)
     }
+
+    private func resolveRelease(
+        repository: String,
+        tag: String,
+        apiHeaders: [String: String],
+        webHeaders: [String: String]
+    ) async throws -> GitHubReleaseInfo {
+        let encodedTag = tag.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? tag
+        let baseDownload = "https://github.com/\(repository)/releases/download/\(encodedTag)"
+        let htmlURL = URL(string: "https://github.com/\(repository)/releases/tag/\(encodedTag)")!
+
+        // Primary (zero rate limit): read SHA256SUMS.txt from the public release CDN.
+        if let sumsURL = URL(string: "\(baseDownload)/SHA256SUMS.txt"),
+           let (sumData, sumStatus) = try? await downloader.fetchData(from: sumsURL, headers: webHeaders),
+           (200...299).contains(sumStatus),
+           let sumText = String(data: sumData, encoding: .utf8)
+        {
+            let parsed = SHA256ChecksumVerifier.parseSHA256Sums(sumText)
+            if let zipName = GitHubPublicParsers.selectPreferredMacOSZipName(from: Array(parsed.keys)),
+               let zipURL = URL(string: "\(baseDownload)/\(zipName.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? zipName)")
+            {
+                let zipAsset = GitHubReleaseAsset(
+                    name: zipName,
+                    browserDownloadURL: zipURL,
+                    size: 0,
+                    contentType: "application/zip"
+                )
+                let sumsAsset = GitHubReleaseAsset(
+                    name: "SHA256SUMS.txt",
+                    browserDownloadURL: sumsURL,
+                    size: Int64(sumData.count),
+                    contentType: "text/plain"
+                )
+                return GitHubReleaseInfo(
+                    tagName: tag,
+                    name: "Skydive \(tag)",
+                    body: "",
+                    htmlURL: htmlURL,
+                    publishedAt: nil,
+                    isDraft: false,
+                    isPrerelease: false,
+                    assets: [zipAsset, sumsAsset]
+                )
+            }
+        }
+
+        // Secondary: REST API for this specific tag (handles releases without SHA256SUMS.txt).
+        if let tagAPIURL = URL(string: "https://api.github.com/repos/\(repository)/releases/tags/\(encodedTag)"),
+           let (data, status) = try? await downloader.fetchData(from: tagAPIURL, headers: apiHeaders),
+           (200...299).contains(status),
+           let decoded = try? JSONDecoder().decode(GitHubReleaseInfo.self, from: data)
+        {
+            return decoded
+        }
+
+        // Tertiary (handles API 403 rate limit when SHA256SUMS.txt is absent): verify canonical zip exists via HEAD.
+        let canonicalZipName = "Skydive-\(tag)-macos-arm64.zip"
+        let encodedZip = canonicalZipName.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? canonicalZipName
+        if let zipURL = URL(string: "\(baseDownload)/\(encodedZip)"),
+           let (status, _) = try? await fetchNoRedirect(url: zipURL, method: "HEAD", headers: webHeaders),
+           (200...399).contains(status)
+        {
+            return GitHubReleaseInfo(
+                tagName: tag,
+                name: "Skydive \(tag)",
+                body: "",
+                htmlURL: htmlURL,
+                publishedAt: nil,
+                isDraft: false,
+                isPrerelease: false,
+                assets: [
+                    GitHubReleaseAsset(
+                        name: canonicalZipName,
+                        browserDownloadURL: zipURL,
+                        size: 0,
+                        contentType: "application/zip"
+                    ),
+                ]
+            )
+        }
+
+        throw SkydiveUpdateError.releaseAssetMissing(tag)
+    }
+
+    private func fetchNoRedirect(url: URL, method: String, headers: [String: String]) async throws -> (Int, String?) {
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.timeoutInterval = 30
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 60
+        let delegate = NoRedirectDelegate()
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+
+        let (_, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else {
+            throw SkydiveUpdateError.httpError(statusCode: 0, url: url.absoluteString)
+        }
+        return (http.statusCode, http.value(forHTTPHeaderField: "Location"))
+    }
+
+    private static func publicWebHeaders(from headers: [String: String]) -> [String: String] {
+        var out: [String: String] = [:]
+        if let ua = headers["User-Agent"], !ua.isEmpty {
+            out["User-Agent"] = ua
+        } else {
+            out["User-Agent"] = "Skydive"
+        }
+        return out
+    }
+}
+
+private final class DataBox: @unchecked Sendable {
+    var data = Data()
 }
 
 public struct LiveUpdateShellCommandRunner: UpdateShellCommandRunning {
     public init() {}
 
-    public func run(executable: String, arguments: [String], currentDirectory: URL?) async throws -> ShellCommandResult {
+    public func run(
+        executable: String,
+        arguments: [String],
+        currentDirectory: URL?,
+        environment: [String: String]? = nil
+    ) async throws -> ShellCommandResult {
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 let process = Process()
                 process.executableURL = URL(fileURLWithPath: executable)
                 process.arguments = arguments
                 process.currentDirectoryURL = currentDirectory
+
+                var mergedEnv = ProcessInfo.processInfo.environment
+                let defaultPrefix = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+                if let existingPath = mergedEnv["PATH"], !existingPath.isEmpty {
+                    mergedEnv["PATH"] = "\(defaultPrefix):\(existingPath)"
+                } else {
+                    mergedEnv["PATH"] = defaultPrefix
+                }
+                if let environment {
+                    for (k, v) in environment {
+                        mergedEnv[k] = v
+                    }
+                }
+                process.environment = mergedEnv
+
                 let outPipe = Pipe()
                 let errPipe = Pipe()
                 process.standardOutput = outPipe
                 process.standardError = errPipe
+
                 do {
                     try process.run()
-                    let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-                    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-                    process.waitUntilExit()
-                    continuation.resume(returning: ShellCommandResult(
-                        exitCode: process.terminationStatus,
-                        stdout: String(data: outData, encoding: .utf8) ?? "",
-                        stderr: String(data: errData, encoding: .utf8) ?? ""
-                    ))
                 } catch {
                     continuation.resume(throwing: error)
+                    return
                 }
+
+                // Drain stdout and stderr concurrently to avoid pipe buffer deadlocks (>64 KB).
+                let outBox = DataBox()
+                let errBox = DataBox()
+                let group = DispatchGroup()
+
+                group.enter()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    outBox.data = outPipe.fileHandleForReading.readDataToEndOfFile()
+                    group.leave()
+                }
+
+                group.enter()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    errBox.data = errPipe.fileHandleForReading.readDataToEndOfFile()
+                    group.leave()
+                }
+
+                group.wait()
+                process.waitUntilExit()
+
+                continuation.resume(returning: ShellCommandResult(
+                    exitCode: process.terminationStatus,
+                    stdout: String(data: outBox.data, encoding: .utf8) ?? "",
+                    stderr: String(data: errBox.data, encoding: .utf8) ?? ""
+                ))
             }
         }
     }
 
-    public func spawnDetachedBashScript(scriptPath: URL) throws {
+    public func isSwiftToolchainAvailable() async -> Bool {
+        // Use `xcode-select -p` instead of invoking `swift`/`git` directly so macOS
+        // never triggers the modal "Install Command Line Developer Tools" GUI dialog.
+        guard let res = try? await run(
+            executable: "/usr/bin/xcode-select",
+            arguments: ["-p"],
+            currentDirectory: nil,
+            environment: nil
+        ), res.exitCode == 0 else {
+            return false
+        }
+        let devDir = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !devDir.isEmpty else { return false }
+        let fm = FileManager.default
+        let devSwift = URL(fileURLWithPath: devDir).appendingPathComponent("usr/bin/swift").path
+        return fm.isExecutableFile(atPath: devSwift) || fm.isExecutableFile(atPath: "/usr/bin/swift")
+    }
+
+    public func spawnDetachedUpdaterScript(
+        scriptPath: URL,
+        updaterLabel: String,
+        updaterPlistPath: URL?
+    ) throws {
+        let fm = FileManager.default
+        let logDir = fm.homeDirectoryForCurrentUser.appendingPathComponent(".skydive/logs", isDirectory: true)
+        try? fm.createDirectory(at: logDir, withIntermediateDirectories: true)
+        let logFile = logDir.appendingPathComponent("updater.log")
+
+        // Primary: spawn via a transient launchd agent with AbandonProcessGroup=true so it
+        // survives NSApplication.shared.terminate(nil) even when Skydive.app is managed by launchd.
+        if let updaterPlistPath {
+            let plistDict: [String: Any] = [
+                "Label": updaterLabel,
+                "ProgramArguments": ["/bin/bash", scriptPath.path],
+                "RunAtLoad": true,
+                "AbandonProcessGroup": true,
+                "StandardOutPath": logFile.path,
+                "StandardErrorPath": logFile.path,
+            ]
+            if let plistData = try? PropertyListSerialization.data(fromPropertyList: plistDict, format: .xml, options: 0),
+               (try? plistData.write(to: updaterPlistPath, options: .atomic)) != nil
+            {
+                let launchctl = Process()
+                launchctl.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+                launchctl.arguments = ["bootstrap", "gui/\(getuid())", updaterPlistPath.path]
+                launchctl.standardInput = FileHandle.nullDevice
+                launchctl.standardOutput = FileHandle.nullDevice
+                launchctl.standardError = FileHandle.nullDevice
+                do {
+                    try launchctl.run()
+                    launchctl.waitUntilExit()
+                    if launchctl.terminationStatus == 0 {
+                        return
+                    }
+                } catch {
+                    // Fall through to setsid fallback.
+                }
+            }
+        }
+
+        // Fallback for non-Aqua / headless sessions.
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/nohup")
-        process.arguments = ["/bin/bash", scriptPath.path]
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
+        process.arguments = ["-MPOSIX", "-e", "POSIX::setsid(); exec @ARGV", "--", "/bin/bash", scriptPath.path]
         process.standardInput = FileHandle.nullDevice
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
+        if fm.fileExists(atPath: logFile.path) || fm.createFile(atPath: logFile.path, contents: nil),
+           let logHandle = try? FileHandle(forWritingTo: logFile)
+        {
+            _ = try? logHandle.seekToEnd()
+            process.standardOutput = logHandle
+            process.standardError = logHandle
+        } else {
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+        }
         try process.run()
     }
 }
@@ -458,85 +1124,116 @@ public enum DetachedAppSwapScriptBuilder {
         }
     }
 
+    private static func isSafeCleanupWorkDir(_ path: String) -> Bool {
+        let standardized = URL(fileURLWithPath: path).standardizedFileURL.path
+        let tempStd = FileManager.default.temporaryDirectory.standardizedFileURL.path
+        let homeStd = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
+        let forbidden: Set<String> = ["/", "/tmp", "/private/tmp", "/Applications", "/System", "/usr", "/Users", "/Library", homeStd]
+        guard !forbidden.contains(standardized), standardized.hasPrefix("/") else {
+            return false
+        }
+        return standardized.hasPrefix(tempStd) || standardized.contains("skydive-update-")
+    }
+
     /// Generates a safe bash script that waits for `parentPID`, atomically swaps `stagedAppPath` into
     /// `targetAppPath` with rollback on failure, removes quarantine, applies persistent local code signing
-    /// if ad-hoc signed, refreshes `~/.local/bin/skydive` when already linked, and relaunches the app.
+    /// if ad-hoc signed, refreshes `~/.local/bin/skydive` when already linked, cleans up temp artifacts,
+    /// relaunches the app, and removes its own transient LaunchAgent.
     public static func buildSwapAndRelaunchScript(
-        stagedAppPath: String?,
+        stagedAppPath: String,
         targetAppPath: String,
         parentPID: Int32,
+        cleanupWorkDirPath: String? = nil,
         repoEnsureIdentityScript: String? = nil,
-        launchAgentLabel: String = SkydiveBuildInfo.defaultBundleIdentifier
+        launchAgentLabel: String = SkydiveBuildInfo.defaultBundleIdentifier,
+        updaterLaunchAgentLabel: String? = nil,
+        updaterPlistPath: String? = nil
     ) throws -> String {
         try validateTargetAppPath(targetAppPath)
+        let qStaged = shellSingleQuote(stagedAppPath)
         let qTarget = shellSingleQuote(targetAppPath)
         let qLabel = shellSingleQuote(launchAgentLabel)
         let qRepoEnsure = repoEnsureIdentityScript.map(shellSingleQuote) ?? "''"
+        let safeCleanup = cleanupWorkDirPath.flatMap { isSafeCleanupWorkDir($0) ? $0 : nil }
+        let qCleanup = safeCleanup.map(shellSingleQuote) ?? "''"
+        let qUpdaterLabel = updaterLaunchAgentLabel.map(shellSingleQuote) ?? "''"
+        let qUpdaterPlist = updaterPlistPath.map(shellSingleQuote) ?? "''"
 
-        var lines: [String] = [
+        let lines: [String] = [
             "#!/usr/bin/env bash",
             "set -euo pipefail",
+            "LOG_DIR=\"${HOME}/.skydive/logs\"",
+            "mkdir -p \"$LOG_DIR\"",
+            "exec >> \"${LOG_DIR}/updater.log\" 2>&1",
+            "echo \"=== [$(date -u +%FT%TZ)] Skydive updater starting ===\"",
             "TARGET_APP=\(qTarget)",
+            "STAGED_APP=\(qStaged)",
+            "CLEANUP_DIR=\(qCleanup)",
             "PARENT_PID=\(parentPID)",
             "LAUNCH_LABEL=\(qLabel)",
             "REPO_ENSURE_SCRIPT=\(qRepoEnsure)",
+            "UPDATER_LABEL=\(qUpdaterLabel)",
+            "UPDATER_PLIST=\(qUpdaterPlist)",
+            "cleanup_self() {",
+            "  if [[ -n \"$CLEANUP_DIR\" && -d \"$CLEANUP_DIR\" ]]; then",
+            "    rm -rf \"$CLEANUP_DIR\" 2>/dev/null || true",
+            "  fi",
+            "  if [[ -n \"$UPDATER_PLIST\" ]]; then",
+            "    rm -f \"$UPDATER_PLIST\" 2>/dev/null || true",
+            "  fi",
+            "  rm -f \"$0\" 2>/dev/null || true",
+            "  if [[ -n \"$UPDATER_LABEL\" ]]; then",
+            "    launchctl bootout \"gui/$(id -u)/${UPDATER_LABEL}\" 2>/dev/null || true",
+            "  fi",
+            "}",
+            "trap cleanup_self EXIT",
             "for _ in $(seq 1 60); do",
             "  if ! kill -0 \"$PARENT_PID\" 2>/dev/null; then break; fi",
             "  sleep 0.25",
             "done",
-        ]
-
-        if let stagedAppPath {
-            let qStaged = shellSingleQuote(stagedAppPath)
-            lines.append(contentsOf: [
-                "STAGED_APP=\(qStaged)",
-                "if [[ ! -x \"$STAGED_APP/Contents/MacOS/skydive-app\" ]]; then",
-                "  echo \"Staged app binary missing: $STAGED_APP\" >&2",
-                "  exit 1",
-                "fi",
-                "BACKUP_APP=\"${TARGET_APP}.bak.$$\"",
-                "mkdir -p \"$(dirname \"$TARGET_APP\")\"",
-                "if [[ -e \"$TARGET_APP\" ]]; then",
-                "  mv \"$TARGET_APP\" \"$BACKUP_APP\"",
-                "fi",
-                "if ! mv \"$STAGED_APP\" \"$TARGET_APP\"; then",
-                "  if [[ -e \"$BACKUP_APP\" ]]; then mv \"$BACKUP_APP\" \"$TARGET_APP\"; fi",
-                "  exit 1",
-                "fi",
-                "rm -rf \"$BACKUP_APP\"",
-                "xattr -dr com.apple.quarantine \"$TARGET_APP\" 2>/dev/null || true",
-                "CODESIGN_INFO=\"$(codesign -dvvv \"$TARGET_APP\" 2>&1 || true)\"",
-                "if echo \"$CODESIGN_INFO\" | grep -q 'Signature=adhoc\\|TeamIdentifier=not set'; then",
-                "  ENSURE_SCRIPT=\"$TARGET_APP/Contents/Resources/ensure_codesign_identity.sh\"",
-                "  if [[ ! -x \"$ENSURE_SCRIPT\" && -n \"$REPO_ENSURE_SCRIPT\" && -x \"$REPO_ENSURE_SCRIPT\" ]]; then",
-                "    ENSURE_SCRIPT=\"$REPO_ENSURE_SCRIPT\"",
-                "  fi",
-                "  if [[ -x \"$ENSURE_SCRIPT\" ]]; then",
-                "    CERT_SHA1=\"$(\"$ENSURE_SCRIPT\" || true)\"",
-                "    if [[ -n \"$CERT_SHA1\" ]]; then",
-                "      DESIGNATED_REQ=\"designated => identifier \\\"com.skydive.macos\\\" and certificate leaf = H\\\"${CERT_SHA1}\\\"\"",
-                "      if [[ -x \"$TARGET_APP/Contents/Helpers/qwen3_metal_single_encoder\" ]]; then",
-                "        codesign --force --sign \"$CERT_SHA1\" \"$TARGET_APP/Contents/Helpers/qwen3_metal_single_encoder\" 2>/dev/null || true",
-                "      fi",
-                "      if [[ -x \"$TARGET_APP/Contents/MacOS/skydive\" ]]; then",
-                "        codesign --force --sign \"$CERT_SHA1\" \"$TARGET_APP/Contents/MacOS/skydive\" 2>/dev/null || true",
-                "      fi",
-                "      codesign --force --deep --sign \"$CERT_SHA1\" --identifier \"com.skydive.macos\" --requirements \"=${DESIGNATED_REQ}\" \"$TARGET_APP\"",
-                "    fi",
-                "  fi",
-                "fi",
-                "CLI_LINK=\"${HOME}/.local/bin/skydive\"",
-                "if [[ -L \"$CLI_LINK\" && -x \"$TARGET_APP/Contents/MacOS/skydive\" ]]; then",
-                "  CUR_DEST=\"$(readlink \"$CLI_LINK\" || true)\"",
-                "  if echo \"$CUR_DEST\" | grep -q 'Skydive.app/'; then",
-                "    ln -sf \"$TARGET_APP/Contents/MacOS/skydive\" \"$CLI_LINK\"",
-                "  fi",
-                "fi",
-                "rm -rf \"$(dirname \"$STAGED_APP\")\" 2>/dev/null || true",
-            ])
-        }
-
-        lines.append(contentsOf: [
+            "if [[ ! -x \"$STAGED_APP/Contents/MacOS/skydive-app\" ]]; then",
+            "  echo \"Staged app binary missing: $STAGED_APP\" >&2",
+            "  exit 1",
+            "fi",
+            "BACKUP_APP=\"${TARGET_APP}.bak.$$\"",
+            "mkdir -p \"$(dirname \"$TARGET_APP\")\"",
+            "if [[ -e \"$TARGET_APP\" ]]; then",
+            "  mv \"$TARGET_APP\" \"$BACKUP_APP\"",
+            "fi",
+            "if ! mv \"$STAGED_APP\" \"$TARGET_APP\"; then",
+            "  echo \"Failed to move staged app into place; rolling back\" >&2",
+            "  if [[ -e \"$BACKUP_APP\" ]]; then mv \"$BACKUP_APP\" \"$TARGET_APP\"; fi",
+            "  exit 1",
+            "fi",
+            "rm -rf \"$BACKUP_APP\"",
+            "xattr -dr com.apple.quarantine \"$TARGET_APP\" 2>/dev/null || true",
+            "CODESIGN_INFO=\"$(codesign -dvvv \"$TARGET_APP\" 2>&1 || true)\"",
+            "if echo \"$CODESIGN_INFO\" | grep -Eq 'Signature=adhoc|TeamIdentifier=not set'; then",
+            "  ENSURE_SCRIPT=\"$TARGET_APP/Contents/Resources/ensure_codesign_identity.sh\"",
+            "  if [[ ! -x \"$ENSURE_SCRIPT\" && -n \"$REPO_ENSURE_SCRIPT\" && -x \"$REPO_ENSURE_SCRIPT\" ]]; then",
+            "    ENSURE_SCRIPT=\"$REPO_ENSURE_SCRIPT\"",
+            "  fi",
+            "  if [[ -x \"$ENSURE_SCRIPT\" ]]; then",
+            "    CERT_SHA1=\"$(\"$ENSURE_SCRIPT\" || true)\"",
+            "    if [[ -n \"$CERT_SHA1\" ]]; then",
+            "      DESIGNATED_REQ=\"designated => identifier \\\"com.skydive.macos\\\" and certificate leaf = H\\\"${CERT_SHA1}\\\"\"",
+            "      if [[ -x \"$TARGET_APP/Contents/Helpers/qwen3_metal_single_encoder\" ]]; then",
+            "        codesign --force --sign \"$CERT_SHA1\" \"$TARGET_APP/Contents/Helpers/qwen3_metal_single_encoder\" 2>/dev/null || true",
+            "      fi",
+            "      if [[ -x \"$TARGET_APP/Contents/MacOS/skydive\" ]]; then",
+            "        codesign --force --sign \"$CERT_SHA1\" \"$TARGET_APP/Contents/MacOS/skydive\" 2>/dev/null || true",
+            "      fi",
+            "      codesign --force --deep --sign \"$CERT_SHA1\" --identifier \"com.skydive.macos\" --requirements \"=${DESIGNATED_REQ}\" \"$TARGET_APP\"",
+            "    fi",
+            "  fi",
+            "fi",
+            "CLI_LINK=\"${HOME}/.local/bin/skydive\"",
+            "if [[ -L \"$CLI_LINK\" && -x \"$TARGET_APP/Contents/MacOS/skydive\" ]]; then",
+            "  CUR_DEST=\"$(readlink \"$CLI_LINK\" || true)\"",
+            "  if echo \"$CUR_DEST\" | grep -q 'Skydive.app/'; then",
+            "    ln -sf \"$TARGET_APP/Contents/MacOS/skydive\" \"$CLI_LINK\"",
+            "  fi",
+            "fi",
             "UID_NUM=\"$(id -u)\"",
             "LA_PLIST=\"${HOME}/Library/LaunchAgents/${LAUNCH_LABEL}.plist\"",
             "if [[ -f \"$LA_PLIST\" ]] && grep -q \"$TARGET_APP\" \"$LA_PLIST\" 2>/dev/null && launchctl print \"gui/${UID_NUM}/${LAUNCH_LABEL}\" >/dev/null 2>&1; then",
@@ -544,14 +1241,14 @@ public enum DetachedAppSwapScriptBuilder {
             "else",
             "  open -n \"$TARGET_APP\"",
             "fi",
-            "rm -f \"$0\" 2>/dev/null || true",
-        ])
+            "echo \"=== [$(date -u +%FT%TZ)] Skydive updater finished ===\"",
+        ]
 
         return lines.joined(separator: "\n") + "\n"
     }
 }
 
-/// Canonical GitHub self-updater supporting both GitHub Release `.zip` bundles and local git pull + rebuild.
+/// Canonical zero-auth GitHub self-updater supporting `Releases` and `Head (Nightly)` channels.
 public struct SkydiveUpdateManager: Sendable {
     public let buildInfo: SkydiveBuildInfo
     private let transport: any GitHubReleaseTransport
@@ -568,163 +1265,176 @@ public struct SkydiveUpdateManager: Sendable {
     }
 
     public func checkForUpdates(
-        source: UpdateSourcePreference = .auto,
+        channel: UpdateChannel = UpdateChannel.resolveCurrent(),
         forceReinstall: Bool = false
     ) async throws -> UpdateCheckResult {
-        var latestRelease: GitHubReleaseInfo?
-        var warning: String?
-        let headers = gitHubHeaders()
+        try GitHubPublicParsers.validateRepositorySlug(buildInfo.gitHubRepository)
+        let apiHeaders = gitHubAPIHeaders()
 
-        if source != .git {
-            do {
-                let rel = try await transport.fetchLatestRelease(
-                    repository: buildInfo.gitHubRepository,
-                    headers: headers
+        switch channel {
+        case .releases:
+            let rel = try await transport.fetchLatestRelease(
+                repository: buildInfo.gitHubRepository,
+                headers: apiHeaders
+            )
+            guard let rel, !rel.isDraft else {
+                return UpdateCheckResult(
+                    channel: .releases,
+                    currentVersion: buildInfo.version,
+                    currentCommit: buildInfo.gitCommit,
+                    strategy: .upToDate(
+                        channel: .releases,
+                        currentVersion: buildInfo.version,
+                        latestVersion: nil,
+                        detail: "No published releases found on GitHub."
+                    )
                 )
-                if let rel, !rel.isDraft {
-                    latestRelease = rel
-                }
-            } catch {
-                warning = "GitHub release check failed: \(error.localizedDescription)"
             }
-        }
-
-        let currentSemVer = SemanticVersion.parse(buildInfo.version)
-
-        // 1. Prefer newer GitHub Release .zip archive when available.
-        if source != .git, let rel = latestRelease, let asset = rel.preferredMacOSZipAsset {
-            let releaseIsNewer: Bool = {
+            guard let asset = rel.preferredMacOSZipAsset else {
+                throw SkydiveUpdateError.releaseAssetMissing(rel.tagName)
+            }
+            let currentSemVer = SemanticVersion.parse(buildInfo.version)
+            let isNewer: Bool = {
                 if forceReinstall { return true }
                 guard let relVer = rel.parsedVersion else { return false }
                 guard let curVer = currentSemVer else { return true }
                 return relVer > curVer
             }()
-            if releaseIsNewer {
+            if isNewer {
                 return UpdateCheckResult(
+                    channel: .releases,
                     currentVersion: buildInfo.version,
                     currentCommit: buildInfo.gitCommit,
-                    strategy: .githubReleaseArchive(
-                        release: rel,
+                    strategy: .releaseArchive(
+                        channel: .releases,
+                        displayTag: rel.tagName,
+                        commit: nil,
                         asset: asset,
-                        checksumAsset: rel.checksumAsset
+                        checksumAsset: rel.checksumAsset,
+                        expectedSHA256: nil
                     ),
-                    latestRelease: rel,
-                    warningMessage: warning
+                    latestRelease: rel
                 )
             }
-        }
-
-        // 2. Check local git checkout (if running from repo-backed build or source == .git).
-        if source != .release, let repoRoot = validGitRepoRoot() {
-            let repoURL = URL(fileURLWithPath: repoRoot, isDirectory: true)
-            let fetchRes = try? await shell.run(
-                executable: "/usr/bin/git",
-                arguments: ["fetch", "--quiet", "origin"],
-                currentDirectory: repoURL
-            )
-            if let fetchRes, fetchRes.exitCode != 0 {
-                let msg = fetchRes.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                warning = msg.isEmpty ? "git fetch failed" : "git fetch failed: \(msg)"
-            }
-
-            let statusRes = try await shell.run(
-                executable: "/usr/bin/git",
-                arguments: ["status", "--porcelain"],
-                currentDirectory: repoURL
-            )
-            let isDirty = !statusRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-
-            let branchRes = try await shell.run(
-                executable: "/usr/bin/git",
-                arguments: ["rev-parse", "--abbrev-ref", "HEAD"],
-                currentDirectory: repoURL
-            )
-            let branch = branchRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-            let resolvedBranch = branch.isEmpty ? "master" : branch
-
-            let revListRes = try await shell.run(
-                executable: "/usr/bin/git",
-                arguments: ["rev-list", "--left-right", "--count", "HEAD...@{u}"],
-                currentDirectory: repoURL
-            )
-            var behindCount = 0
-            if revListRes.exitCode == 0 {
-                let tokens = revListRes.stdout
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                    .split(whereSeparator: { $0.isWhitespace })
-                if tokens.count == 2, let behind = Int(tokens[1]) {
-                    behindCount = max(0, behind)
-                }
-            }
-
-            let remoteHeadRes = try await shell.run(
-                executable: "/usr/bin/git",
-                arguments: ["rev-parse", "--short", "@{u}"],
-                currentDirectory: repoURL
-            )
-            let latestCommit = remoteHeadRes.exitCode == 0
-                ? remoteHeadRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-                : ""
-
-            if behindCount > 0 || forceReinstall {
-                if isDirty {
-                    warning = "Local repository has uncommitted changes; commit or stash them before pulling."
-                    return UpdateCheckResult(
-                        currentVersion: buildInfo.version,
-                        currentCommit: buildInfo.gitCommit,
-                        strategy: .upToDate(
-                            currentVersion: buildInfo.version,
-                            latestVersion: latestRelease?.tagName,
-                            detail: warning!
-                        ),
-                        latestRelease: latestRelease,
-                        warningMessage: warning
-                    )
-                }
-                return UpdateCheckResult(
-                    currentVersion: buildInfo.version,
-                    currentCommit: buildInfo.gitCommit,
-                    strategy: .gitPullAndRebuild(
-                        repoRoot: repoRoot,
-                        branch: resolvedBranch,
-                        behindCount: behindCount,
-                        latestCommit: latestCommit
-                    ),
-                    latestRelease: latestRelease,
-                    warningMessage: warning
-                )
-            }
-
             return UpdateCheckResult(
+                channel: .releases,
                 currentVersion: buildInfo.version,
                 currentCommit: buildInfo.gitCommit,
                 strategy: .upToDate(
+                    channel: .releases,
                     currentVersion: buildInfo.version,
-                    latestVersion: latestRelease?.tagName,
-                    detail: "Up to date (\(buildInfo.displayVersion) on \(resolvedBranch))"
+                    latestVersion: rel.tagName,
+                    detail: "Up to date (\(buildInfo.displayVersion))"
                 ),
-                latestRelease: latestRelease,
-                warningMessage: warning
+                latestRelease: rel
             )
-        }
 
-        let detail: String
-        if let rel = latestRelease {
-            detail = "Up to date (\(buildInfo.displayVersion); latest release is \(rel.tagName))"
-        } else {
-            detail = warning ?? "Up to date (\(buildInfo.displayVersion))"
+        case .head:
+            var nightlyManifest: NightlyReleaseManifest?
+            var headCommit: GitCommitInfo?
+            var nightlyError: Error?
+            var headError: Error?
+
+            do {
+                nightlyManifest = try await transport.fetchNightlyManifest(
+                    repository: buildInfo.gitHubRepository,
+                    headers: apiHeaders
+                )
+            } catch {
+                nightlyError = error
+            }
+
+            do {
+                headCommit = try await transport.fetchLatestHeadCommit(
+                    repository: buildInfo.gitHubRepository,
+                    headers: apiHeaders
+                )
+            } catch {
+                headError = error
+            }
+
+            if nightlyManifest == nil && headCommit == nil {
+                if let headError { throw headError }
+                if let nightlyError { throw nightlyError }
+                throw SkydiveUpdateError.noUpdateSourceAvailable("Could not resolve Head (Nightly) from GitHub.")
+            }
+
+            let nightlyMatchesHead = nightlyManifest.map { manifest in
+                guard let headCommit else { return true }
+                return GitCommitMatcher.matches(manifest.fullCommit ?? manifest.commit, headCommit.sha)
+            } ?? false
+
+            if let manifest = nightlyManifest, nightlyMatchesHead {
+                if !forceReinstall && GitCommitMatcher.matches(buildInfo.gitCommit, manifest.fullCommit ?? manifest.commit) {
+                    return UpdateCheckResult(
+                        channel: .head,
+                        currentVersion: buildInfo.version,
+                        currentCommit: buildInfo.gitCommit,
+                        strategy: .upToDate(
+                            channel: .head,
+                            currentVersion: buildInfo.version,
+                            latestVersion: manifest.commit,
+                            detail: "Up to date (Head \(manifest.commit))"
+                        )
+                    )
+                }
+                return makeNightlyArchiveResult(manifest: manifest)
+            }
+
+            if let headCommit {
+                if !forceReinstall && GitCommitMatcher.matches(buildInfo.gitCommit, headCommit.sha) {
+                    return UpdateCheckResult(
+                        channel: .head,
+                        currentVersion: buildInfo.version,
+                        currentCommit: buildInfo.gitCommit,
+                        strategy: .upToDate(
+                            channel: .head,
+                            currentVersion: buildInfo.version,
+                            latestVersion: headCommit.shortSHA,
+                            detail: "Up to date (Head \(headCommit.shortSHA))"
+                        )
+                    )
+                }
+
+                if await shell.isSwiftToolchainAvailable(),
+                   let tarballURL = URL(string: "https://github.com/\(buildInfo.gitHubRepository)/archive/\(headCommit.sha).tar.gz")
+                {
+                    return UpdateCheckResult(
+                        channel: .head,
+                        currentVersion: buildInfo.version,
+                        currentCommit: buildInfo.gitCommit,
+                        strategy: .sourceTarballBuild(
+                            commit: headCommit,
+                            tarballURL: tarballURL,
+                            versionHint: nightlyManifest?.version
+                        )
+                    )
+                }
+
+                if let manifest = nightlyManifest {
+                    if !forceReinstall && GitCommitMatcher.matches(buildInfo.gitCommit, manifest.fullCommit ?? manifest.commit) {
+                        return UpdateCheckResult(
+                            channel: .head,
+                            currentVersion: buildInfo.version,
+                            currentCommit: buildInfo.gitCommit,
+                            strategy: .upToDate(
+                                channel: .head,
+                                currentVersion: buildInfo.version,
+                                latestVersion: manifest.commit,
+                                detail: "Up to date with latest prebuilt Nightly (\(manifest.commit))"
+                            )
+                        )
+                    }
+                    return makeNightlyArchiveResult(manifest: manifest)
+                }
+
+                throw SkydiveUpdateError.noUpdateSourceAvailable(
+                    "No prebuilt Nightly release is published yet and Xcode Command Line Tools are not installed to build Head from source."
+                )
+            }
+
+            throw SkydiveUpdateError.noUpdateSourceAvailable("Could not resolve Head (Nightly) from GitHub.")
         }
-        return UpdateCheckResult(
-            currentVersion: buildInfo.version,
-            currentCommit: buildInfo.gitCommit,
-            strategy: .upToDate(
-                currentVersion: buildInfo.version,
-                latestVersion: latestRelease?.tagName,
-                detail: detail
-            ),
-            latestRelease: latestRelease,
-            warningMessage: warning
-        )
     }
 
     public func performUpdate(
@@ -739,42 +1449,56 @@ public struct SkydiveUpdateManager: Sendable {
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/Skydive.app")
 
         switch plan.strategy {
-        case .upToDate(_, _, let detail):
+        case .upToDate(_, _, _, let detail):
             onProgress(UpdateProgressSnapshot(phase: .upToDate, fractionCompleted: 1.0, message: detail))
             return .alreadyUpToDate(detail)
 
-        case .githubReleaseArchive(let release, let asset, let checksumAsset):
+        case .releaseArchive(_, let displayTag, _, let asset, let checksumAsset, let expectedSHA256):
             try DetachedAppSwapScriptBuilder.validateTargetAppPath(resolvedTargetApp.path)
+            try validateTargetParentWritable(resolvedTargetApp)
+
             let fm = FileManager.default
             let workDir = fm.temporaryDirectory.appendingPathComponent("skydive-update-\(UUID().uuidString)", isDirectory: true)
             try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
 
             do {
-                let headers = gitHubHeaders()
+                let webHeaders = publicWebHeaders()
                 let zipURL = workDir.appendingPathComponent(asset.name)
                 onProgress(UpdateProgressSnapshot(
                     phase: .downloading,
                     fractionCompleted: 0.05,
-                    message: "Downloading \(release.tagName)..."
+                    message: "Downloading \(displayTag)..."
                 ))
-                try await transport.downloadFile(from: asset.browserDownloadURL, to: zipURL, headers: headers) { done, total in
+                try await transport.downloadFile(from: asset.browserDownloadURL, to: zipURL, headers: webHeaders) { done, total in
                     let denom = max(1, total ?? (asset.size > 0 ? asset.size : 1))
                     let ratio = min(1.0, Double(done) / Double(denom))
                     onProgress(UpdateProgressSnapshot(
                         phase: .downloading,
                         fractionCompleted: 0.05 + ratio * 0.65,
-                        message: "Downloading \(release.tagName)..."
+                        message: "Downloading \(displayTag)..."
                     ))
                 }
 
-                // Verify SHA-256 when SHA256SUMS.txt is attached to the release.
-                if let checksumAsset {
+                // Verify SHA-256 against inline manifest digest or SHA256SUMS.txt asset.
+                if let expected = expectedSHA256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                   expected.count == 64
+                {
                     onProgress(UpdateProgressSnapshot(
                         phase: .verifying,
                         fractionCompleted: 0.72,
                         message: "Verifying checksum..."
                     ))
-                    let (sumData, sumStatus) = try await transport.fetchData(from: checksumAsset.browserDownloadURL, headers: headers)
+                    let actual = try SHA256ChecksumVerifier.sha256Hex(fileURL: zipURL)
+                    guard actual == expected else {
+                        throw SkydiveUpdateError.checksumMismatch(file: asset.name, expected: expected, actual: actual)
+                    }
+                } else if let checksumAsset {
+                    onProgress(UpdateProgressSnapshot(
+                        phase: .verifying,
+                        fractionCompleted: 0.72,
+                        message: "Verifying checksum..."
+                    ))
+                    let (sumData, sumStatus) = try await transport.fetchData(from: checksumAsset.browserDownloadURL, headers: webHeaders)
                     if (200...299).contains(sumStatus), let sumText = String(data: sumData, encoding: .utf8) {
                         let sums = SHA256ChecksumVerifier.parseSHA256Sums(sumText)
                         if let expected = sums[asset.name] {
@@ -806,31 +1530,15 @@ public struct SkydiveUpdateManager: Sendable {
                     throw SkydiveUpdateError.extractedAppNotFound
                 }
 
-                onProgress(UpdateProgressSnapshot(
-                    phase: .installing,
-                    fractionCompleted: 0.94,
-                    message: "Scheduling atomic reinstall..."
-                ))
-                let repoEnsure = buildInfo.repoRootPath.map { "\($0)/scripts/ensure_codesign_identity.sh" }
-                let scriptContent = try DetachedAppSwapScriptBuilder.buildSwapAndRelaunchScript(
-                    stagedAppPath: stagedApp.path,
-                    targetAppPath: resolvedTargetApp.path,
-                    parentPID: currentPID,
-                    repoEnsureIdentityScript: repoEnsure
+                try scheduleAtomicSwap(
+                    stagedApp: stagedApp,
+                    targetApp: resolvedTargetApp,
+                    workDir: workDir,
+                    currentPID: currentPID,
+                    displayTag: displayTag,
+                    launchDetachedSwap: launchDetachedSwap,
+                    onProgress: onProgress
                 )
-                let scriptURL = fm.temporaryDirectory.appendingPathComponent("skydive-swap-\(UUID().uuidString).sh")
-                try scriptContent.write(to: scriptURL, atomically: true, encoding: .utf8)
-                try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
-
-                if launchDetachedSwap {
-                    try shell.spawnDetachedBashScript(scriptPath: scriptURL)
-                }
-
-                onProgress(UpdateProgressSnapshot(
-                    phase: .readyToRelaunch,
-                    fractionCompleted: 1.0,
-                    message: "Restarting into \(release.tagName)..."
-                ))
                 return .relaunchScheduled(targetAppPath: resolvedTargetApp.path)
             } catch {
                 try? fm.removeItem(at: workDir)
@@ -842,82 +1550,97 @@ public struct SkydiveUpdateManager: Sendable {
                 throw error
             }
 
-        case .gitPullAndRebuild(let repoRoot, let branch, _, let latestCommit):
+        case .sourceTarballBuild(let commit, let tarballURL, _):
             try DetachedAppSwapScriptBuilder.validateTargetAppPath(resolvedTargetApp.path)
-            let repoURL = URL(fileURLWithPath: repoRoot, isDirectory: true)
+            try validateTargetParentWritable(resolvedTargetApp)
+
+            let fm = FileManager.default
+            let workDir = fm.temporaryDirectory.appendingPathComponent("skydive-update-\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
 
             do {
-                let statusRes = try await shell.run(
-                    executable: "/usr/bin/git",
-                    arguments: ["status", "--porcelain"],
-                    currentDirectory: repoURL
-                )
-                if !statusRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    throw SkydiveUpdateError.dirtyWorkingTree(repoRoot)
+                let webHeaders = publicWebHeaders()
+                let tarballPath = workDir.appendingPathComponent("head-\(commit.shortSHA).tar.gz")
+                onProgress(UpdateProgressSnapshot(
+                    phase: .downloading,
+                    fractionCompleted: 0.05,
+                    message: "Downloading Head (\(commit.shortSHA))..."
+                ))
+                try await transport.downloadFile(from: tarballURL, to: tarballPath, headers: webHeaders) { done, total in
+                    let denom = max(1, total ?? (20 * 1024 * 1024))
+                    let ratio = min(1.0, Double(done) / Double(denom))
+                    onProgress(UpdateProgressSnapshot(
+                        phase: .downloading,
+                        fractionCompleted: 0.05 + ratio * 0.25,
+                        message: "Downloading Head (\(commit.shortSHA))..."
+                    ))
                 }
 
                 onProgress(UpdateProgressSnapshot(
-                    phase: .downloading,
-                    fractionCompleted: 0.15,
-                    message: "Pulling latest \(branch)\(latestCommit.isEmpty ? "" : " (\(latestCommit))")..."
+                    phase: .extracting,
+                    fractionCompleted: 0.32,
+                    message: "Extracting source..."
                 ))
-                let pullRes = try await shell.run(
-                    executable: "/usr/bin/git",
-                    arguments: ["pull", "--ff-only"],
-                    currentDirectory: repoURL
+                let srcExtractDir = workDir.appendingPathComponent("src", isDirectory: true)
+                try fm.createDirectory(at: srcExtractDir, withIntermediateDirectories: true)
+                let tarRes = try await shell.run(
+                    executable: "/usr/bin/tar",
+                    arguments: ["-xzf", tarballPath.path, "-C", srcExtractDir.path],
+                    currentDirectory: nil
                 )
-                guard pullRes.exitCode == 0 else {
-                    throw SkydiveUpdateError.gitCommandFailed(
-                        pullRes.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                    )
+                guard tarRes.exitCode == 0 else {
+                    throw SkydiveUpdateError.buildFailed("tar extract failed: \(tarRes.stderr)")
                 }
+
+                guard let sourceRoot = findSourceRoot(in: srcExtractDir) else {
+                    throw SkydiveUpdateError.buildFailed("Downloaded source archive did not contain scripts/build_app_bundle.sh")
+                }
+
+                let stagedDir = workDir.appendingPathComponent("staged", isDirectory: true)
+                try fm.createDirectory(at: stagedDir, withIntermediateDirectories: true)
+                let scratchDir = fm.homeDirectoryForCurrentUser
+                    .appendingPathComponent("Library/Caches/Skydive/updater-swiftpm-build", isDirectory: true)
+                try? fm.createDirectory(at: scratchDir, withIntermediateDirectories: true)
 
                 onProgress(UpdateProgressSnapshot(
                     phase: .building,
-                    fractionCompleted: 0.45,
-                    message: "Rebuilding & signing Skydive.app..."
+                    fractionCompleted: 0.40,
+                    message: "Building Head (\(commit.shortSHA))..."
                 ))
-                let installDir = resolvedTargetApp.deletingLastPathComponent().path
                 let buildRes = try await shell.run(
                     executable: "/bin/bash",
                     arguments: [
-                        repoURL.appendingPathComponent("scripts/build_app_bundle.sh").path,
-                        "--install-dir", installDir,
+                        sourceRoot.appendingPathComponent("scripts/build_app_bundle.sh").path,
+                        "--install-dir", stagedDir.path,
                         "--no-launch-agent",
+                        "--commit", commit.shortSHA,
+                        "--channel", UpdateChannel.head.rawValue,
+                        "--scratch-path", scratchDir.path,
                     ],
-                    currentDirectory: repoURL
+                    currentDirectory: sourceRoot,
+                    environment: ["CI": "1"]
                 )
                 guard buildRes.exitCode == 0 else {
                     let detail = buildRes.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
                     throw SkydiveUpdateError.buildFailed(detail.isEmpty ? buildRes.stdout : detail)
                 }
 
-                onProgress(UpdateProgressSnapshot(
-                    phase: .installing,
-                    fractionCompleted: 0.92,
-                    message: "Scheduling relaunch..."
-                ))
-                let scriptContent = try DetachedAppSwapScriptBuilder.buildSwapAndRelaunchScript(
-                    stagedAppPath: nil,
-                    targetAppPath: resolvedTargetApp.path,
-                    parentPID: currentPID
-                )
-                let scriptURL = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("skydive-relaunch-\(UUID().uuidString).sh")
-                try scriptContent.write(to: scriptURL, atomically: true, encoding: .utf8)
-                try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
-
-                if launchDetachedSwap {
-                    try shell.spawnDetachedBashScript(scriptPath: scriptURL)
+                guard let stagedApp = findAppBundle(in: stagedDir) else {
+                    throw SkydiveUpdateError.extractedAppNotFound
                 }
 
-                onProgress(UpdateProgressSnapshot(
-                    phase: .readyToRelaunch,
-                    fractionCompleted: 1.0,
-                    message: "Restarting Skydive..."
-                ))
+                try scheduleAtomicSwap(
+                    stagedApp: stagedApp,
+                    targetApp: resolvedTargetApp,
+                    workDir: workDir,
+                    currentPID: currentPID,
+                    displayTag: "Head (\(commit.shortSHA))",
+                    launchDetachedSwap: launchDetachedSwap,
+                    onProgress: onProgress
+                )
                 return .relaunchScheduled(targetAppPath: resolvedTargetApp.path)
             } catch {
+                try? fm.removeItem(at: workDir)
                 onProgress(UpdateProgressSnapshot(
                     phase: .failed,
                     fractionCompleted: 0,
@@ -928,7 +1651,109 @@ public struct SkydiveUpdateManager: Sendable {
         }
     }
 
-    private func gitHubHeaders() -> [String: String] {
+    private func makeNightlyArchiveResult(manifest: NightlyReleaseManifest) -> UpdateCheckResult {
+        let encodedTag = manifest.tag.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? manifest.tag
+        let encodedAsset = manifest.assetName.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? manifest.assetName
+        let baseDownload = "https://github.com/\(buildInfo.gitHubRepository)/releases/download/\(encodedTag)"
+        let assetURL = URL(string: "\(baseDownload)/\(encodedAsset)")!
+        let sumsURL = URL(string: "\(baseDownload)/SHA256SUMS.txt")!
+
+        let asset = GitHubReleaseAsset(
+            name: manifest.assetName,
+            browserDownloadURL: assetURL,
+            size: 0,
+            contentType: "application/zip"
+        )
+        let checksumAsset = GitHubReleaseAsset(
+            name: "SHA256SUMS.txt",
+            browserDownloadURL: sumsURL,
+            size: 0,
+            contentType: "text/plain"
+        )
+        return UpdateCheckResult(
+            channel: .head,
+            currentVersion: buildInfo.version,
+            currentCommit: buildInfo.gitCommit,
+            strategy: .releaseArchive(
+                channel: .head,
+                displayTag: "Head (\(manifest.commit))",
+                commit: manifest.fullCommit ?? manifest.commit,
+                asset: asset,
+                checksumAsset: checksumAsset,
+                expectedSHA256: manifest.sha256
+            )
+        )
+    }
+
+    private func scheduleAtomicSwap(
+        stagedApp: URL,
+        targetApp: URL,
+        workDir: URL,
+        currentPID: Int32,
+        displayTag: String,
+        launchDetachedSwap: Bool,
+        onProgress: @escaping @Sendable (UpdateProgressSnapshot) -> Void
+    ) throws {
+        let fm = FileManager.default
+        onProgress(UpdateProgressSnapshot(
+            phase: .installing,
+            fractionCompleted: 0.94,
+            message: "Scheduling atomic reinstall..."
+        ))
+        let updaterID = UUID().uuidString.lowercased()
+        let updaterLabel = "\(SkydiveBuildInfo.defaultBundleIdentifier).updater.\(updaterID)"
+        let updaterPlistURL = fm.temporaryDirectory.appendingPathComponent("\(updaterLabel).plist")
+        let repoEnsure = buildInfo.repoRootPath.map { "\($0)/scripts/ensure_codesign_identity.sh" }
+
+        let scriptContent = try DetachedAppSwapScriptBuilder.buildSwapAndRelaunchScript(
+            stagedAppPath: stagedApp.path,
+            targetAppPath: targetApp.path,
+            parentPID: currentPID,
+            cleanupWorkDirPath: workDir.path,
+            repoEnsureIdentityScript: repoEnsure,
+            updaterLaunchAgentLabel: updaterLabel,
+            updaterPlistPath: updaterPlistURL.path
+        )
+        let scriptURL = fm.temporaryDirectory.appendingPathComponent("skydive-swap-\(updaterID).sh")
+        try scriptContent.write(to: scriptURL, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+
+        if launchDetachedSwap {
+            try shell.spawnDetachedUpdaterScript(
+                scriptPath: scriptURL,
+                updaterLabel: updaterLabel,
+                updaterPlistPath: updaterPlistURL
+            )
+        }
+
+        onProgress(UpdateProgressSnapshot(
+            phase: .readyToRelaunch,
+            fractionCompleted: 1.0,
+            message: "Restarting into \(displayTag)..."
+        ))
+    }
+
+    private func validateTargetParentWritable(_ targetApp: URL) throws {
+        let fm = FileManager.default
+        let parent = targetApp.deletingLastPathComponent()
+        if fm.fileExists(atPath: parent.path) {
+            guard fm.isWritableFile(atPath: parent.path) else {
+                throw SkydiveUpdateError.targetNotWritable(parent.path)
+            }
+        } else {
+            do {
+                try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+            } catch {
+                throw SkydiveUpdateError.targetNotWritable(parent.path)
+            }
+        }
+    }
+
+    private func publicWebHeaders() -> [String: String] {
+        ["User-Agent": "Skydive/\(buildInfo.version)"]
+    }
+
+    private func gitHubAPIHeaders() -> [String: String] {
         var headers = [
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
@@ -943,12 +1768,6 @@ public struct SkydiveUpdateManager: Sendable {
         return headers
     }
 
-    private func validGitRepoRoot() -> String? {
-        guard let root = buildInfo.repoRootPath, !root.isEmpty else { return nil }
-        let gitPath = URL(fileURLWithPath: root).appendingPathComponent(".git").path
-        return FileManager.default.fileExists(atPath: gitPath) ? root : nil
-    }
-
     private func findAppBundle(in directory: URL) -> URL? {
         let fm = FileManager.default
         let direct = directory.appendingPathComponent("Skydive.app")
@@ -960,6 +1779,24 @@ public struct SkydiveUpdateManager: Sendable {
         }
         for item in items where item.pathExtension == "app" {
             if fm.fileExists(atPath: item.appendingPathComponent("Contents/MacOS/skydive-app").path) {
+                return item
+            }
+        }
+        return nil
+    }
+
+    private func findSourceRoot(in directory: URL) -> URL? {
+        let fm = FileManager.default
+        let direct = directory.appendingPathComponent("scripts/build_app_bundle.sh")
+        if fm.fileExists(atPath: direct.path) {
+            return directory
+        }
+        guard let items = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else {
+            return nil
+        }
+        for item in items {
+            let candidate = item.appendingPathComponent("scripts/build_app_bundle.sh")
+            if fm.fileExists(atPath: candidate.path) {
                 return item
             }
         }

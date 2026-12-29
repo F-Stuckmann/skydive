@@ -38,8 +38,8 @@ struct SkydiveMacApp: App {
                 },
                 onResetAllHotkeys: { appDelegate.resetAllHotkeysToDefaults() },
                 onRefreshKeyboards: { appDelegate.refreshAttachedKeyboards() },
-                onCheckForUpdates: { appDelegate.checkForUpdates(silent: false) },
-                onInstallUpdate: { appDelegate.installLatestUpdateFromGitHub() },
+                onSelectUpdateChannel: { channel in appDelegate.selectUpdateChannel(channel) },
+                onCheckAndUpdate: { appDelegate.checkAndUpdate(silent: false, autoInstall: true) },
                 onCancelUpdate: { appDelegate.cancelActiveUpdate() },
                 onDownloadDefaultModels: { force in appDelegate.downloadDefaultModels(force: force) },
                 onCancelModelDownload: { appDelegate.cancelModelDownload() },
@@ -231,7 +231,8 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
         ) {
             showDefaultModelsSetupWindow()
         }
-        checkForUpdates(silent: true)
+        let autoInstallOnLaunch = updateManager.buildInfo.runningAppBundlePath != nil
+        checkAndUpdate(silent: true, autoInstall: autoInstallOnLaunch)
     }
 
     func showDefaultModelsSetupWindow() {
@@ -251,55 +252,76 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - GitHub Self-Update & Default Model Downloads
 
-    func checkForUpdates(silent: Bool) {
+    func selectUpdateChannel(_ channel: UpdateChannel) {
+        UpdateChannel.persist(channel)
+        viewModel.updateChannel = channel
+        cancelActiveUpdate()
+        checkAndUpdate(silent: false, autoInstall: true)
+    }
+
+    func checkAndUpdate(silent: Bool, autoInstall: Bool) {
         guard !viewModel.isCheckingOrUpdating else { return }
         if !silent {
             viewModel.isCheckingOrUpdating = true
             viewModel.updateProgress = UpdateProgressSnapshot(
                 phase: .checking,
-                fractionCompleted: 0.1,
-                message: "Checking GitHub for updates..."
+                fractionCompleted: 0.08,
+                message: "Checking \(viewModel.updateChannel.displayName)..."
             )
         }
+        let channel = viewModel.updateChannel
         activeUpdateTask?.cancel()
         activeUpdateTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let result = try await self.updateManager.checkForUpdates(source: .auto)
+                let result = try await self.updateManager.checkForUpdates(channel: channel)
                 await MainActor.run {
-                    self.viewModel.isCheckingOrUpdating = false
                     self.viewModel.availableUpdate = result
-                    switch result.strategy {
-                    case .githubReleaseArchive(let release, _, _):
+                }
+
+                switch result.strategy {
+                case .upToDate(_, _, _, let detail):
+                    await MainActor.run {
+                        self.viewModel.isCheckingOrUpdating = false
                         self.viewModel.updateProgress = UpdateProgressSnapshot(
-                            phase: .updateAvailable,
-                            fractionCompleted: 0,
-                            message: "Update available: \(release.tagName)"
+                            phase: .upToDate,
+                            fractionCompleted: 1.0,
+                            message: detail
                         )
-                    case .gitPullAndRebuild(_, let branch, let behind, let commit):
-                        let suffix = commit.isEmpty ? "" : " (\(commit))"
-                        self.viewModel.updateProgress = UpdateProgressSnapshot(
-                            phase: .updateAvailable,
-                            fractionCompleted: 0,
-                            message: "\(behind) commit(s) behind \(branch)\(suffix)"
-                        )
-                    case .upToDate(_, _, let detail):
-                        if !silent {
+                    }
+
+                case .releaseArchive(_, let displayTag, _, _, _, _):
+                    if !autoInstall {
+                        await MainActor.run {
+                            self.viewModel.isCheckingOrUpdating = false
                             self.viewModel.updateProgress = UpdateProgressSnapshot(
-                                phase: .upToDate,
-                                fractionCompleted: 1.0,
-                                message: detail
-                            )
-                        } else if let warning = result.warningMessage, !warning.isEmpty {
-                            self.viewModel.updateProgress = .idle
-                        } else {
-                            self.viewModel.updateProgress = UpdateProgressSnapshot(
-                                phase: .upToDate,
-                                fractionCompleted: 1.0,
-                                message: detail
+                                phase: .updateAvailable,
+                                fractionCompleted: 0,
+                                message: "Update available: \(displayTag)"
                             )
                         }
+                        return
                     }
+                    await self.performAutoInstall(plan: result)
+
+                case .sourceTarballBuild(let commit, _, _):
+                    if !autoInstall {
+                        await MainActor.run {
+                            self.viewModel.isCheckingOrUpdating = false
+                            self.viewModel.updateProgress = UpdateProgressSnapshot(
+                                phase: .updateAvailable,
+                                fractionCompleted: 0,
+                                message: "Update available: Head (\(commit.shortSHA))"
+                            )
+                        }
+                        return
+                    }
+                    await self.performAutoInstall(plan: result)
+                }
+            } catch is CancellationError {
+                await MainActor.run {
+                    self.viewModel.isCheckingOrUpdating = false
+                    self.viewModel.updateProgress = .idle
                 }
             } catch {
                 await MainActor.run {
@@ -310,74 +332,61 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
                             fractionCompleted: 0,
                             message: error.localizedDescription
                         )
+                    } else {
+                        self.viewModel.updateProgress = .idle
                     }
                 }
             }
         }
     }
 
-    func installLatestUpdateFromGitHub() {
-        guard !viewModel.isCheckingOrUpdating else { return }
-        viewModel.isCheckingOrUpdating = true
-        viewModel.updateProgress = UpdateProgressSnapshot(
-            phase: .checking,
-            fractionCompleted: 0.05,
-            message: "Checking GitHub for latest version..."
-        )
-        activeUpdateTask?.cancel()
-        activeUpdateTask = Task { [weak self] in
-            guard let self else { return }
-            do {
-                let checked: UpdateCheckResult
-                if let cached = self.viewModel.availableUpdate, cached.hasUpdate {
-                    checked = cached
-                } else {
-                    let autoResult = try await self.updateManager.checkForUpdates(source: .auto)
-                    if autoResult.hasUpdate {
-                        checked = autoResult
-                    } else {
-                        checked = try await self.updateManager.checkForUpdates(source: .auto, forceReinstall: true)
+    private func performAutoInstall(plan: UpdateCheckResult) async {
+        await MainActor.run {
+            self.viewModel.isCheckingOrUpdating = true
+        }
+        do {
+            let outcome = try await self.updateManager.performUpdate(plan: plan) { [weak self] snapshot in
+                Task { @MainActor [weak self] in
+                    self?.viewModel.updateProgress = snapshot
+                }
+            }
+            switch outcome {
+            case .relaunchScheduled:
+                // If actively dictating or processing, wait briefly until idle (max 15s) before terminating.
+                for _ in 0..<60 {
+                    let isBusy = await MainActor.run {
+                        self.viewModel.state.isListening || self.viewModel.state.isProcessing
                     }
+                    if !isBusy { break }
+                    try? await Task.sleep(nanoseconds: 250_000_000)
                 }
-
                 await MainActor.run {
-                    self.viewModel.availableUpdate = checked
+                    SkydiveRuntimeLogger.shared.info("updater", "update staged; terminating for relaunch")
+                    NSApplication.shared.terminate(nil)
                 }
-
-                let outcome = try await self.updateManager.performUpdate(plan: checked) { [weak self] snapshot in
-                    Task { @MainActor [weak self] in
-                        self?.viewModel.updateProgress = snapshot
-                    }
-                }
-
-                await MainActor.run {
-                    switch outcome {
-                    case .relaunchScheduled:
-                        SkydiveRuntimeLogger.shared.info("updater", "update staged; terminating for relaunch")
-                        NSApplication.shared.terminate(nil)
-                    case .alreadyUpToDate(let detail):
-                        self.viewModel.isCheckingOrUpdating = false
-                        self.viewModel.updateProgress = UpdateProgressSnapshot(
-                            phase: .upToDate,
-                            fractionCompleted: 1.0,
-                            message: detail
-                        )
-                    }
-                }
-            } catch is CancellationError {
-                await MainActor.run {
-                    self.viewModel.isCheckingOrUpdating = false
-                    self.viewModel.updateProgress = .idle
-                }
-            } catch {
+            case .alreadyUpToDate(let detail):
                 await MainActor.run {
                     self.viewModel.isCheckingOrUpdating = false
                     self.viewModel.updateProgress = UpdateProgressSnapshot(
-                        phase: .failed,
-                        fractionCompleted: 0,
-                        message: error.localizedDescription
+                        phase: .upToDate,
+                        fractionCompleted: 1.0,
+                        message: detail
                     )
                 }
+            }
+        } catch is CancellationError {
+            await MainActor.run {
+                self.viewModel.isCheckingOrUpdating = false
+                self.viewModel.updateProgress = .idle
+            }
+        } catch {
+            await MainActor.run {
+                self.viewModel.isCheckingOrUpdating = false
+                self.viewModel.updateProgress = UpdateProgressSnapshot(
+                    phase: .failed,
+                    fractionCompleted: 0,
+                    message: error.localizedDescription
+                )
             }
         }
     }

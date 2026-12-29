@@ -628,9 +628,151 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
         XCTAssertTrue(swiftBuildLines.contains { $0.contains("--product skydive") && !$0.contains("--product skydive-app") })
     }
 
-    // MARK: - 6. SkydiveUpdateManager & DetachedAppSwapScriptBuilder
+    // MARK: - 6. UpdateChannel, GitCommitMatcher, GitHubPublicParsers, SkydiveUpdateManager & DetachedAppSwapScriptBuilder
 
-    func testUpdateManagerStrategiesAndSwapScriptBuilder() async throws {
+    func testUpdateChannelPersistenceAndParsing() {
+        XCTAssertEqual(UpdateChannel.parse("releases"), .releases)
+        XCTAssertEqual(UpdateChannel.parse("RELEASE"), .releases)
+        XCTAssertEqual(UpdateChannel.parse("stable"), .releases)
+        XCTAssertEqual(UpdateChannel.parse("head"), .head)
+        XCTAssertEqual(UpdateChannel.parse("Nightly"), .head)
+        XCTAssertEqual(UpdateChannel.parse("git"), .head)
+        XCTAssertEqual(UpdateChannel.parse("main"), .head)
+        XCTAssertEqual(UpdateChannel.parse("master"), .head)
+        XCTAssertNil(UpdateChannel.parse(""))
+        XCTAssertNil(UpdateChannel.parse("beta"))
+        XCTAssertNil(UpdateChannel.parse("auto"))
+
+        let suiteName = "com.skydive.test.updatechannel.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        XCTAssertEqual(UpdateChannel.loadPersisted(defaults: defaults), .releases)
+        UpdateChannel.persist(.head, defaults: defaults)
+        XCTAssertEqual(UpdateChannel.loadPersisted(defaults: defaults), .head)
+        // Env override takes precedence over persisted setting.
+        XCTAssertEqual(
+            UpdateChannel.resolveCurrent(environment: [UpdateChannel.envKey: "releases"], defaults: defaults),
+            .releases
+        )
+        // Invalid env override falls back to persisted value.
+        XCTAssertEqual(
+            UpdateChannel.resolveCurrent(environment: [UpdateChannel.envKey: "invalid"], defaults: defaults),
+            .head
+        )
+    }
+
+    func testGitCommitMatcherEdgeCases() {
+        XCTAssertTrue(GitCommitMatcher.matches("818ded8", "818ded8abcdef0123456789abcdef0123456789a"))
+        XCTAssertTrue(GitCommitMatcher.matches("818DED8ABCDEF0", "818ded8"))
+        XCTAssertFalse(GitCommitMatcher.matches("818ded8", "9999999"))
+        XCTAssertFalse(GitCommitMatcher.matches(nil, "818ded8"))
+        XCTAssertFalse(GitCommitMatcher.matches("unknown", "818ded8"))
+        XCTAssertFalse(GitCommitMatcher.matches("", "818ded8"))
+        XCTAssertFalse(GitCommitMatcher.matches("818de", "818ded8")) // < 7 chars
+        XCTAssertFalse(GitCommitMatcher.matches("818dedz", "818dedz")) // non-hex
+        XCTAssertNil(GitCommitMatcher.normalize(String(repeating: "a", count: 41)))
+        XCTAssertEqual(GitCommitMatcher.normalize("  AbCdEf1  "), "abcdef1")
+    }
+
+    func testGitHubPublicParsersEdgeCases() {
+        XCTAssertNoThrow(try GitHubPublicParsers.validateRepositorySlug("F-Stuckmann/skydive"))
+        XCTAssertNoThrow(try GitHubPublicParsers.validateRepositorySlug("my_org.1/my-repo.2"))
+        for bad in ["", "onlyrepo", "a/b/c", "../evil/repo", "owner/..", "bad slug/repo", "owner/repo?x=1"] {
+            XCTAssertThrowsError(try GitHubPublicParsers.validateRepositorySlug(bad), "Expected throw for '\(bad)'")
+        }
+
+        XCTAssertEqual(
+            GitHubPublicParsers.parseReleaseTag(fromRedirectURL: URL(string: "https://github.com/F-Stuckmann/skydive/releases/tag/v0.3.1")!),
+            "v0.3.1"
+        )
+        XCTAssertEqual(
+            GitHubPublicParsers.parseReleaseTag(fromRedirectURL: URL(string: "https://github.com/F-Stuckmann/skydive/releases/tag/v1.0.0%2Bbuild.1")!),
+            "v1.0.0+build.1"
+        )
+        XCTAssertNil(
+            GitHubPublicParsers.parseReleaseTag(fromRedirectURL: URL(string: "https://github.com/F-Stuckmann/skydive/releases")!)
+        )
+        XCTAssertNil(
+            GitHubPublicParsers.parseReleaseTag(fromRedirectURL: URL(string: "https://github.com/F-Stuckmann/skydive")!)
+        )
+
+        let atomXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom">
+          <entry>
+            <id>tag:github.com,2008:Grit::Commit/818ded8abcdef0123456789abcdef0123456789a</id>
+            <updated>2026-12-29T10:00:00Z</updated>
+            <title>Bump version &amp; fix updater</title>
+          </entry>
+          <entry>
+            <id>tag:github.com,2008:Grit::Commit/1111111abcdef0123456789abcdef0123456789a</id>
+            <updated>2026-12-28T10:00:00Z</updated>
+            <title>Older commit</title>
+          </entry>
+        </feed>
+        """
+        let parsedCommit = GitHubPublicParsers.parseLatestCommit(fromAtomFeed: atomXML)
+        XCTAssertEqual(parsedCommit?.sha, "818ded8abcdef0123456789abcdef0123456789a")
+        XCTAssertEqual(parsedCommit?.shortSHA, "818ded8")
+        XCTAssertEqual(parsedCommit?.message, "Bump version & fix updater")
+        XCTAssertEqual(parsedCommit?.date, "2026-12-29T10:00:00Z")
+
+        let commitURLAtom = """
+        <feed><entry><link href="https://github.com/o/r/commit/abcdef1234567890"/></entry></feed>
+        """
+        XCTAssertEqual(GitHubPublicParsers.parseLatestCommit(fromAtomFeed: commitURLAtom)?.shortSHA, "abcdef1")
+        XCTAssertNil(GitHubPublicParsers.parseLatestCommit(fromAtomFeed: ""))
+        XCTAssertNil(GitHubPublicParsers.parseLatestCommit(fromAtomFeed: "<feed></feed>"))
+
+        XCTAssertEqual(
+            GitHubPublicParsers.selectPreferredMacOSZipName(from: [
+                "Skydive-v0.3.1-macos-arm64.dmg",
+                "Skydive-v0.3.1-linux-x64.zip",
+                "Skydive-v0.3.1-macos-universal.zip",
+                "Skydive-v0.3.1-macos-arm64.zip",
+            ]),
+            "Skydive-v0.3.1-macos-arm64.zip"
+        )
+        XCTAssertEqual(
+            GitHubPublicParsers.selectPreferredMacOSZipName(from: [
+                "Skydive-v0.3.1-macos-x86_64.zip",
+                "Skydive-v0.3.1-macos-universal.zip",
+            ]),
+            "Skydive-v0.3.1-macos-universal.zip"
+        )
+        XCTAssertNil(GitHubPublicParsers.selectPreferredMacOSZipName(from: ["Skydive-v0.3.1-macos-arm64.dmg"]))
+    }
+
+    func testBuildInfoParsesUpdateChannelAndFormatsCommit() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fakeApp = dir.appendingPathComponent("Skydive.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeApp.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+        let plist = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0"><dict>
+          <key>CFBundleIdentifier</key><string>com.skydive.macos</string>
+          <key>CFBundleShortVersionString</key><string>0.3.1</string>
+          <key>CFBundleVersion</key><string>5</string>
+          <key>SkydiveGitCommit</key><string>818ded8</string>
+          <key>SkydiveUpdateChannel</key><string>head</string>
+        </dict></plist>
+        """
+        try plist.write(to: fakeApp.appendingPathComponent("Contents/Info.plist"), atomically: true, encoding: .utf8)
+
+        let bundle = try XCTUnwrap(Bundle(url: fakeApp))
+        let info = SkydiveBuildInfo.current(bundle: bundle, environment: [:])
+        XCTAssertEqual(info.updateChannel, .head)
+        XCTAssertEqual(info.displayVersionWithCommit, "v0.3.1 · 818ded8")
+
+        let unknownCommit = SkydiveBuildInfo(version: "0.3.1", buildNumber: "5", gitCommit: "unknown")
+        XCTAssertEqual(unknownCommit.displayVersionWithCommit, "v0.3.1")
+    }
+
+    func testUpdateManagerReleasesChannelAndErrorPropagation() async throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
 
@@ -657,66 +799,82 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
             assets: [zipAsset, sumsAsset]
         )
 
-        // 1. Newer GitHub Release selects .githubReleaseArchive
+        // 1. Newer GitHub Release selects .releaseArchive
         let ghTransport = MockGitHubTransport(latestRelease: releaseV3, fileData: [:], dataByURL: [:])
-        let shell = MockShellRunner()
         let updater = SkydiveUpdateManager(
             buildInfo: SkydiveBuildInfo(version: "0.2.0", buildNumber: "2", repoRootPath: nil),
             transport: ghTransport,
-            shell: shell
+            shell: MockShellRunner()
         )
-        let check1 = try await updater.checkForUpdates(source: .auto)
-        if case .githubReleaseArchive(let rel, let asset, let sums) = check1.strategy {
-            XCTAssertEqual(rel.tagName, "v0.3.0")
+        let checkNewer = try await updater.checkForUpdates(channel: .releases)
+        if case .releaseArchive(let channel, let tag, _, let asset, let sums, _) = checkNewer.strategy {
+            XCTAssertEqual(channel, .releases)
+            XCTAssertEqual(tag, "v0.3.0")
             XCTAssertEqual(asset.name, zipAsset.name)
             XCTAssertEqual(sums?.name, sumsAsset.name)
         } else {
-            XCTFail("Expected .githubReleaseArchive, got \(check1.strategy)")
+            XCTFail("Expected .releaseArchive, got \(checkNewer.strategy)")
         }
 
-        // 2. HTTP 404 (no releases) + clean local git repo behind origin -> .gitPullAndRebuild
-        let fakeRepo = dir.appendingPathComponent("repo", isDirectory: true)
-        try FileManager.default.createDirectory(at: fakeRepo.appendingPathComponent(".git"), withIntermediateDirectories: true)
-        let gitShell = MockShellRunner(outputs: [
-            "fetch": ShellCommandResult(exitCode: 0, stdout: ""),
-            "status": ShellCommandResult(exitCode: 0, stdout: ""),
-            "rev-parse --abbrev-ref": ShellCommandResult(exitCode: 0, stdout: "master\n"),
-            "rev-list": ShellCommandResult(exitCode: 0, stdout: "0\t3\n"),
-            "rev-parse --short": ShellCommandResult(exitCode: 0, stdout: "abc1234\n"),
-        ])
-        let gitUpdater = SkydiveUpdateManager(
-            buildInfo: SkydiveBuildInfo(version: "0.2.0", buildNumber: "2", repoRootPath: fakeRepo.path),
-            transport: MockGitHubTransport(latestRelease: nil, fileData: [:], dataByURL: [:]),
-            shell: gitShell
+        // 2. Same or newer installed version -> .upToDate (never auto-reinstalls)
+        let sameUpdater = SkydiveUpdateManager(
+            buildInfo: SkydiveBuildInfo(version: "0.3.0", buildNumber: "2"),
+            transport: ghTransport,
+            shell: MockShellRunner()
         )
-        let check2 = try await gitUpdater.checkForUpdates(source: .auto)
-        if case .gitPullAndRebuild(let root, let branch, let behind, let commit) = check2.strategy {
-            XCTAssertEqual(root, fakeRepo.path)
-            XCTAssertEqual(branch, "master")
-            XCTAssertEqual(behind, 3)
-            XCTAssertEqual(commit, "abc1234")
-        } else {
-            XCTFail("Expected .gitPullAndRebuild, got \(check2.strategy)")
+        let checkSame = try await sameUpdater.checkForUpdates(channel: .releases)
+        XCTAssertFalse(checkSame.hasUpdate)
+
+        let aheadUpdater = SkydiveUpdateManager(
+            buildInfo: SkydiveBuildInfo(version: "0.4.0", buildNumber: "2"),
+            transport: ghTransport,
+            shell: MockShellRunner()
+        )
+        let checkAhead = try await aheadUpdater.checkForUpdates(channel: .releases)
+        XCTAssertFalse(checkAhead.hasUpdate)
+
+        // 3. Prerelease version upgrades to stable release of same core version
+        let preUpdater = SkydiveUpdateManager(
+            buildInfo: SkydiveBuildInfo(version: "0.3.0-nightly.1", buildNumber: "2"),
+            transport: ghTransport,
+            shell: MockShellRunner()
+        )
+        let checkPre = try await preUpdater.checkForUpdates(channel: .releases)
+        XCTAssertTrue(checkPre.hasUpdate)
+
+        // 4. No releases published -> .upToDate
+        let noReleaseUpdater = SkydiveUpdateManager(
+            buildInfo: SkydiveBuildInfo(version: "0.3.0", buildNumber: "2"),
+            transport: MockGitHubTransport(latestRelease: nil, fileData: [:], dataByURL: [:]),
+            shell: MockShellRunner()
+        )
+        let checkEmpty = try await noReleaseUpdater.checkForUpdates(channel: .releases)
+        XCTAssertFalse(checkEmpty.hasUpdate)
+
+        // 5. Network/HTTP error MUST throw (never swallowed into .upToDate)
+        let failingUpdater = SkydiveUpdateManager(
+            buildInfo: SkydiveBuildInfo(version: "0.3.0", buildNumber: "2"),
+            transport: MockGitHubTransport(
+                latestRelease: nil,
+                releaseError: SkydiveUpdateError.httpError(statusCode: 503, url: "https://github.com/F-Stuckmann/skydive/releases/latest"),
+                fileData: [:],
+                dataByURL: [:]
+            ),
+            shell: MockShellRunner()
+        )
+        do {
+            _ = try await failingUpdater.checkForUpdates(channel: .releases)
+            XCTFail("Expected HTTP error to propagate")
+        } catch let err as SkydiveUpdateError {
+            if case .httpError(let code, _) = err {
+                XCTAssertEqual(code, 503)
+            } else {
+                XCTFail("Unexpected error: \(err)")
+            }
         }
 
-        // 3. Dirty working tree refuses pull cleanly
-        let dirtyShell = MockShellRunner(outputs: [
-            "fetch": ShellCommandResult(exitCode: 0, stdout: ""),
-            "status": ShellCommandResult(exitCode: 0, stdout: " M README.md\n"),
-            "rev-parse --abbrev-ref": ShellCommandResult(exitCode: 0, stdout: "master\n"),
-            "rev-list": ShellCommandResult(exitCode: 0, stdout: "0\t2\n"),
-            "rev-parse --short": ShellCommandResult(exitCode: 0, stdout: "def5678\n"),
-        ])
-        let dirtyUpdater = SkydiveUpdateManager(
-            buildInfo: SkydiveBuildInfo(version: "0.2.0", buildNumber: "2", repoRootPath: fakeRepo.path),
-            transport: MockGitHubTransport(latestRelease: nil, fileData: [:], dataByURL: [:]),
-            shell: dirtyShell
-        )
-        let check3 = try await dirtyUpdater.checkForUpdates(source: .auto)
-        XCTAssertFalse(check3.hasUpdate)
-        XCTAssertNotNil(check3.warningMessage)
-
-        // 4. Release download rejects SHA-256 mismatch
+        // 6. Release download rejects SHA-256 mismatch and cleans up temp workDir
+        let beforeTemp = Set((try? FileManager.default.contentsOfDirectory(atPath: FileManager.default.temporaryDirectory.path)) ?? [])
         let badSums = "0000000000000000000000000000000000000000000000000000000000000000  Skydive-v0.3.0-macos-arm64.zip\n"
         let mismatchUpdater = SkydiveUpdateManager(
             buildInfo: SkydiveBuildInfo(version: "0.2.0", buildNumber: "2"),
@@ -729,7 +887,7 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
         )
         do {
             _ = try await mismatchUpdater.performUpdate(
-                plan: check1,
+                plan: checkNewer,
                 targetAppURL: dir.appendingPathComponent("Skydive.app"),
                 launchDetachedSwap: false
             )
@@ -737,22 +895,197 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
         } catch let err as SkydiveUpdateError {
             if case .checksumMismatch = err {} else { XCTFail("Wrong error: \(err)") }
         }
+        let afterTemp = Set((try? FileManager.default.contentsOfDirectory(atPath: FileManager.default.temporaryDirectory.path)) ?? [])
+        let leaked = afterTemp.subtracting(beforeTemp).filter { $0.hasPrefix("skydive-update-") }
+        XCTAssertTrue(leaked.isEmpty, "Updater temp dirs leaked: \(leaked)")
+    }
 
-        // 5. DetachedAppSwapScriptBuilder quoting & path safety
-        XCTAssertThrowsError(try DetachedAppSwapScriptBuilder.buildSwapAndRelaunchScript(stagedAppPath: nil, targetAppPath: "/", parentPID: 123))
-        XCTAssertThrowsError(try DetachedAppSwapScriptBuilder.buildSwapAndRelaunchScript(stagedAppPath: nil, targetAppPath: "/Applications", parentPID: 123))
-        XCTAssertThrowsError(try DetachedAppSwapScriptBuilder.buildSwapAndRelaunchScript(stagedAppPath: nil, targetAppPath: "/tmp/notanapp", parentPID: 123))
+    func testUpdateManagerHeadNightlyChannelAndSourceTarballBuild() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let headSHA = "a1b2c3d4e5f67890a1b2c3d4e5f67890a1b2c3d4"
+        let oldSHA = "1111111222222222333333334444444455555555"
+        let headCommit = GitCommitInfo(sha: headSHA, message: "Latest commit", date: "2026-12-29T12:00:00Z")
+        let nightlyManifest = NightlyReleaseManifest(
+            tag: "nightly",
+            version: "0.3.1",
+            commit: "a1b2c3d",
+            fullCommit: headSHA,
+            publishedAt: "2026-12-29T12:05:00Z",
+            assetName: "Skydive-nightly-macos-arm64.zip",
+            sha256: String(repeating: "a", count: 64)
+        )
+
+        // 1. Prebuilt nightly matches HEAD -> .releaseArchive (works with NO Swift toolchain)
+        let nightlyUpdater = SkydiveUpdateManager(
+            buildInfo: SkydiveBuildInfo(version: "0.3.1", buildNumber: "2", gitCommit: "1111111"),
+            transport: MockGitHubTransport(
+                latestRelease: nil,
+                nightlyManifest: nightlyManifest,
+                headCommit: headCommit,
+                fileData: [:],
+                dataByURL: [:]
+            ),
+            shell: MockShellRunner(swiftToolchainAvailable: false)
+        )
+        let nightlyPlan = try await nightlyUpdater.checkForUpdates(channel: .head)
+        if case .releaseArchive(let channel, let tag, _, let asset, _, let sha) = nightlyPlan.strategy {
+            XCTAssertEqual(channel, .head)
+            XCTAssertEqual(tag, "Head (a1b2c3d)")
+            XCTAssertEqual(asset.name, "Skydive-nightly-macos-arm64.zip")
+            XCTAssertEqual(sha, String(repeating: "a", count: 64))
+        } else {
+            XCTFail("Expected nightly .releaseArchive, got \(nightlyPlan.strategy)")
+        }
+
+        // 2. Installed commit matches nightly -> .upToDate
+        let currentNightlyUpdater = SkydiveUpdateManager(
+            buildInfo: SkydiveBuildInfo(version: "0.3.1", buildNumber: "2", gitCommit: "a1b2c3d"),
+            transport: MockGitHubTransport(
+                latestRelease: nil,
+                nightlyManifest: nightlyManifest,
+                headCommit: headCommit,
+                fileData: [:],
+                dataByURL: [:]
+            ),
+            shell: MockShellRunner(swiftToolchainAvailable: false)
+        )
+        let currentNightlyPlan = try await currentNightlyUpdater.checkForUpdates(channel: .head)
+        XCTAssertFalse(currentNightlyPlan.hasUpdate)
+
+        // 3. Unknown or nil gitCommit triggers update instead of falsely reporting up to date
+        let unknownCommitUpdater = SkydiveUpdateManager(
+            buildInfo: SkydiveBuildInfo(version: "0.3.1", buildNumber: "2", gitCommit: "unknown"),
+            transport: MockGitHubTransport(
+                latestRelease: nil,
+                nightlyManifest: nightlyManifest,
+                headCommit: headCommit,
+                fileData: [:],
+                dataByURL: [:]
+            ),
+            shell: MockShellRunner(swiftToolchainAvailable: false)
+        )
+        let unknownCommitPlan = try await unknownCommitUpdater.checkForUpdates(channel: .head)
+        XCTAssertTrue(unknownCommitPlan.hasUpdate)
+
+        // 4. HEAD ahead of nightly + Swift toolchain -> .sourceTarballBuild & staged build invocation
+        let staleNightly = NightlyReleaseManifest(
+            tag: "nightly",
+            version: "0.3.1",
+            commit: "1111111",
+            fullCommit: oldSHA,
+            assetName: "Skydive-nightly-macos-arm64.zip"
+        )
+        let tarballURL = URL(string: "https://github.com/F-Stuckmann/skydive/archive/\(headSHA).tar.gz")!
+        let recordedShell = RecordingShellRunner(swiftToolchainAvailable: true) { executable, arguments, _ in
+            if executable == "/usr/bin/tar", let idx = arguments.firstIndex(of: "-C"), idx + 1 < arguments.count {
+                let srcRoot = URL(fileURLWithPath: arguments[idx + 1]).appendingPathComponent("skydive-\(headSHA)")
+                try FileManager.default.createDirectory(at: srcRoot.appendingPathComponent("scripts"), withIntermediateDirectories: true)
+                try Data("#!/bin/sh\n".utf8).write(to: srcRoot.appendingPathComponent("scripts/build_app_bundle.sh"))
+            }
+            if executable == "/bin/bash", let idx = arguments.firstIndex(of: "--install-dir"), idx + 1 < arguments.count {
+                let stagedApp = URL(fileURLWithPath: arguments[idx + 1]).appendingPathComponent("Skydive.app/Contents/MacOS")
+                try FileManager.default.createDirectory(at: stagedApp, withIntermediateDirectories: true)
+                let bin = stagedApp.appendingPathComponent("skydive-app")
+                try Data("#!/bin/sh\n".utf8).write(to: bin)
+                try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bin.path)
+            }
+            return ShellCommandResult(exitCode: 0, stdout: "")
+        }
+        let sourceUpdater = SkydiveUpdateManager(
+            buildInfo: SkydiveBuildInfo(version: "0.3.1", buildNumber: "2", gitCommit: "1111111"),
+            transport: MockGitHubTransport(
+                latestRelease: nil,
+                nightlyManifest: staleNightly,
+                headCommit: headCommit,
+                fileData: [tarballURL: Data("fake-tarball".utf8)],
+                dataByURL: [:]
+            ),
+            shell: recordedShell
+        )
+        let srcPlan = try await sourceUpdater.checkForUpdates(channel: .head)
+        if case .sourceTarballBuild(let commit, let url, _) = srcPlan.strategy {
+            XCTAssertEqual(commit.shortSHA, "a1b2c3d")
+            XCTAssertEqual(url, tarballURL)
+        } else {
+            XCTFail("Expected .sourceTarballBuild, got \(srcPlan.strategy)")
+        }
+
+        let targetApp = dir.appendingPathComponent("Skydive.app")
+        let outcome = try await sourceUpdater.performUpdate(
+            plan: srcPlan,
+            targetAppURL: targetApp,
+            launchDetachedSwap: false
+        )
+        XCTAssertEqual(outcome, .relaunchScheduled(targetAppPath: targetApp.path))
+        let buildCall = try XCTUnwrap(recordedShell.calls.first(where: { $0.executable == "/bin/bash" }))
+        XCTAssertTrue(buildCall.arguments.contains("--no-launch-agent"))
+        XCTAssertTrue(buildCall.arguments.contains("--commit"))
+        XCTAssertTrue(buildCall.arguments.contains("a1b2c3d"))
+        XCTAssertTrue(buildCall.arguments.contains("--channel"))
+        XCTAssertTrue(buildCall.arguments.contains("head"))
+        XCTAssertTrue(buildCall.arguments.contains("--scratch-path"))
+        XCTAssertEqual(buildCall.environment?["CI"], "1")
+        // Verify install-dir was a staging directory, NOT the live targetApp parent dir.
+        if let instIdx = buildCall.arguments.firstIndex(of: "--install-dir"), instIdx + 1 < buildCall.arguments.count {
+            XCTAssertNotEqual(buildCall.arguments[instIdx + 1], targetApp.deletingLastPathComponent().path)
+        } else {
+            XCTFail("Missing --install-dir argument")
+        }
+
+        // 5. No nightly release + no Swift toolchain -> throws clear .noUpdateSourceAvailable
+        let noSourceUpdater = SkydiveUpdateManager(
+            buildInfo: SkydiveBuildInfo(version: "0.3.1", buildNumber: "2", gitCommit: "1111111"),
+            transport: MockGitHubTransport(
+                latestRelease: nil,
+                nightlyManifest: nil,
+                headCommit: headCommit,
+                fileData: [:],
+                dataByURL: [:]
+            ),
+            shell: MockShellRunner(swiftToolchainAvailable: false)
+        )
+        do {
+            _ = try await noSourceUpdater.checkForUpdates(channel: .head)
+            XCTFail("Expected noUpdateSourceAvailable error")
+        } catch let err as SkydiveUpdateError {
+            if case .noUpdateSourceAvailable = err {} else { XCTFail("Wrong error: \(err)") }
+        }
+    }
+
+    func testSwapScriptBuilderSafetyAndLiveShellPipeDeadlockResistance() async throws {
+        // 1. Unsafe targetAppPath rejected
+        XCTAssertThrowsError(try DetachedAppSwapScriptBuilder.buildSwapAndRelaunchScript(stagedAppPath: "/tmp/s/Skydive.app", targetAppPath: "/", parentPID: 123))
+        XCTAssertThrowsError(try DetachedAppSwapScriptBuilder.buildSwapAndRelaunchScript(stagedAppPath: "/tmp/s/Skydive.app", targetAppPath: "/Applications", parentPID: 123))
+        XCTAssertThrowsError(try DetachedAppSwapScriptBuilder.buildSwapAndRelaunchScript(stagedAppPath: "/tmp/s/Skydive.app", targetAppPath: "/tmp/notanapp", parentPID: 123))
+        XCTAssertThrowsError(try DetachedAppSwapScriptBuilder.buildSwapAndRelaunchScript(stagedAppPath: "/tmp/s/Skydive.app", targetAppPath: "relative/Skydive.app", parentPID: 123))
 
         let script = try DetachedAppSwapScriptBuilder.buildSwapAndRelaunchScript(
             stagedAppPath: "/tmp/it's staged/Skydive.app",
             targetAppPath: "/Users/me/My Apps/Skydive.app",
-            parentPID: 4242
+            parentPID: 4242,
+            cleanupWorkDirPath: "/tmp/skydive-update-abc123",
+            updaterLaunchAgentLabel: "com.skydive.macos.updater.test",
+            updaterPlistPath: "/tmp/com.skydive.macos.updater.test.plist"
         )
         XCTAssertTrue(script.contains("'/Users/me/My Apps/Skydive.app'"))
         XCTAssertTrue(script.contains("'/tmp/it'\\''s staged/Skydive.app'"))
         XCTAssertTrue(script.contains("PARENT_PID=4242"))
+        XCTAssertTrue(script.contains("updater.log"))
+        XCTAssertTrue(script.contains("grep -Eq 'Signature=adhoc|TeamIdentifier=not set'"))
         XCTAssertTrue(script.contains("BACKUP_APP="))
+        XCTAssertTrue(script.contains("CLEANUP_DIR='/tmp/skydive-update-abc123'"))
         XCTAssertTrue(script.contains("launchctl kickstart"))
+        XCTAssertTrue(script.contains("launchctl bootout"))
+
+        // 2. Concurrent stdout + stderr (>128 KB each) completes with full output and zero pipe deadlock
+        let runner = LiveUpdateShellCommandRunner()
+        let cmd = "python3 -c 'import sys; sys.stdout.write(\"O\" * 200000); sys.stdout.flush(); sys.stderr.write(\"E\" * 200000); sys.stderr.flush()'"
+        let res = try await runner.run(executable: "/bin/bash", arguments: ["-c", cmd], currentDirectory: nil)
+        XCTAssertEqual(res.exitCode, 0)
+        XCTAssertEqual(res.stdout.count, 200_000)
+        XCTAssertEqual(res.stderr.count, 200_000)
     }
 
     // MARK: - Helpers & Mocks
@@ -918,11 +1251,23 @@ private final class MockModelDownloadTransport: ModelDownloadTransport, @uncheck
 
 private struct MockGitHubTransport: GitHubReleaseTransport {
     let latestRelease: GitHubReleaseInfo?
+    var releaseError: Error? = nil
+    var nightlyManifest: NightlyReleaseManifest? = nil
+    var headCommit: GitCommitInfo? = nil
     let fileData: [URL: Data]
     let dataByURL: [URL: (Data, Int)]
 
     func fetchLatestRelease(repository: String, headers: [String: String]) async throws -> GitHubReleaseInfo? {
-        latestRelease
+        if let releaseError { throw releaseError }
+        return latestRelease
+    }
+
+    func fetchNightlyManifest(repository: String, headers: [String: String]) async throws -> NightlyReleaseManifest? {
+        nightlyManifest
+    }
+
+    func fetchLatestHeadCommit(repository: String, headers: [String: String]) async throws -> GitCommitInfo? {
+        headCommit
     }
 
     func fetchData(from url: URL, headers: [String: String]) async throws -> (Data, Int) {
@@ -946,8 +1291,14 @@ private struct MockGitHubTransport: GitHubReleaseTransport {
 
 private struct MockShellRunner: UpdateShellCommandRunning {
     var outputs: [String: ShellCommandResult] = [:]
+    var swiftToolchainAvailable: Bool = false
 
-    func run(executable: String, arguments: [String], currentDirectory: URL?) async throws -> ShellCommandResult {
+    func run(
+        executable: String,
+        arguments: [String],
+        currentDirectory: URL?,
+        environment: [String: String]?
+    ) async throws -> ShellCommandResult {
         let joined = arguments.joined(separator: " ")
         for (key, res) in outputs.sorted(by: { $0.key.count > $1.key.count }) {
             if joined.contains(key) {
@@ -957,5 +1308,52 @@ private struct MockShellRunner: UpdateShellCommandRunning {
         return ShellCommandResult(exitCode: 0, stdout: "")
     }
 
-    func spawnDetachedBashScript(scriptPath: URL) throws {}
+    func isSwiftToolchainAvailable() async -> Bool {
+        swiftToolchainAvailable
+    }
+
+    func spawnDetachedUpdaterScript(scriptPath: URL, updaterLabel: String, updaterPlistPath: URL?) throws {}
+}
+
+private final class RecordingShellRunner: UpdateShellCommandRunning, @unchecked Sendable {
+    struct Call: Sendable {
+        let executable: String
+        let arguments: [String]
+        let environment: [String: String]?
+    }
+
+    private let lock = NSLock()
+    private let toolchainAvailable: Bool
+    private let handler: @Sendable (String, [String], [String: String]?) throws -> ShellCommandResult
+    private var recordedCalls: [Call] = []
+
+    var calls: [Call] {
+        lock.withLock { recordedCalls }
+    }
+
+    init(
+        swiftToolchainAvailable: Bool,
+        handler: @escaping @Sendable (String, [String], [String: String]?) throws -> ShellCommandResult
+    ) {
+        self.toolchainAvailable = swiftToolchainAvailable
+        self.handler = handler
+    }
+
+    func run(
+        executable: String,
+        arguments: [String],
+        currentDirectory: URL?,
+        environment: [String: String]?
+    ) async throws -> ShellCommandResult {
+        lock.withLock {
+            recordedCalls.append(Call(executable: executable, arguments: arguments, environment: environment))
+        }
+        return try handler(executable, arguments, environment)
+    }
+
+    func isSwiftToolchainAvailable() async -> Bool {
+        toolchainAvailable
+    }
+
+    func spawnDetachedUpdaterScript(scriptPath: URL, updaterLabel: String, updaterPlistPath: URL?) throws {}
 }

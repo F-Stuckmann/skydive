@@ -3315,10 +3315,14 @@ struct SkydiveCLI {
 
     private static func runVersion() {
         let info = SkydiveBuildInfo.current()
-        print("Skydive \(info.displayVersion) (build \(info.buildNumber))")
+        print("Skydive \(info.displayVersionWithCommit) (build \(info.buildNumber))")
         if let commit = info.gitCommit {
             print("Commit     : \(commit)")
         }
+        if let builtChannel = info.updateChannel {
+            print("Built Chan : \(builtChannel.displayName)")
+        }
+        print("Update Chan: \(UpdateChannel.resolveCurrent().displayName)")
         print("GitHub     : \(info.gitHubRepository)")
         if let app = info.runningAppBundlePath {
             print("App Bundle : \(app)")
@@ -3332,7 +3336,7 @@ struct SkydiveCLI {
     private static func runUpdate(args: [String]) async {
         var checkOnly = false
         var force = false
-        var source: UpdateSourcePreference = .auto
+        var channel = UpdateChannel.resolveCurrent()
         var idx = 0
         while idx < args.count {
             switch args[idx] {
@@ -3340,9 +3344,23 @@ struct SkydiveCLI {
                 checkOnly = true
             case "--force":
                 force = true
+            case "--channel":
+                if idx + 1 < args.count {
+                    if let parsed = UpdateChannel.parse(args[idx + 1]) {
+                        channel = parsed
+                    } else {
+                        fputs("Unknown channel '\(args[idx + 1])'. Expected: releases | head | nightly\n", stderr)
+                        exit(1)
+                    }
+                    idx += 1
+                }
             case "--source":
                 if idx + 1 < args.count {
-                    source = UpdateSourcePreference(rawValue: args[idx + 1].lowercased()) ?? .auto
+                    if let pref = UpdateSourcePreference(rawValue: args[idx + 1].lowercased()) {
+                        channel = pref.resolvedChannel()
+                    } else if let parsed = UpdateChannel.parse(args[idx + 1]) {
+                        channel = parsed
+                    }
                     idx += 1
                 }
             default:
@@ -3353,14 +3371,14 @@ struct SkydiveCLI {
 
         let manager = SkydiveUpdateManager()
         do {
-            let plan = try await manager.checkForUpdates(source: source, forceReinstall: force)
+            let plan = try await manager.checkForUpdates(channel: channel, forceReinstall: force)
             if checkOnly {
                 switch plan.strategy {
-                case .githubReleaseArchive(let rel, let asset, _):
-                    print("Update available: \(rel.tagName) (\(asset.name))")
-                case .gitPullAndRebuild(let repo, let branch, let behind, let commit):
-                    print("Git update available: \(behind) commit(s) behind \(branch) (\(commit)) at \(repo)")
-                case .upToDate(_, _, let detail):
+                case .releaseArchive(_, let displayTag, _, let asset, _, _):
+                    print("Update available (\(channel.displayName)): \(displayTag) (\(asset.name))")
+                case .sourceTarballBuild(let commit, _, _):
+                    print("Update available (\(channel.displayName)): Head (\(commit.shortSHA)) [source build]")
+                case .upToDate(_, _, _, let detail):
                     print(detail)
                 }
                 if let warn = plan.warningMessage {
@@ -3689,8 +3707,8 @@ struct SkydiveCLI {
           harness <contracts|replay|verify>   Export versioned prompt contracts, replay recorded traces offline & enforce CI gates
           gui <inspect [--ocr]|click <id>>    Inspect 3-tier macOS GUI elements (AX Tree -> ANE Vision OCR -> SoM VLM) & actuate
           version                             Print version, git commit, bundle path, and models directory
-          update [--check] [--source auto|release|git] [--force]
-                                              Check or install latest Skydive version from GitHub
+          update [--check] [--channel releases|head|nightly] [--force]
+                                              Check or install latest Skydive version over public HTTPS (no auth/git required)
           models <status|download>            Inspect or download default models (`--low-memory` skips 1.6 GB Large-v3 verifier)
 
         ENV:

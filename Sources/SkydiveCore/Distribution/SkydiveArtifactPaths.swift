@@ -13,6 +13,7 @@ public struct SkydiveBuildInfo: Codable, Sendable, Equatable {
     public let gitHubRepository: String
     public let repoRootPath: String?
     public let runningAppBundlePath: String?
+    public let updateChannel: UpdateChannel?
 
     public init(
         version: String,
@@ -20,7 +21,8 @@ public struct SkydiveBuildInfo: Codable, Sendable, Equatable {
         gitCommit: String? = nil,
         gitHubRepository: String = SkydiveBuildInfo.defaultGitHubRepository,
         repoRootPath: String? = nil,
-        runningAppBundlePath: String? = nil
+        runningAppBundlePath: String? = nil,
+        updateChannel: UpdateChannel? = nil
     ) {
         self.version = version
         self.buildNumber = buildNumber
@@ -28,6 +30,7 @@ public struct SkydiveBuildInfo: Codable, Sendable, Equatable {
         self.gitHubRepository = gitHubRepository
         self.repoRootPath = repoRootPath
         self.runningAppBundlePath = runningAppBundlePath
+        self.updateChannel = updateChannel
     }
 
     public var runningAppBundleURL: URL? {
@@ -37,6 +40,13 @@ public struct SkydiveBuildInfo: Codable, Sendable, Equatable {
     public var displayVersion: String {
         let trimmed = version.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.hasPrefix("v") ? trimmed : "v\(trimmed)"
+    }
+
+    public var displayVersionWithCommit: String {
+        if let short = GitCommitMatcher.normalize(gitCommit).map({ String($0.prefix(7)) }) {
+            return "\(displayVersion) · \(short)"
+        }
+        return displayVersion
     }
 
     public static func current(
@@ -80,6 +90,10 @@ public struct SkydiveBuildInfo: Codable, Sendable, Equatable {
             repoRootPath = nil
         }
 
+        let rawChannel = (info["SkydiveUpdateChannel"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let updateChannel = rawChannel.flatMap { UpdateChannel.parse($0) }
+
         let runningAppBundlePath: String? = effectiveBundle.bundleURL.pathExtension == "app"
             ? effectiveBundle.bundleURL.standardizedFileURL.path
             : nil
@@ -90,7 +104,8 @@ public struct SkydiveBuildInfo: Codable, Sendable, Equatable {
             gitCommit: gitCommit,
             gitHubRepository: gitHubRepository,
             repoRootPath: repoRootPath,
-            runningAppBundlePath: runningAppBundlePath
+            runningAppBundlePath: runningAppBundlePath,
+            updateChannel: updateChannel
         )
     }
 }

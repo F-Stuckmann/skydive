@@ -167,7 +167,7 @@ xattr -dr com.apple.quarantine "${TARGET_APP}" 2>/dev/null || true
 
 # Ensure persistent local code signing if ad-hoc signed so TCC permissions survive future updates.
 CODESIGN_INFO="$(codesign -dvvv "${TARGET_APP}" 2>&1 || true)"
-if echo "${CODESIGN_INFO}" | grep -q 'Signature=adhoc\|TeamIdentifier=not set'; then
+if echo "${CODESIGN_INFO}" | grep -Eq 'Signature=adhoc|TeamIdentifier=not set'; then
   ENSURE_SCRIPT="${TARGET_APP}/Contents/Resources/ensure_codesign_identity.sh"
   if [[ -x "${ENSURE_SCRIPT}" ]]; then
     CERT_SHA1="$("${ENSURE_SCRIPT}" || true)"
@@ -223,6 +223,8 @@ if [[ "${INSTALL_LAUNCH_AGENT}" == "1" ]]; then
     <key>SuccessfulExit</key>
     <false/>
   </dict>
+  <key>AbandonProcessGroup</key>
+  <true/>
   <key>ProcessType</key>
   <string>Interactive</string>
   <key>StandardOutPath</key>

@@ -21,6 +21,8 @@ public final class SkydiveViewModel: ObservableObject {
     @Published public var hotkeyStatusFeedback: String? = nil
     @Published public var karabinerConfigDetected: Bool = false
     @Published public var appVersionString: String = SkydiveBuildInfo.current().displayVersion
+    @Published public var appVersionDetailString: String = SkydiveBuildInfo.current().displayVersionWithCommit
+    @Published public var updateChannel: UpdateChannel = UpdateChannel.resolveCurrent()
     @Published public var updateProgress: UpdateProgressSnapshot = .idle
     @Published public var availableUpdate: UpdateCheckResult? = nil
     @Published public var isCheckingOrUpdating: Bool = false

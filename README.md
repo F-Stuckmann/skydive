@@ -34,12 +34,13 @@ curl -fsSL https://github.com/F-Stuckmann/skydive/releases/latest/download/insta
 ./scripts/build_release_bundle.sh
 ```
 
-Once installed, use the **Update** button in the Menu Bar popover (or **Updates & Default Models** to download/re-download models), or run via CLI:
+Once installed, pick **Releases** or **Head (Nightly)** under **Updates & Default Models** in the Menu Bar popover (updates install automatically when a newer version is available, over public HTTPS with no GitHub login or `git` required), or run via CLI:
 
 ```bash
 skydive version
 skydive update --check
 skydive update
+skydive update --channel head     # or: --channel releases
 skydive memory status
 skydive memory low      # or: skydive memory full / skydive memory verify
 skydive models status

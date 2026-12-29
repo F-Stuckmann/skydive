@@ -20,8 +20,8 @@ public struct SkydiveMenuBarView: View {
     let onUpdateHotkeyOptions: (Bool?, Bool?) -> Void
     let onResetAllHotkeys: () -> Void
     let onRefreshKeyboards: () -> Void
-    let onCheckForUpdates: () -> Void
-    let onInstallUpdate: () -> Void
+    let onSelectUpdateChannel: (UpdateChannel) -> Void
+    let onCheckAndUpdate: () -> Void
     let onCancelUpdate: () -> Void
     let onDownloadDefaultModels: (Bool) -> Void
     let onCancelModelDownload: () -> Void
@@ -1173,6 +1173,7 @@ public struct SkydiveMenuBarView: View {
             || viewModel.hasAvailableUpdate
             || viewModel.isCheckingOrUpdating
             || viewModel.isDownloadingModels
+            || viewModel.updateProgress.phase == .failed
         let missingCount = viewModel.modelStatuses.filter { !$0.isInstalled }.count
 
         return VStack(alignment: .leading, spacing: 8) {
@@ -1204,7 +1205,7 @@ public struct SkydiveMenuBarView: View {
                             .background(Color.orange.opacity(0.16), in: Capsule())
                             .foregroundStyle(Color.orange)
                     } else {
-                        Text(viewModel.appVersionString)
+                        Text(viewModel.appVersionDetailString)
                             .font(.system(size: 10, weight: .medium, design: .monospaced))
                             .foregroundStyle(.secondary)
                     }
@@ -1218,20 +1219,35 @@ public struct SkydiveMenuBarView: View {
 
             if shouldExpand {
                 VStack(alignment: .leading, spacing: 8) {
-                    // GitHub Update Row
-                    VStack(alignment: .leading, spacing: 5) {
+                    // Simplified App Update Row
+                    VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 6) {
-                            Text("GitHub App Update")
+                            Text("App Update")
                                 .font(.system(size: 10, weight: .semibold))
                                 .foregroundStyle(.secondary)
                             Spacer()
-                            Button("Check") {
-                                onCheckForUpdates()
-                            }
-                            .buttonStyle(.borderless)
-                            .font(.system(size: 10, weight: .medium))
-                            .disabled(viewModel.isCheckingOrUpdating)
+                            Text(viewModel.appVersionDetailString)
+                                .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                .foregroundStyle(.tertiary)
                         }
+
+                        Picker(
+                            "Update Channel",
+                            selection: Binding(
+                                get: { viewModel.updateChannel },
+                                set: { newChannel in
+                                    guard newChannel != viewModel.updateChannel else { return }
+                                    onSelectUpdateChannel(newChannel)
+                                }
+                            )
+                        ) {
+                            Text("Releases").tag(UpdateChannel.releases)
+                            Text("Head (Nightly)").tag(UpdateChannel.head)
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .controlSize(.small)
+                        .disabled(viewModel.isCheckingOrUpdating)
 
                         if viewModel.isCheckingOrUpdating {
                             VStack(alignment: .leading, spacing: 3) {
@@ -1258,10 +1274,13 @@ public struct SkydiveMenuBarView: View {
                                     .lineLimit(2)
                                 Spacer(minLength: 4)
                                 Button {
-                                    onInstallUpdate()
+                                    onCheckAndUpdate()
                                 } label: {
-                                    Label(updateActionButtonTitle, systemImage: "arrow.down.circle")
-                                        .font(.system(size: 10, weight: .semibold))
+                                    Label(
+                                        viewModel.hasAvailableUpdate ? "Install Update" : "Check & Update",
+                                        systemImage: "arrow.down.circle"
+                                    )
+                                    .font(.system(size: 10, weight: .semibold))
                                 }
                                 .buttonStyle(.borderedProminent)
                                 .controlSize(.mini)
@@ -1363,18 +1382,6 @@ public struct SkydiveMenuBarView: View {
                 .padding(8)
                 .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
             }
-        }
-    }
-
-    private var updateActionButtonTitle: String {
-        guard let update = viewModel.availableUpdate else { return "Update from GitHub" }
-        switch update.strategy {
-        case .githubReleaseArchive(let rel, _, _):
-            return "Install \(rel.tagName)"
-        case .gitPullAndRebuild:
-            return "Pull & Reinstall"
-        case .upToDate:
-            return "Reinstall Latest"
         }
     }
 
@@ -1511,25 +1518,6 @@ public struct SkydiveMenuBarView: View {
             )
 
             Spacer()
-
-            Button {
-                onInstallUpdate()
-            } label: {
-                if viewModel.isCheckingOrUpdating {
-                    ProgressView()
-                        .controlSize(.mini)
-                } else {
-                    Label(
-                        viewModel.hasAvailableUpdate ? "Update!" : "Update",
-                        systemImage: viewModel.hasAvailableUpdate ? "arrow.down.circle.fill" : "arrow.down.circle"
-                    )
-                }
-            }
-            .buttonStyle(.bordered)
-            .tint(viewModel.hasAvailableUpdate ? .accentColor : nil)
-            .controlSize(.small)
-            .disabled(viewModel.isCheckingOrUpdating)
-            .help("Pull latest version from GitHub and reinstall Skydive")
 
             Button("Quit") {
                 NSApplication.shared.terminate(nil)

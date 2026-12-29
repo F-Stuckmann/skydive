@@ -12,6 +12,9 @@ GITHUB_REPO="${SKYDIVE_GITHUB_REPO:-F-Stuckmann/skydive}"
 SKIP_METAL_HELPER="0"
 VERSION_OVERRIDE=""
 BUILD_NUMBER="${SKYDIVE_BUILD_NUMBER:-2}"
+COMMIT_OVERRIDE=""
+CHANNEL_OVERRIDE=""
+SCRATCH_PATH=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -48,6 +51,18 @@ while [[ $# -gt 0 ]]; do
       VERSION_OVERRIDE="$2"
       shift 2
       ;;
+    --commit)
+      COMMIT_OVERRIDE="$2"
+      shift 2
+      ;;
+    --channel)
+      CHANNEL_OVERRIDE="$2"
+      shift 2
+      ;;
+    --scratch-path)
+      SCRATCH_PATH="$2"
+      shift 2
+      ;;
     --skip-metal-helper)
       SKIP_METAL_HELPER="1"
       shift
@@ -68,7 +83,26 @@ if [[ -z "${VERSION}" ]]; then
 fi
 VERSION="${VERSION#v}"
 
-GIT_COMMIT="$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || echo "unknown")"
+if [[ -n "${COMMIT_OVERRIDE}" ]]; then
+  GIT_COMMIT="${COMMIT_OVERRIDE}"
+else
+  GIT_COMMIT="$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || echo "unknown")"
+fi
+
+if [[ -n "${CHANNEL_OVERRIDE}" ]]; then
+  UPDATE_CHANNEL="${CHANNEL_OVERRIDE}"
+elif [[ "${RELEASE_BUNDLE}" == "1" ]]; then
+  UPDATE_CHANNEL="releases"
+else
+  UPDATE_CHANNEL="head"
+fi
+
+BUILD_DIR="${REPO_ROOT}/.build"
+SWIFT_SCRATCH_ARGS=()
+if [[ -n "${SCRATCH_PATH}" ]]; then
+  BUILD_DIR="${SCRATCH_PATH}"
+  SWIFT_SCRATCH_ARGS=(--scratch-path "${SCRATCH_PATH}")
+fi
 
 APP_BUNDLE="${INSTALL_DIR}/Skydive.app"
 CONTENTS_DIR="${APP_BUNDLE}/Contents"
@@ -76,18 +110,18 @@ MACOS_DIR="${CONTENTS_DIR}/MacOS"
 HELPERS_DIR="${CONTENTS_DIR}/Helpers"
 RESOURCES_DIR="${CONTENTS_DIR}/Resources"
 
-echo "Building skydive-app and skydive CLI v${VERSION} (${CONFIG})..."
+echo "Building skydive-app and skydive CLI v${VERSION} (${CONFIG}, channel=${UPDATE_CHANNEL}, commit=${GIT_COMMIT})..."
 cd "${REPO_ROOT}"
 if [[ -z "${CI:-}" ]] && command -v macq >/dev/null 2>&1; then
-  macq "${MACQ_LANE}" --harness antigravity --label "skydive_app_${CONFIG}" -- swift build -c "${CONFIG}" --product skydive-app
-  macq "${MACQ_LANE}" --harness antigravity --label "skydive_cli_${CONFIG}" -- swift build -c "${CONFIG}" --product skydive
+  macq "${MACQ_LANE}" --harness antigravity --label "skydive_app_${CONFIG}" -- swift build -c "${CONFIG}" ${SWIFT_SCRATCH_ARGS[@]+"${SWIFT_SCRATCH_ARGS[@]}"} --product skydive-app
+  macq "${MACQ_LANE}" --harness antigravity --label "skydive_cli_${CONFIG}" -- swift build -c "${CONFIG}" ${SWIFT_SCRATCH_ARGS[@]+"${SWIFT_SCRATCH_ARGS[@]}"} --product skydive
 else
-  swift build -c "${CONFIG}" --product skydive-app
-  swift build -c "${CONFIG}" --product skydive
+  swift build -c "${CONFIG}" ${SWIFT_SCRATCH_ARGS[@]+"${SWIFT_SCRATCH_ARGS[@]}"} --product skydive-app
+  swift build -c "${CONFIG}" ${SWIFT_SCRATCH_ARGS[@]+"${SWIFT_SCRATCH_ARGS[@]}"} --product skydive
 fi
 
-APP_BIN_PATH="${REPO_ROOT}/.build/${CONFIG}/skydive-app"
-CLI_BIN_PATH="${REPO_ROOT}/.build/${CONFIG}/skydive"
+APP_BIN_PATH="${BUILD_DIR}/${CONFIG}/skydive-app"
+CLI_BIN_PATH="${BUILD_DIR}/${CONFIG}/skydive"
 if [[ ! -x "${APP_BIN_PATH}" ]]; then
   echo "Expected app binary not found at ${APP_BIN_PATH}" >&2
   exit 1
@@ -163,6 +197,8 @@ cat > "${CONTENTS_DIR}/Info.plist" <<PLIST
     <string>${GIT_COMMIT}</string>
     <key>SkydiveGitHubRepo</key>
     <string>${GITHUB_REPO}</string>
+    <key>SkydiveUpdateChannel</key>
+    <string>${UPDATE_CHANNEL}</string>
 ${REPO_ROOT_PLIST_ENTRY}
     <key>NSMicrophoneUsageDescription</key>
     <string>Skydive records your voice locally when you press Fn + Space to dictate text at your cursor.</string>
@@ -242,6 +278,8 @@ if [[ "${INSTALL_LAUNCH_AGENT}" == "1" ]]; then
     <key>SuccessfulExit</key>
     <false/>
   </dict>
+  <key>AbandonProcessGroup</key>
+  <true/>
   <key>ProcessType</key>
   <string>Interactive</string>
   <key>StandardOutPath</key>
