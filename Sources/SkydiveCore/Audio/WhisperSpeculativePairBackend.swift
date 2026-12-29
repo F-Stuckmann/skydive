@@ -40,9 +40,21 @@ public struct WhisperSpeculativePairConfiguration: Sendable, Equatable {
 
     public static func fromEnvironment(
         _ env: [String: String] = ProcessInfo.processInfo.environment,
-        defaultComputePreference: WhisperComputePreference = .pureANE
+        defaultComputePreference: WhisperComputePreference = .pureANE,
+        memoryMode: SkydiveMemoryBudgetMode = .fullPerformance,
+        lowMemoryPlan: LowMemoryAllocationPlan? = nil
     ) -> WhisperSpeculativePairConfiguration? {
         let rawEngine = env["SKYDIVE_STT_ENGINE"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let explicitSpecRequest = rawEngine == "whisper_spec"
+            || rawEngine == "whisper_large_v2_spec"
+            || rawEngine == "whisper_spec_pair"
+            || rawEngine == "large_v2_spec_hangover"
+        if memoryMode.isLowMemory && !explicitSpecRequest {
+            let effectivePlan = lowMemoryPlan ?? LowMemoryAllocationPlan.resolve(for: .defaultDirectDictation)
+            guard effectivePlan.sttSelection == .speculativePair else {
+                return nil
+            }
+        }
         if rawEngine == "apple" || rawEngine == "speechanalyzer"
             || rawEngine.hasPrefix("qwen3")
             || rawEngine == "whisper_turbo_ane"
@@ -153,6 +165,7 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
     private var speculativeHangoverTask: Task<SpeculativeHangoverResult, Never>?
     private var speculativeHangoverEpoch: UInt64 = 0
     private var isWarmedUp: Bool = false
+    private var isDrafterSuspended: Bool = false
     private var audioConsumerTask: Task<Void, Never>?
     private var transcriptionContinuation: AsyncStream<PendingSpeculativeUtterance>.Continuation?
     private var transcriptionWorkerTask: Task<Void, Never>?
@@ -183,11 +196,15 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
 
     public static func checkStaticStatus(
         environment: [String: String] = ProcessInfo.processInfo.environment,
-        defaultComputePreference: WhisperComputePreference = .pureANE
+        defaultComputePreference: WhisperComputePreference = .pureANE,
+        memoryMode: SkydiveMemoryBudgetMode = .fullPerformance,
+        lowMemoryPlan: LowMemoryAllocationPlan? = nil
     ) -> SpeechBackendStatus? {
         guard let pair = WhisperSpeculativePairConfiguration.fromEnvironment(
             environment,
-            defaultComputePreference: defaultComputePreference
+            defaultComputePreference: defaultComputePreference,
+            memoryMode: memoryMode,
+            lowMemoryPlan: lowMemoryPlan
         ) else {
             return nil
         }
@@ -208,15 +225,25 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
     }
 
     private func kickOffWarmUpIfNeeded() {
-        guard !isWarmedUp else { return }
         let d = drafter
         let v = verifier
-        Task.detached(priority: .userInitiated) {
-            async let dw: Void = { try? await d.warmUp() }()
-            async let vw: Void = { try? await v.warmUp() }()
-            _ = await (dw, vw)
+        let shouldWarmDrafter = !isDrafterSuspended
+        if !isWarmedUp {
+            Task.detached(priority: .userInitiated) {
+                async let vw: Void = { try? await v.warmUp() }()
+                if shouldWarmDrafter {
+                    async let dw: Void = { try? await d.warmUp() }()
+                    _ = await (dw, vw)
+                } else {
+                    _ = await vw
+                }
+            }
+            isWarmedUp = true
+        } else if shouldWarmDrafter {
+            Task.detached(priority: .utility) {
+                try? await d.warmUp()
+            }
         }
-        isWarmedUp = true
     }
 
     public func prewarm() async {
@@ -227,10 +254,35 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
         }.value
         let d = drafter
         let v = verifier
+        isDrafterSuspended = false
         async let drafterWarm: Void = { try? await d.warmUp() }()
         async let verifierWarm: Void = { try? await v.warmUp() }()
         _ = await (audioPrime, drafterWarm, verifierWarm)
         isWarmedUp = true
+    }
+
+    public func unloadModels() async {
+        speculativeHangoverTask?.cancel()
+        speculativeHangoverTask = nil
+        isWarmedUp = false
+        isDrafterSuspended = false
+        await drafter.unloadModels()
+        await verifier.unloadModels()
+    }
+
+    public func suspendDrafterForLowMemoryLLM() async {
+        speculativeHangoverTask?.cancel()
+        speculativeHangoverTask = nil
+        isDrafterSuspended = true
+        await drafter.unloadModels()
+    }
+
+    public func resumeDrafterAfterLowMemoryLLM() async {
+        isDrafterSuspended = false
+        let d = drafter
+        Task.detached(priority: .utility) {
+            try? await d.warmUp()
+        }
     }
 
     public func refreshAudioStandby() async {
@@ -338,6 +390,7 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
         let startEpoch = sessionEpoch
         activeCaptureMode = captureMode
         activeEventHandler = onEvent
+        isDrafterSuspended = false
         vad.reset()
         manualRecorder.reset()
         lastSpeechActive = false
@@ -665,7 +718,7 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
                     let v = verifier
                     let sampleCount = candidate.count
                     let isGPU = configuration.computePreference.isGPUAccelerated
-                    let shouldDraftInHangover = (sampleCount >= 24_000)
+                    let shouldDraftInHangover = (!isDrafterSuspended && sampleCount >= 24_000)
                     speculativeHangoverEpoch = epoch
                     speculativeHangoverTask = Task.detached(priority: .userInitiated) {
                         if !shouldDraftInHangover {
@@ -728,7 +781,7 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
                 }
             }
 
-            if usableDraftTokens.isEmpty && job.samples.count >= 24_000 && job.samples.count <= 480_000 {
+            if !isDrafterSuspended && usableDraftTokens.isEmpty && job.samples.count >= 24_000 && job.samples.count <= 480_000 {
                 let d = drafter
                 let v = verifier
                 let samples = job.samples

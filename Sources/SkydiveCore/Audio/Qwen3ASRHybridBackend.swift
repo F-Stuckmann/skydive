@@ -1295,6 +1295,12 @@ public actor Qwen3ASRHybridBackend: OfflineCapableSpeechInputBackend {
         await stopListening(discardPending: false)
     }
 
+    public func unloadModels() async {
+        warmUpTask?.cancel()
+        warmUpTask = nil
+        loadedModels = nil
+    }
+
     public func stopListening(discardPending: Bool) async {
         if discardPending {
             // Immediately invalidate epoch so any in-flight off-actor transcription drops its result

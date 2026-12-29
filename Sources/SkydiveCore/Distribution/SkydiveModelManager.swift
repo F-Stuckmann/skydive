@@ -124,6 +124,30 @@ public struct DefaultModelDescriptor: Codable, Sendable, Equatable, Identifiable
         .whisperLargeV3ANE,
         .qwen3Instruct1_7BQ4,
     ]
+
+    public static func defaults(
+        for memoryMode: SkydiveMemoryBudgetMode,
+        allocation: LowMemoryAllocationPlan? = nil
+    ) -> [DefaultModelDescriptor] {
+        switch memoryMode {
+        case .fullPerformance:
+            return allDefaults
+        case .lowMemory4GB:
+            guard let allocation else {
+                // Default low-memory download includes all 3 so the best model
+                // (Speculative Pair + Large-v3 Full) is always available.
+                return allDefaults
+            }
+            switch allocation.sttSelection {
+            case .speculativePair:
+                return allocation.features.requiresAnyLLM
+                    ? allDefaults
+                    : [.whisperLargeV3ANE, .whisperLargeV3TurboANE]
+            case .standaloneLargeV3:
+                return [.whisperLargeV3ANE, .qwen3Instruct1_7BQ4]
+            }
+        }
+    }
 }
 
 /// Canonical policy determining when Skydive presents the startup default-model download prompt
@@ -133,16 +157,22 @@ public enum StartupModelPromptPolicy {
 
     public static func shouldPresentPrompt(
         statuses: [ModelArtifactStatus],
-        userSuppressed: Bool
+        userSuppressed: Bool,
+        memoryMode: SkydiveMemoryBudgetMode = .fullPerformance
     ) -> Bool {
         guard !userSuppressed else { return false }
-        return statuses.contains { !$0.isInstalled }
+        let requiredIDs = Set(DefaultModelDescriptor.defaults(for: memoryMode).map(\.id))
+        return statuses.contains { requiredIDs.contains($0.id) && !$0.isInstalled }
     }
 
     public static func defaultSelectedModelIDs(
-        from statuses: [ModelArtifactStatus]
+        from statuses: [ModelArtifactStatus],
+        memoryMode: SkydiveMemoryBudgetMode = .fullPerformance
     ) -> [DefaultModelID] {
-        statuses.filter { !$0.isInstalled }.map(\.id)
+        let requiredIDs = Set(DefaultModelDescriptor.defaults(for: memoryMode).map(\.id))
+        return statuses
+            .filter { requiredIDs.contains($0.id) && !$0.isInstalled }
+            .map(\.id)
     }
 
     public static func estimatedDownloadMB(for ids: [DefaultModelID]) -> Int {
@@ -381,8 +411,23 @@ public struct SkydiveModelManager: Sendable {
         DefaultModelDescriptor.allDefaults.map { status(for: $0) }
     }
 
+    /// Returns installation status for the default models required by `memoryMode`.
+    public func statusSnapshot(
+        for memoryMode: SkydiveMemoryBudgetMode,
+        allocation: LowMemoryAllocationPlan? = nil
+    ) -> [ModelArtifactStatus] {
+        DefaultModelDescriptor.defaults(for: memoryMode, allocation: allocation).map { status(for: $0) }
+    }
+
     public func areAllDefaultModelsInstalled() -> Bool {
         statusSnapshot().allSatisfy(\.isInstalled)
+    }
+
+    public func areAllDefaultModelsInstalled(
+        for memoryMode: SkydiveMemoryBudgetMode,
+        allocation: LowMemoryAllocationPlan? = nil
+    ) -> Bool {
+        statusSnapshot(for: memoryMode, allocation: allocation).allSatisfy(\.isInstalled)
     }
 
     public func status(for descriptor: DefaultModelDescriptor) -> ModelArtifactStatus {
@@ -443,6 +488,18 @@ public struct SkydiveModelManager: Sendable {
         onProgress: @escaping @Sendable (ModelDownloadProgress) -> Void = { _ in }
     ) async throws -> [ModelArtifactStatus] {
         try await downloadModels(DefaultModelID.allCases, force: force, onProgress: onProgress)
+    }
+
+    public func downloadDefaultModels(
+        for memoryMode: SkydiveMemoryBudgetMode,
+        allocation: LowMemoryAllocationPlan? = nil,
+        force: Bool = false,
+        onProgress: @escaping @Sendable (ModelDownloadProgress) -> Void = { _ in }
+    ) async throws -> [ModelArtifactStatus] {
+        let ids = DefaultModelDescriptor.defaults(for: memoryMode, allocation: allocation).map(\.id)
+        let allStatuses = try await downloadModels(ids, force: force, onProgress: onProgress)
+        let requiredIDs = Set(ids)
+        return allStatuses.filter { requiredIDs.contains($0.id) }
     }
 
     public func downloadModels(

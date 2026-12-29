@@ -41,6 +41,8 @@ public struct MetalDecodeBackendConfiguration: Sendable, Equatable {
     public let tokenizerPath: String
     public let draftMode: MetalDecodeDraftMode
     public let timeoutSeconds: TimeInterval
+    public let idleUnloadSeconds: TimeInterval?
+    public let lowMemoryMmap: Bool
 
     public init(
         binaryPath: String,
@@ -49,13 +51,17 @@ public struct MetalDecodeBackendConfiguration: Sendable, Equatable {
             MetalDecodeBackendConfiguration.defaultRelativeTokenizerPath
         ),
         draftMode: MetalDecodeDraftMode = .hybridANEOverlapped,
-        timeoutSeconds: TimeInterval = 30.0
+        timeoutSeconds: TimeInterval = 30.0,
+        idleUnloadSeconds: TimeInterval? = nil,
+        lowMemoryMmap: Bool = false
     ) {
         self.binaryPath = binaryPath
         self.weightsPath = weightsPath
         self.tokenizerPath = tokenizerPath
         self.draftMode = draftMode
         self.timeoutSeconds = max(0.05, timeoutSeconds)
+        self.idleUnloadSeconds = idleUnloadSeconds.map { max(0.05, $0) }
+        self.lowMemoryMmap = lowMemoryMmap
     }
 
     public static func resolveDefaultPath(
@@ -66,7 +72,8 @@ public struct MetalDecodeBackendConfiguration: Sendable, Equatable {
     }
 
     public static func forContextSummarizer(
-        environment env: [String: String] = ProcessInfo.processInfo.environment
+        environment env: [String: String] = ProcessInfo.processInfo.environment,
+        memoryMode: SkydiveMemoryBudgetMode = .fullPerformance
     ) -> MetalDecodeBackendConfiguration? {
         let rawBin = env["SKYDIVE_METAL_DECODE_BIN"]?.trimmingCharacters(in: .whitespacesAndNewlines)
         let binPath = (rawBin?.isEmpty == false) ? rawBin! : resolveDefaultPath(defaultRelativeBinaryPath, environment: env)
@@ -76,10 +83,16 @@ public struct MetalDecodeBackendConfiguration: Sendable, Equatable {
         let weightsPath: String
         if let rawWeights, !rawWeights.isEmpty {
             weightsPath = rawWeights
+            guard FileManager.default.fileExists(atPath: weightsPath) else { return nil }
         } else {
-            weightsPath = resolveDefaultPath(defaultRelativeBaseInstructQ4WeightsPath, environment: env)
+            let resolved = SkydiveArtifactPaths.resolveModelArtifactWithSource(
+                modelRelativeSubpath: "qwen3-1.7b-4bit/qwen3_base_instruct_q4_g64.bin",
+                legacyRelativePath: defaultRelativeBaseInstructQ4WeightsPath,
+                environment: env
+            )
+            guard resolved.source != .missing, FileManager.default.fileExists(atPath: resolved.path) else { return nil }
+            weightsPath = resolved.path
         }
-        guard FileManager.default.fileExists(atPath: weightsPath) else { return nil }
 
         let rawTok = env["SKYDIVE_CONTEXT_LLM_TOKENIZER"]?.trimmingCharacters(in: .whitespacesAndNewlines)
         let baseTok = resolveDefaultPath("experiments/models/qwen3-1.7b-4bit/tokenizer.json", environment: env)
@@ -93,16 +106,24 @@ public struct MetalDecodeBackendConfiguration: Sendable, Equatable {
         }
         guard FileManager.default.fileExists(atPath: tokPath) else { return nil }
 
+        let rawDraft = env["SKYDIVE_METAL_DRAFT_MODE"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let draftMode: MetalDecodeDraftMode = (rawDraft?.isEmpty == false)
+            ? MetalDecodeDraftMode.parse(rawDraft)
+            : memoryMode.preferredMetalDraftMode
+
         return MetalDecodeBackendConfiguration(
             binaryPath: binPath,
             weightsPath: weightsPath,
             tokenizerPath: tokPath,
-            draftMode: MetalDecodeDraftMode.parse(env["SKYDIVE_METAL_DRAFT_MODE"])
+            draftMode: draftMode,
+            idleUnloadSeconds: memoryMode.metalIdleUnloadSeconds,
+            lowMemoryMmap: memoryMode.isLowMemory
         )
     }
 
     public static func fromEnvironment(
-        _ env: [String: String] = ProcessInfo.processInfo.environment
+        _ env: [String: String] = ProcessInfo.processInfo.environment,
+        memoryMode: SkydiveMemoryBudgetMode = .fullPerformance
     ) -> MetalDecodeBackendConfiguration? {
         let rawBin = env["SKYDIVE_METAL_DECODE_BIN"]?.trimmingCharacters(in: .whitespacesAndNewlines)
         let rawWeights = env["SKYDIVE_METAL_DECODE_WEIGHTS"]?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -112,21 +133,46 @@ public struct MetalDecodeBackendConfiguration: Sendable, Equatable {
 
         let binPath = (rawBin?.isEmpty == false) ? rawBin! : resolveDefaultPath(defaultRelativeBinaryPath, environment: env)
         let quantPref = env["SKYDIVE_METAL_DECODE_QUANT"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let defaultWeightsPath: String = {
+        let hasExplicitWeights = (rawWeights?.isEmpty == false)
+        let weightsPath: String
+        if hasExplicitWeights {
+            weightsPath = rawWeights!
+        } else if memoryMode.forceQ4MetalWeights {
+            let q4Resolved = SkydiveArtifactPaths.resolveModelArtifactWithSource(
+                modelRelativeSubpath: "qwen3-1.7b-skydive/qwen3_skydive_q4_g64.bin",
+                legacyRelativePath: defaultRelativeQ4WeightsPath,
+                environment: env
+            )
+            let baseResolved = SkydiveArtifactPaths.resolveModelArtifactWithSource(
+                modelRelativeSubpath: "qwen3-1.7b-4bit/qwen3_base_instruct_q4_g64.bin",
+                legacyRelativePath: defaultRelativeBaseInstructQ4WeightsPath,
+                environment: env
+            )
+            if q4Resolved.source != .missing && FileManager.default.fileExists(atPath: q4Resolved.path) {
+                weightsPath = q4Resolved.path
+            } else if baseResolved.source != .missing && FileManager.default.fileExists(atPath: baseResolved.path) {
+                weightsPath = baseResolved.path
+            } else {
+                // Never fall back to W8 (~2.2 GB on disk) in low-memory <=4 GB mode.
+                return nil
+            }
+        } else {
             if quantPref == "w8" || quantPref == "int8" {
-                return resolveDefaultPath(defaultRelativeWeightsPath, environment: env)
+                weightsPath = resolveDefaultPath(defaultRelativeWeightsPath, environment: env)
+            } else {
+                let q4Candidate = resolveDefaultPath(defaultRelativeQ4WeightsPath, environment: env)
+                if quantPref == "q4" || quantPref == "q4_g64" || FileManager.default.fileExists(atPath: q4Candidate) {
+                    weightsPath = q4Candidate
+                } else {
+                    let baseInstructCandidate = resolveDefaultPath(defaultRelativeBaseInstructQ4WeightsPath, environment: env)
+                    if FileManager.default.fileExists(atPath: baseInstructCandidate) {
+                        weightsPath = baseInstructCandidate
+                    } else {
+                        weightsPath = resolveDefaultPath(defaultRelativeWeightsPath, environment: env)
+                    }
+                }
             }
-            let q4Candidate = resolveDefaultPath(defaultRelativeQ4WeightsPath, environment: env)
-            if quantPref == "q4" || quantPref == "q4_g64" || FileManager.default.fileExists(atPath: q4Candidate) {
-                return q4Candidate
-            }
-            let baseInstructCandidate = resolveDefaultPath(defaultRelativeBaseInstructQ4WeightsPath, environment: env)
-            if FileManager.default.fileExists(atPath: baseInstructCandidate) {
-                return baseInstructCandidate
-            }
-            return resolveDefaultPath(defaultRelativeWeightsPath, environment: env)
-        }()
-        let weightsPath = (rawWeights?.isEmpty == false) ? rawWeights! : defaultWeightsPath
+        }
         let tokenizerPath: String = {
             if let rawTokenizer, !rawTokenizer.isEmpty {
                 return rawTokenizer
@@ -144,7 +190,7 @@ public struct MetalDecodeBackendConfiguration: Sendable, Equatable {
 
         // Return nil if neither explicitly requested/configured nor present on disk.
         let hasExplicitPath = (rawBin?.isEmpty == false)
-            || (rawWeights?.isEmpty == false)
+            || hasExplicitWeights
             || (rawTokenizer?.isEmpty == false)
         let filesPresent = FileManager.default.isExecutableFile(atPath: binPath)
             && FileManager.default.fileExists(atPath: weightsPath)
@@ -153,7 +199,10 @@ public struct MetalDecodeBackendConfiguration: Sendable, Equatable {
             return nil
         }
 
-        let draftMode = MetalDecodeDraftMode.parse(env["SKYDIVE_METAL_DECODE_DRAFT_MODE"])
+        let rawDraft = env["SKYDIVE_METAL_DECODE_DRAFT_MODE"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let draftMode: MetalDecodeDraftMode = (rawDraft?.isEmpty == false)
+            ? MetalDecodeDraftMode.parse(rawDraft)
+            : memoryMode.preferredMetalDraftMode
         let timeout: TimeInterval = {
             if let rawTimeout = env["SKYDIVE_METAL_DECODE_TIMEOUT"], let parsed = Double(rawTimeout), parsed > 0 {
                 return parsed
@@ -166,7 +215,9 @@ public struct MetalDecodeBackendConfiguration: Sendable, Equatable {
             weightsPath: weightsPath,
             tokenizerPath: tokenizerPath,
             draftMode: draftMode,
-            timeoutSeconds: timeout
+            timeoutSeconds: timeout,
+            idleUnloadSeconds: memoryMode.metalIdleUnloadSeconds,
+            lowMemoryMmap: memoryMode.isLowMemory
         )
     }
 }
@@ -273,16 +324,50 @@ public protocol MetalDirectDecodeExecuting: Sendable {
         configuration: MetalDecodeBackendConfiguration,
         request: StochasticGenerationRequest
     ) async throws -> MetalDecodeExecutionOutput
+    func shutdown() async
+    func terminateImmediately()
+    func activeProcessIdentifier() async -> Int32?
+}
+
+public extension MetalDirectDecodeExecuting {
+    func shutdown() async {}
+    func terminateImmediately() {}
+    func activeProcessIdentifier() async -> Int32? { nil }
+}
+
+/// Thread-safe handle box allowing synchronous termination of a spawned stdio child process
+/// from `applicationWillTerminate` or `deinit` without waiting on an actor hop.
+private final class ManagedProcessHandleBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var process: Process?
+
+    func set(_ process: Process?) {
+        lock.lock()
+        self.process = process
+        lock.unlock()
+    }
+
+    func terminateImmediately() {
+        lock.lock()
+        let proc = self.process
+        self.process = nil
+        lock.unlock()
+        if let proc, proc.isRunning {
+            proc.terminate()
+        }
+    }
 }
 
 /// Actor-isolated warm persistent `--stdio` session manager for `.build/qwen3_metal_single_encoder`.
-/// Eliminates model reload latency across turns, enforces hard per-request deadlines, and auto-respawns on crash.
+/// Eliminates model reload latency across turns, enforces hard per-request deadlines, supports
+/// idle auto-unload in low-memory mode, and auto-respawns on crash.
 private actor PersistentMetalStdioSession {
     private struct SessionKey: Equatable {
         let binaryPath: String
         let weightsPath: String
         let tokenizerPath: String
         let disableANE: Bool
+        let lowMemoryMmap: Bool
     }
 
     private struct ActiveProcess {
@@ -293,12 +378,31 @@ private actor PersistentMetalStdioSession {
         let stderrHandle: FileHandle
     }
 
+    private let processBox: ManagedProcessHandleBox
     private var active: ActiveProcess?
     private var stdoutRemainder = Data()
+    private var idleUnloadTask: Task<Void, Never>?
+    private var generation: UInt64 = 0
+
+    init(processBox: ManagedProcessHandleBox = ManagedProcessHandleBox()) {
+        self.processBox = processBox
+    }
+
+    func activeProcessIdentifier() -> Int32? {
+        guard let proc = active?.process, proc.isRunning else { return nil }
+        return proc.processIdentifier
+    }
 
     func shutdown() {
-        guard let current = active else { return }
+        idleUnloadTask?.cancel()
+        idleUnloadTask = nil
+        generation &+= 1
+        guard let current = active else {
+            processBox.set(nil)
+            return
+        }
         active = nil
+        processBox.set(nil)
         stdoutRemainder.removeAll(keepingCapacity: false)
         try? current.stdinHandle.close()
         if current.process.isRunning {
@@ -308,23 +412,55 @@ private actor PersistentMetalStdioSession {
         try? current.stderrHandle.close()
     }
 
+    private func shutdownIfUnchanged(expectedGeneration: UInt64) {
+        guard generation == expectedGeneration else { return }
+        shutdown()
+    }
+
+    private func scheduleIdleUnloadIfNeeded(seconds: TimeInterval?) {
+        idleUnloadTask?.cancel()
+        idleUnloadTask = nil
+        guard let seconds, seconds > 0, active != nil else { return }
+        let expectedGen = generation
+        let sleepNs = UInt64(max(0.05, seconds) * 1_000_000_000.0)
+        idleUnloadTask = Task { [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: sleepNs)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self else { return }
+            await self.shutdownIfUnchanged(expectedGeneration: expectedGen)
+        }
+    }
+
     func execute(
         configuration: MetalDecodeBackendConfiguration,
         request: StochasticGenerationRequest
     ) async throws -> MetalDecodeExecutionOutput {
+        idleUnloadTask?.cancel()
+        idleUnloadTask = nil
+        generation &+= 1
+
         let key = SessionKey(
             binaryPath: configuration.binaryPath,
             weightsPath: configuration.weightsPath,
             tokenizerPath: configuration.tokenizerPath,
-            disableANE: configuration.draftMode == .none
+            disableANE: configuration.draftMode == .none,
+            lowMemoryMmap: configuration.lowMemoryMmap
         )
 
         if let current = active, (current.key != key || !current.process.isRunning) {
             shutdown()
+            generation &+= 1
         }
 
         if active == nil {
             try await spawn(key: key, timeoutSeconds: configuration.timeoutSeconds)
+        }
+
+        defer {
+            scheduleIdleUnloadIfNeeded(seconds: configuration.idleUnloadSeconds)
         }
 
         guard let current = active else {
@@ -418,6 +554,9 @@ private actor PersistentMetalStdioSession {
         if key.disableANE {
             args.append("--no-ane")
         }
+        if key.lowMemoryMmap {
+            args.append("--low-memory")
+        }
         process.arguments = args
 
         let stdinPipe = Pipe()
@@ -433,6 +572,7 @@ private actor PersistentMetalStdioSession {
             throw MetalDirectDecodeError.processFailed(exitCode: -1, detail: error.localizedDescription)
         }
 
+        processBox.set(process)
         active = ActiveProcess(
             key: key,
             process: process,
@@ -578,12 +718,29 @@ private actor PersistentMetalStdioSession {
 /// Default live zero-Python executor driving a warm persistent `.build/qwen3_metal_single_encoder --stdio`
 /// process with built-in Qwen3 BPE tokenization and concurrent ANE SRAM + Metal GPU speculative overlap.
 public final class LiveMetalDirectDecodeExecutor: MetalDirectDecodeExecuting, Sendable {
-    private let session = PersistentMetalStdioSession()
+    private let processBox: ManagedProcessHandleBox
+    private let session: PersistentMetalStdioSession
 
-    public init() {}
+    public init() {
+        let box = ManagedProcessHandleBox()
+        self.processBox = box
+        self.session = PersistentMetalStdioSession(processBox: box)
+    }
+
+    deinit {
+        processBox.terminateImmediately()
+    }
 
     public func shutdown() async {
         await session.shutdown()
+    }
+
+    public func terminateImmediately() {
+        processBox.terminateImmediately()
+    }
+
+    public func activeProcessIdentifier() async -> Int32? {
+        await session.activeProcessIdentifier()
     }
 
     public func isAvailable(configuration: MetalDecodeBackendConfiguration) async -> Bool {
@@ -624,6 +781,21 @@ public actor MetalDirectDecodeBackend: StochasticModelBackend {
 
     public func lastMetrics() -> MetalDecodeInferenceMetrics? {
         latestMetrics
+    }
+
+    public func shutdown() async {
+        await executor.shutdown()
+    }
+
+    public nonisolated func terminateImmediately() {
+        executor.terminateImmediately()
+    }
+
+    public func activeChildProcessIDs() async -> [Int32] {
+        guard let pid = await executor.activeProcessIdentifier(), pid > 0 else {
+            return []
+        }
+        return [pid]
     }
 
     public func checkHealth() async -> StochasticBackendStatus {

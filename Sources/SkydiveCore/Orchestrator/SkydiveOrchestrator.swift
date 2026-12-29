@@ -94,6 +94,10 @@ public struct SkydiveStateSnapshot: Sendable, Equatable {
     public var activeWindowContextSummary: String
     public var windowContextMaxCharacters: Int
     public var whisperGPUAccelerationEnabled: Bool
+    public var lowMemoryModeEnabled: Bool
+    public var windowContextLLMEnabled: Bool
+    public var lowMemoryAllocationPlan: LowMemoryAllocationPlan?
+    public var memoryUsage: SkydiveMemoryUsageSnapshot?
 
     public init(
         mode: InteractionMode = .guidedHotkey,
@@ -125,7 +129,11 @@ public struct SkydiveStateSnapshot: Sendable, Equatable {
         customVocabularyTerms: [String] = [],
         activeWindowContextSummary: String = "",
         windowContextMaxCharacters: Int = WindowContextBudget.defaultMaxCharacters,
-        whisperGPUAccelerationEnabled: Bool = false
+        whisperGPUAccelerationEnabled: Bool = false,
+        lowMemoryModeEnabled: Bool = false,
+        windowContextLLMEnabled: Bool = true,
+        lowMemoryAllocationPlan: LowMemoryAllocationPlan? = nil,
+        memoryUsage: SkydiveMemoryUsageSnapshot? = nil
     ) {
         self.mode = mode
         self.deliveryMode = deliveryMode
@@ -157,6 +165,10 @@ public struct SkydiveStateSnapshot: Sendable, Equatable {
         self.activeWindowContextSummary = activeWindowContextSummary
         self.windowContextMaxCharacters = WindowContextBudget.clamp(windowContextMaxCharacters)
         self.whisperGPUAccelerationEnabled = whisperGPUAccelerationEnabled
+        self.lowMemoryModeEnabled = lowMemoryModeEnabled
+        self.windowContextLLMEnabled = windowContextLLMEnabled
+        self.lowMemoryAllocationPlan = lowMemoryAllocationPlan
+        self.memoryUsage = memoryUsage
     }
 
     /// True whenever Skydive has an active dictation/insertion operation that bare `Escape`
@@ -401,6 +413,8 @@ public final class SkydiveOrchestrator {
         initialSpeechRefinementEnabled: Bool = true,
         initialWindowContextMaxCharacters: Int = WindowContextBudget.defaultMaxCharacters,
         initialWhisperGPUAccelerationEnabled: Bool = false,
+        initialLowMemoryModeEnabled: Bool = false,
+        initialWindowContextLLMEnabled: Bool = true,
         nowProvider: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.backend = backend
@@ -449,12 +463,24 @@ public final class SkydiveOrchestrator {
         self.datasetCurator = datasetCurator ?? FlaggedDatasetCurator(
             benchmarksDirectory: resolvedBenchmarksDir,
             flightRecorder: flightRecorder,
-            ensembleRunner: .makeDefaultLocalEnsemble(activeSpeechBackend: speechInput)
+            ensembleRunner: .makeDefaultLocalEnsemble(
+                activeSpeechBackend: speechInput,
+                memoryMode: initialLowMemoryModeEnabled ? .lowMemory4GB : .fullPerformance
+            )
         )
         self.vocabularyStore = vocabularyStore
         let initialGlossary = vocabularyStore.loadTerms()
         self.cachedUserGlossary = initialGlossary
         self.fsmContext = SkydiveFSMContext(mode: initialMode, phase: .idle, micActive: false)
+        let initialPlan: LowMemoryAllocationPlan? = initialLowMemoryModeEnabled
+            ? LowMemoryAllocationPlan.resolve(
+                for: LowMemoryWorkloadFeatures(
+                    deliveryMode: initialDeliveryMode,
+                    speechRefinementEnabled: initialSpeechRefinementEnabled,
+                    windowContextLLMEnabled: initialWindowContextLLMEnabled
+                )
+            )
+            : nil
         self.state = SkydiveStateSnapshot(
             mode: initialMode,
             deliveryMode: initialDeliveryMode,
@@ -465,7 +491,10 @@ public final class SkydiveOrchestrator {
             evalDatasetDirectoryPath: resolvedBenchmarksDir.path,
             customVocabularyTerms: initialGlossary,
             windowContextMaxCharacters: initialWindowContextMaxCharacters,
-            whisperGPUAccelerationEnabled: initialWhisperGPUAccelerationEnabled
+            whisperGPUAccelerationEnabled: initialWhisperGPUAccelerationEnabled,
+            lowMemoryModeEnabled: initialLowMemoryModeEnabled,
+            windowContextLLMEnabled: initialWindowContextLLMEnabled,
+            lowMemoryAllocationPlan: initialPlan
         )
     }
 
@@ -474,11 +503,31 @@ public final class SkydiveOrchestrator {
         initialSpeechRefinementEnabled: Bool = true
     ) -> SkydiveOrchestrator {
         let env = ProcessInfo.processInfo.environment
-        let compositeBackend = CompositeStochasticBackend.makeDefaultMacOSStack(environment: env)
+        let memoryMode = SkydiveMemoryBudgetMode.resolveCurrent(environment: env)
+        let windowContextLLMEnabled = WindowContextLLMPreference.resolveCurrent(environment: env)
+        let lowMemPlan: LowMemoryAllocationPlan? = memoryMode.isLowMemory
+            ? LowMemoryAllocationPlan.resolve(
+                for: LowMemoryWorkloadFeatures(
+                    deliveryMode: initialDeliveryMode,
+                    speechRefinementEnabled: initialSpeechRefinementEnabled,
+                    windowContextLLMEnabled: windowContextLLMEnabled
+                )
+            )
+            : nil
+        let sharedMetalExecutor: LiveMetalDirectDecodeExecutor? = memoryMode.shareSingleLLMProcessForContext
+            ? LiveMetalDirectDecodeExecutor()
+            : nil
+        let compositeBackend = CompositeStochasticBackend.makeDefaultMacOSStack(
+            environment: env,
+            memoryMode: memoryMode,
+            sharedMetalExecutor: sharedMetalExecutor
+        )
         let whisperComputePref = WhisperComputePreference.loadPersisted()
         let aneSpeech = SpeechInputBackendFactory.makeDefault(
             environment: env,
-            computePreference: whisperComputePref
+            computePreference: whisperComputePref,
+            memoryMode: memoryMode,
+            lowMemoryPlan: lowMemPlan
         )
         let speechOut: any SpeechOutputBackend = LocalHTTPNeuralTTSBackend.makeFromEnvironment(env)
         let recorder = InteractionFlightRecorder()
@@ -486,22 +535,51 @@ public final class SkydiveOrchestrator {
             environment: env,
             fallbackRoot: recorder.rootDirectory
         )
-        let screenCap = ScreenCaptureKitProvider()
+        let screenCap = ScreenCaptureKitProvider(memoryProfile: memoryMode.memoryFootprintProfile)
         let ocrProvider = CachedWindowOCRContextProvider(
             screenCapture: screenCap,
             ocrEngine: VisionFrameworkOCREngine()
         )
         let contextBackend: any StochasticModelBackend
-        if let ctxCfg = MetalDecodeBackendConfiguration.forContextSummarizer(environment: env) {
-            contextBackend = MetalDirectDecodeBackend(configuration: ctxCfg)
+        if let ctxCfg = MetalDecodeBackendConfiguration.forContextSummarizer(
+            environment: env,
+            memoryMode: memoryMode
+        ) {
+            if let sharedMetalExecutor {
+                contextBackend = MetalDirectDecodeBackend(configuration: ctxCfg, executor: sharedMetalExecutor)
+            } else {
+                contextBackend = MetalDirectDecodeBackend(configuration: ctxCfg)
+            }
         } else {
             contextBackend = compositeBackend
         }
+        let executionHooks: WindowContextLLMExecutionHooks? = (lowMemPlan?.useDrafterContextMutex == true)
+            ? WindowContextLLMExecutionHooks(
+                beforeLLMCall: {
+                    await aneSpeech.suspendDrafterForLowMemoryLLM()
+                },
+                afterLLMCall: {
+                    await contextBackend.shutdown()
+                    await aneSpeech.resumeDrafterAfterLowMemoryLLM()
+                }
+            )
+            : nil
         let initialContextChars = WindowContextBudget.loadPersistedMaxCharacters()
         let contextSummarizer = WindowContextSummarizer(
             backend: contextBackend,
             ocrContextProvider: ocrProvider,
-            maxRawCharacters: initialContextChars
+            maxCachedWindows: memoryMode.maxCachedSummaryWindows,
+            maxRawCharacters: initialContextChars,
+            executionHooks: executionHooks
+        )
+        let curator = FlaggedDatasetCurator(
+            benchmarksDirectory: benchmarksDir,
+            flightRecorder: recorder,
+            ensembleRunner: .makeDefaultLocalEnsemble(
+                activeSpeechBackend: aneSpeech,
+                environment: env,
+                memoryMode: memoryMode
+            )
         )
         return SkydiveOrchestrator(
             backend: compositeBackend,
@@ -513,11 +591,104 @@ public final class SkydiveOrchestrator {
             focusObserver: MacOSWorkspaceFocusObserver(),
             flightRecorder: recorder,
             benchmarksDirectory: benchmarksDir,
+            datasetCurator: curator,
             initialDeliveryMode: initialDeliveryMode,
             initialSpeechRefinementEnabled: initialSpeechRefinementEnabled,
             initialWindowContextMaxCharacters: initialContextChars,
-            initialWhisperGPUAccelerationEnabled: whisperComputePref.isGPUAccelerated
+            initialWhisperGPUAccelerationEnabled: whisperComputePref.isGPUAccelerated,
+            initialLowMemoryModeEnabled: memoryMode.isLowMemory,
+            initialWindowContextLLMEnabled: windowContextLLMEnabled
         )
+    }
+
+    public func currentLowMemoryAllocationPlan() -> LowMemoryAllocationPlan {
+        LowMemoryAllocationPlan.resolve(
+            for: LowMemoryWorkloadFeatures(
+                deliveryMode: state.deliveryMode,
+                speechRefinementEnabled: state.speechRefinementEnabled,
+                windowContextLLMEnabled: state.windowContextLLMEnabled
+            )
+        )
+    }
+
+    public func setLowMemoryModeEnabled(
+        _ enabled: Bool,
+        persistTo defaults: UserDefaults? = SkydiveMemoryBudgetMode.sharedPreferencesStore()
+    ) {
+        let mode: SkydiveMemoryBudgetMode = enabled ? .lowMemory4GB : .fullPerformance
+        state.lowMemoryModeEnabled = enabled
+        state.lowMemoryAllocationPlan = enabled ? currentLowMemoryAllocationPlan() : nil
+        if let defaults {
+            SkydiveMemoryBudgetMode.persist(mode, to: defaults)
+        }
+        state.lastOverlayMessage = enabled
+            ? "Low Memory Mode enabled (≤ 4 GB RAM)"
+            : "Full Performance Mode enabled"
+        SkydiveRuntimeLogger.shared.info("orchestrator", "lowMemoryModeEnabled -> \(enabled)")
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await self.reloadDefaultBackends()
+        }
+    }
+
+    public func setWindowContextLLMEnabled(
+        _ enabled: Bool,
+        persistTo defaults: UserDefaults? = SkydiveMemoryBudgetMode.sharedPreferencesStore()
+    ) {
+        guard state.windowContextLLMEnabled != enabled else { return }
+        state.windowContextLLMEnabled = enabled
+        if let defaults {
+            WindowContextLLMPreference.persist(enabled, to: defaults)
+        }
+        SkydiveRuntimeLogger.shared.info("orchestrator", "windowContextLLMEnabled -> \(enabled)")
+        if !enabled {
+            windowContextSummaryTask?.cancel()
+            windowContextSummaryTask = nil
+            state.activeWindowContextSummary = ""
+            let terms = currentContextualVocabulary(for: state.workspace)
+            let input = speechInput
+            let summarizer = windowContextSummarizer
+            Task { @MainActor in
+                await input.updateInitialContextPrompt(nil, keyTerms: terms)
+                if !state.isProcessing {
+                    await summarizer?.shutdown()
+                }
+            }
+            state.lastOverlayMessage = "Window Context LLM disabled (zero-RAM vocabulary)"
+        } else {
+            state.lastOverlayMessage = "Window Context LLM enabled"
+        }
+        if state.lowMemoryModeEnabled {
+            state.lowMemoryAllocationPlan = currentLowMemoryAllocationPlan()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                _ = await self.reloadDefaultBackends()
+            }
+        } else if enabled {
+            scheduleWindowContextSummaryRefresh(workspace: state.workspace, expectedEpoch: activeFocusEpoch)
+        }
+    }
+
+    public func shutdownBackendsImmediately() {
+        backgroundPrewarmTask?.cancel()
+        backgroundPrewarmTask = nil
+        backend.terminateImmediately()
+        windowContextSummarizer?.terminateImmediately()
+    }
+
+    @discardableResult
+    public func refreshMemoryUsage() async -> SkydiveMemoryUsageSnapshot {
+        var pids = await backend.activeChildProcessIDs()
+        if let ctxPIDs = await windowContextSummarizer?.activeChildProcessIDs() {
+            pids.append(contentsOf: ctxPIDs)
+        }
+        let mode: SkydiveMemoryBudgetMode = state.lowMemoryModeEnabled ? .lowMemory4GB : .fullPerformance
+        let snapshot = SkydiveProcessMemoryMonitor.measureSystemFootprint(
+            childPIDs: pids,
+            budgetMode: mode
+        )
+        state.memoryUsage = snapshot
+        return snapshot
     }
 
     public func setDeliveryMode(_ newMode: DictationDeliveryMode) {
@@ -525,6 +696,13 @@ public final class SkydiveOrchestrator {
         state.deliveryMode = newMode
         state.lastOverlayMessage = "Mode: \(newMode.displayName)"
         SkydiveRuntimeLogger.shared.info("orchestrator", "deliveryMode -> \(newMode.rawValue)")
+        if state.lowMemoryModeEnabled {
+            state.lowMemoryAllocationPlan = currentLowMemoryAllocationPlan()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                _ = await self.reloadDefaultBackends()
+            }
+        }
     }
 
     public func setWhisperGPUAccelerationEnabled(
@@ -806,14 +984,44 @@ public final class SkydiveOrchestrator {
         scheduleWindowContextSummaryRefresh(workspace: finalized, expectedEpoch: expectedEpoch)
     }
 
-    private func scheduleWindowContextSummaryRefresh(
+    public func scheduleWindowContextSummaryRefresh(
         workspace: WorkspaceSnapshot,
         expectedEpoch: UInt64
     ) {
-        guard let summarizer = windowContextSummarizer else { return }
         windowContextSummaryTask?.cancel()
-        let glossary = cachedUserGlossary
         let input = self.speechInput
+        // When Window Context LLM is disabled, push zero-RAM custom vocabulary + heuristic terms directly.
+        if !state.windowContextLLMEnabled {
+            let terms = currentContextualVocabulary(for: workspace)
+            state.activeWindowContextSummary = ""
+            windowContextSummaryTask = Task { @MainActor in
+                await input.updateInitialContextPrompt(nil, keyTerms: terms)
+            }
+            return
+        }
+        guard let summarizer = windowContextSummarizer else { return }
+        let glossary = cachedUserGlossary
+        // Never overlap Context LLM with active dictation in Low-Memory Mode:
+        // use an existing cache hit (<1 ms, 0 MB) or defer LLM summarization until mic is idle.
+        if state.lowMemoryModeEnabled && fsmContext.micActive {
+            let focusKey = workspace.cursor.focusIdentity.sessionKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedKey = focusKey.isEmpty ? "\(workspace.cursor.appName)|\(workspace.cursor.windowTitle)" : focusKey
+            let fallbackTerms = currentContextualVocabulary(for: workspace)
+            windowContextSummaryTask = Task { @MainActor [weak self] in
+                if let cached = await summarizer.cachedSummary(for: resolvedKey) {
+                    guard !Task.isCancelled, let self, self.activeFocusEpoch == expectedEpoch else { return }
+                    self.state.activeWindowContextSummary = cached.asrInitialContext
+                    await input.updateInitialContextPrompt(
+                        cached.asrInitialContext.isEmpty ? nil : cached.asrInitialContext,
+                        keyTerms: cached.keyTerms
+                    )
+                } else {
+                    guard !Task.isCancelled, let self, self.activeFocusEpoch == expectedEpoch else { return }
+                    await input.updateInitialContextPrompt(nil, keyTerms: fallbackTerms)
+                }
+            }
+            return
+        }
         windowContextSummaryTask = Task { @MainActor [weak self] in
             let resolution = await summarizer.summarizeIfNeeded(
                 workspace: workspace,
@@ -898,6 +1106,13 @@ public final class SkydiveOrchestrator {
         guard state.speechRefinementEnabled != enabled else { return }
         state.speechRefinementEnabled = enabled
         state.lastOverlayMessage = enabled ? "LLM cleanup enabled" : "Instant streaming (no LLM)"
+        if state.lowMemoryModeEnabled {
+            state.lowMemoryAllocationPlan = currentLowMemoryAllocationPlan()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                _ = await self.reloadDefaultBackends()
+            }
+        }
     }
 
     /// Pre-warms the active STT backend (e.g., Qwen3-ASR CoreML ANE encoder/decoder or Apple SpeechAnalyzer)
@@ -933,7 +1148,14 @@ public final class SkydiveOrchestrator {
 
     public func probeStackHealth() async -> (sttLabel: String, llmLabel: String) {
         let computePref: WhisperComputePreference = state.whisperGPUAccelerationEnabled ? .gpuAccelerated : .pureANE
-        let sttStatus = SpeechInputBackendFactory.checkDefaultStatus(computePreference: computePref)
+        let memoryMode: SkydiveMemoryBudgetMode = state.lowMemoryModeEnabled ? .lowMemory4GB : .fullPerformance
+        let lowMemPlan: LowMemoryAllocationPlan? = memoryMode.isLowMemory ? currentLowMemoryAllocationPlan() : nil
+        state.lowMemoryAllocationPlan = lowMemPlan
+        let sttStatus = SpeechInputBackendFactory.checkDefaultStatus(
+            computePreference: computePref,
+            memoryMode: memoryMode,
+            lowMemoryPlan: lowMemPlan
+        )
         let sttLabel = sttStatus.isAvailable ? sttStatus.name : "ANE STT unavailable"
 
         let llmHealth = await backend.checkHealth()
@@ -948,10 +1170,13 @@ public final class SkydiveOrchestrator {
 
         state.activeSpeechBackendName = sttLabel
         state.activeBackendName = llmLabel
+        _ = await refreshMemoryUsage()
         return (sttLabel, llmLabel)
     }
 
-    /// Re-probes and swaps default STT/LLM/context backends after new models are downloaded on disk.
+    /// Re-probes and swaps default STT/LLM/context backends after new models are downloaded
+    /// or memory/compute preferences change. Releases old CoreML models and terminates old
+    /// Metal child processes immediately so RAM is reclaimed without restarting Skydive.
     /// Safely no-ops the swap when a dictation/processing session is currently active.
     public func reloadDefaultBackends(
         environment: [String: String] = ProcessInfo.processInfo.environment
@@ -961,17 +1186,58 @@ public final class SkydiveOrchestrator {
         }
 
         let computePref: WhisperComputePreference = state.whisperGPUAccelerationEnabled ? .gpuAccelerated : .pureANE
-        let compositeBackend = CompositeStochasticBackend.makeDefaultMacOSStack(environment: environment)
+        let baseMode: SkydiveMemoryBudgetMode = state.lowMemoryModeEnabled ? .lowMemory4GB : .fullPerformance
+        let memoryMode = SkydiveMemoryBudgetMode.resolve(environment: environment, defaultMode: baseMode)
+        let lowMemPlan: LowMemoryAllocationPlan? = memoryMode.isLowMemory ? currentLowMemoryAllocationPlan() : nil
+        state.lowMemoryAllocationPlan = lowMemPlan
+
+        backgroundPrewarmTask?.cancel()
+        backgroundPrewarmTask = nil
+        windowContextSummaryTask?.cancel()
+        windowContextSummaryTask = nil
+
+        let oldSpeech = self.speechInput
+        let oldBackend = self.backend
+        let oldSummarizer = self.windowContextSummarizer
+
+        let sharedMetalExecutor: LiveMetalDirectDecodeExecutor? = memoryMode.shareSingleLLMProcessForContext
+            ? LiveMetalDirectDecodeExecutor()
+            : nil
+        let compositeBackend = CompositeStochasticBackend.makeDefaultMacOSStack(
+            environment: environment,
+            memoryMode: memoryMode,
+            sharedMetalExecutor: sharedMetalExecutor
+        )
         let newSpeech = SpeechInputBackendFactory.makeDefault(
             environment: environment,
-            computePreference: computePref
+            computePreference: computePref,
+            memoryMode: memoryMode,
+            lowMemoryPlan: lowMemPlan
         )
         let contextBackend: any StochasticModelBackend
-        if let ctxCfg = MetalDecodeBackendConfiguration.forContextSummarizer(environment: environment) {
-            contextBackend = MetalDirectDecodeBackend(configuration: ctxCfg)
+        if let ctxCfg = MetalDecodeBackendConfiguration.forContextSummarizer(
+            environment: environment,
+            memoryMode: memoryMode
+        ) {
+            if let sharedMetalExecutor {
+                contextBackend = MetalDirectDecodeBackend(configuration: ctxCfg, executor: sharedMetalExecutor)
+            } else {
+                contextBackend = MetalDirectDecodeBackend(configuration: ctxCfg)
+            }
         } else {
             contextBackend = compositeBackend
         }
+        let executionHooks: WindowContextLLMExecutionHooks? = (lowMemPlan?.useDrafterContextMutex == true)
+            ? WindowContextLLMExecutionHooks(
+                beforeLLMCall: {
+                    await newSpeech.suspendDrafterForLowMemoryLLM()
+                },
+                afterLLMCall: {
+                    await contextBackend.shutdown()
+                    await newSpeech.resumeDrafterAfterLowMemoryLLM()
+                }
+            )
+            : nil
 
         self.backend = compositeBackend
         self.speechInput = newSpeech
@@ -984,14 +1250,30 @@ public final class SkydiveOrchestrator {
         self.windowContextSummarizer = WindowContextSummarizer(
             backend: contextBackend,
             ocrContextProvider: windowOCRContextProvider,
-            maxRawCharacters: state.windowContextMaxCharacters
+            maxCachedWindows: memoryMode.maxCachedSummaryWindows,
+            maxRawCharacters: state.windowContextMaxCharacters,
+            executionHooks: executionHooks
         )
-        self.backgroundPrewarmTask = nil
+
+        // Replace curator's ensemble runner so it drops any strong reference to the old speech backend.
+        await self.datasetCurator.replaceEnsembleRunner(
+            .makeDefaultLocalEnsemble(
+                activeSpeechBackend: newSpeech,
+                environment: environment,
+                memoryMode: memoryMode
+            )
+        )
+
+        // Reclaim old CoreML weights and terminate old LLM subprocesses immediately.
+        await oldSpeech.unloadModels()
+        await oldBackend.shutdown()
+        await oldSummarizer?.shutdown()
+
         prewarmSpeechBackend()
         let health = await probeStackHealth()
         SkydiveRuntimeLogger.shared.info(
             "orchestrator",
-            "reloaded default backends stt=\"\(health.sttLabel)\" llm=\"\(health.llmLabel)\""
+            "reloaded default backends mode=\(memoryMode.rawValue) stt=\"\(health.sttLabel)\" llm=\"\(health.llmLabel)\""
         )
         return health
     }
@@ -1499,6 +1781,18 @@ public final class SkydiveOrchestrator {
             : nil
         backgroundContextRefreshTask?.cancel()
         backgroundContextRefreshTask = nil
+        if state.lowMemoryModeEnabled {
+            windowContextSummaryTask?.cancel()
+            windowContextSummaryTask = nil
+            if state.lowMemoryAllocationPlan?.useDrafterContextMutex == true {
+                let summarizer = windowContextSummarizer
+                let input = speechInput
+                Task(priority: .userInitiated) {
+                    await summarizer?.shutdown()
+                    await input.resumeDrafterAfterLowMemoryLLM()
+                }
+            }
+        }
 
         // Start microphone capture IMMEDIATELY (0 ms I/O wait!).
         // Never block mic open on `osascript` Terminal inspection, Antigravity HTTP/disk scans, or GUI OCR.

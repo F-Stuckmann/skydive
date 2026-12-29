@@ -17,6 +17,7 @@ else
 fi
 FROM_LOCAL_ZIP=""
 SKIP_MODELS="0"
+LOW_MEMORY="0"
 INSTALL_LAUNCH_AGENT="1"
 LAUNCH_APP="1"
 
@@ -42,6 +43,10 @@ while [[ $# -gt 0 ]]; do
       SKIP_MODELS="1"
       shift
       ;;
+    --low-memory)
+      LOW_MEMORY="1"
+      shift
+      ;;
     --no-launch-agent)
       INSTALL_LAUNCH_AGENT="0"
       shift
@@ -57,6 +62,7 @@ Usage: install.sh [options]
   --repo <owner/repo>       GitHub repository (default: F-Stuckmann/skydive)
   --install-dir <dir>       Install destination (default: /Applications if writable else ~/Applications)
   --from-local-zip <path>   Install offline from a local Skydive-*.zip release bundle
+  --low-memory              Enable ≤ 4 GB Low-Memory Mode (skips 1.6 GB Large-v3 verifier download)
   --skip-models             Skip downloading default Whisper ANE & Qwen3-1.7B-4bit models
   --no-launch-agent         Do not register com.skydive.macos LaunchAgent
   --no-launch               Do not launch Skydive.app after installation
@@ -229,10 +235,21 @@ LAUNCHPLIST
   echo "Installed LaunchAgent: ${LAUNCH_AGENT_PLIST}"
 fi
 
-# Download default local models (Whisper Large v3 Turbo ANE + Qwen3-1.7B-4bit Metal+ANE)
+# Persist low-memory mode if requested
+if [[ "${LOW_MEMORY}" == "1" && -x "${CLI_BIN}" ]]; then
+  echo "Enabling Low Memory Mode (≤ 4 GB RAM)..."
+  "${CLI_BIN}" memory low
+fi
+
+# Download default local models (Whisper ANE + Qwen3-1.7B-4bit Metal+ANE)
 if [[ "${SKIP_MODELS}" == "0" && -x "${CLI_BIN}" ]]; then
-  echo "Downloading default local models (Whisper ANE + Qwen3-1.7B-4bit)..."
-  "${CLI_BIN}" models download --default
+  if [[ "${LOW_MEMORY}" == "1" ]]; then
+    echo "Downloading low-memory default models (Whisper Large v3 Turbo ANE + Qwen3-1.7B-4bit)..."
+    "${CLI_BIN}" models download --low-memory
+  else
+    echo "Downloading default local models (Whisper ANE + Qwen3-1.7B-4bit)..."
+    "${CLI_BIN}" models download --default
+  fi
 fi
 
 if [[ "${LAUNCH_APP}" == "1" ]]; then

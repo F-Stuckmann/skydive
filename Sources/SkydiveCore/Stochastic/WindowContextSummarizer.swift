@@ -216,6 +216,21 @@ public struct WindowContextCacheMetrics: Sendable, Equatable {
     }
 }
 
+/// Lifecycle hooks invoked strictly around real LLM cache-miss executions so Low-Memory Mode
+/// can enforce mutual exclusion between the Whisper Turbo drafter and the Context LLM.
+public struct WindowContextLLMExecutionHooks: Sendable {
+    public let beforeLLMCall: @Sendable () async -> Void
+    public let afterLLMCall: @Sendable () async -> Void
+
+    public init(
+        beforeLLMCall: @escaping @Sendable () async -> Void,
+        afterLLMCall: @escaping @Sendable () async -> Void
+    ) {
+        self.beforeLLMCall = beforeLLMCall
+        self.afterLLMCall = afterLLMCall
+    }
+}
+
 /// Canonical LLM-backed window context summarizer with semantic change-gated LRU caching.
 /// Replaces static keyword/stop-word heuristics for Whisper `<|startofprev|>` initial context.
 public actor WindowContextSummarizer {
@@ -235,6 +250,7 @@ public actor WindowContextSummarizer {
     private let cacheTTLSeconds: TimeInterval
     private let maxCachedWindows: Int
     private let llmTimeoutSeconds: TimeInterval
+    private let executionHooks: WindowContextLLMExecutionHooks?
     private let nowProvider: @Sendable () -> Date
     private var maxRawCharacters: Int
 
@@ -253,6 +269,7 @@ public actor WindowContextSummarizer {
         maxCachedWindows: Int = 16,
         llmTimeoutSeconds: TimeInterval = 6.0,
         maxRawCharacters: Int = WindowContextBudget.defaultMaxCharacters,
+        executionHooks: WindowContextLLMExecutionHooks? = nil,
         nowProvider: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.backend = backend
@@ -263,6 +280,7 @@ public actor WindowContextSummarizer {
         self.maxCachedWindows = max(1, maxCachedWindows)
         self.llmTimeoutSeconds = max(0.05, llmTimeoutSeconds)
         self.maxRawCharacters = WindowContextBudget.clamp(maxRawCharacters)
+        self.executionHooks = executionHooks
         self.nowProvider = nowProvider
     }
 
@@ -275,6 +293,18 @@ public actor WindowContextSummarizer {
         guard clamped != maxRawCharacters else { return }
         maxRawCharacters = clamped
         cache.removeAll()
+    }
+
+    public func shutdown() async {
+        await backend.shutdown()
+    }
+
+    public nonisolated func terminateImmediately() {
+        backend.terminateImmediately()
+    }
+
+    public func activeChildProcessIDs() async -> [Int32] {
+        await backend.activeChildProcessIDs()
     }
 
     public func summarizeIfNeeded(
@@ -375,6 +405,7 @@ public actor WindowContextSummarizer {
             maxRawCharacters: maxRawCharacters
         )
         let timeoutSeconds = self.llmTimeoutSeconds
+        let hooks = self.executionHooks
         llmCalls += 1
 
         let task = Task<WindowContextResolution, Never> {
@@ -384,6 +415,9 @@ public actor WindowContextSummarizer {
                 temperature: 0.1,
                 maxTokens: 256
             )
+            if let hooks {
+                await hooks.beforeLLMCall()
+            }
             do {
                 let rawOutput = try await ExecutionDeadline.run(
                     timeoutSeconds: timeoutSeconds,
@@ -392,6 +426,9 @@ public actor WindowContextSummarizer {
                     try await backend.generateStructured(WindowContextSummaryOutput.self, request: request)
                 }
                 let sanitized = Self.sanitize(rawOutput)
+                if let hooks {
+                    await hooks.afterLLMCall()
+                }
                 return WindowContextResolution(
                     summary: sanitized,
                     source: .llmGenerated,
@@ -399,6 +436,9 @@ public actor WindowContextSummarizer {
                     latencyMs: Self.elapsedMs(since: start, clock: clock)
                 )
             } catch {
+                if let hooks {
+                    await hooks.afterLLMCall()
+                }
                 if let fallback = priorCached {
                     return WindowContextResolution(
                         summary: fallback,

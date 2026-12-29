@@ -849,13 +849,21 @@ public struct TranscriptionEnsembleRunner: Sendable {
     public static func makeDefaultLocalEnsemble(
         activeSpeechBackend: (any SpeechInputBackend)? = nil,
         environment: [String: String] = ProcessInfo.processInfo.environment,
-        maxModels: Int = 2
+        maxModels: Int = 2,
+        memoryMode: SkydiveMemoryBudgetMode = .fullPerformance
     ) -> TranscriptionEnsembleRunner {
+        let effectiveMaxModels = memoryMode.isLowMemory
+            ? min(maxModels, memoryMode.maxCuratorEnsembleModels)
+            : maxModels
         let nativeRanked: [any OfflineTranscriptionModelProvider] = SpeechInputBackendFactory
-            .makeRankedOfflineBackends(activeBackend: activeSpeechBackend, environment: environment)
+            .makeRankedOfflineBackends(
+                activeBackend: activeSpeechBackend,
+                environment: environment,
+                memoryMode: memoryMode
+            )
             .map { SpeechInputBackendOfflineProvider(backend: $0) }
 
-        let fallbackExternal: [any OfflineTranscriptionModelProvider] = [
+        let fallbackExternal: [any OfflineTranscriptionModelProvider] = memoryMode.isLowMemory ? [] : [
             ONNXASRModelProvider.canary1Bv2(environment: environment),
             ONNXASRModelProvider.parakeetTDT06Bv2(environment: environment),
             WhisperLargeV3MLXProvider(environment: environment),
@@ -863,7 +871,7 @@ public struct TranscriptionEnsembleRunner: Sendable {
 
         let selected = selectEnsembleProviders(
             from: nativeRanked + fallbackExternal,
-            maxModels: maxModels
+            maxModels: effectiveMaxModels
         )
         return TranscriptionEnsembleRunner(providers: selected)
     }
@@ -1025,12 +1033,37 @@ public enum FlaggedDatasetCurationError: Error, Sendable, Equatable, LocalizedEr
     }
 }
 
+private final class EnsembleRunnerBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var runner: TranscriptionEnsembleRunner
+
+    init(_ runner: TranscriptionEnsembleRunner) {
+        self.runner = runner
+    }
+
+    func get() -> TranscriptionEnsembleRunner {
+        lock.lock()
+        defer { lock.unlock() }
+        return runner
+    }
+
+    func set(_ newRunner: TranscriptionEnsembleRunner) {
+        lock.lock()
+        runner = newRunner
+        lock.unlock()
+    }
+}
+
 /// Canonical persistence & curation coordinator for flagged transcriptions across
 /// `Benchmarks/transcription_eval.jsonl`, `Benchmarks/samples/flagged/<id>/`, and `InteractionFlightRecorder`.
 public actor FlaggedDatasetCurator {
     public nonisolated let benchmarksDirectory: URL
     public let flightRecorder: InteractionFlightRecorder?
-    public let ensembleRunner: TranscriptionEnsembleRunner
+    private let runnerBox: EnsembleRunnerBox
+
+    public nonisolated var ensembleRunner: TranscriptionEnsembleRunner {
+        runnerBox.get()
+    }
 
     public init(
         benchmarksDirectory: URL,
@@ -1039,7 +1072,11 @@ public actor FlaggedDatasetCurator {
     ) {
         self.benchmarksDirectory = benchmarksDirectory
         self.flightRecorder = flightRecorder
-        self.ensembleRunner = ensembleRunner
+        self.runnerBox = EnsembleRunnerBox(ensembleRunner)
+    }
+
+    public func replaceEnsembleRunner(_ newRunner: TranscriptionEnsembleRunner) {
+        runnerBox.set(newRunner)
     }
 
     public nonisolated var datasetFileURL: URL {

@@ -28,12 +28,16 @@ public struct DefaultModelsSetupView: View {
         self.onClose = onClose
     }
 
+    private var activeMemoryMode: SkydiveMemoryBudgetMode {
+        viewModel.state.lowMemoryModeEnabled ? .lowMemory4GB : .fullPerformance
+    }
+
     private var missingStatuses: [ModelArtifactStatus] {
         viewModel.modelStatuses.filter { !$0.isInstalled }
     }
 
     private var orderedSelectedMissingIDs: [DefaultModelID] {
-        DefaultModelID.allCases.filter { id in
+        DefaultModelDescriptor.defaults(for: activeMemoryMode).map(\.id).filter { id in
             selectedIDs.contains(id) && viewModel.modelStatuses.contains { $0.id == id && !$0.isInstalled }
         }
     }
@@ -61,6 +65,27 @@ public struct DefaultModelsSetupView: View {
             Text("Apple Speech and FoundationModels remain available immediately as built-in fallbacks if you skip for now.")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
+
+            Toggle(
+                "Low Memory Mode (≤ 4 GB RAM · dynamic budget, always best Whisper)",
+                isOn: Binding(
+                    get: { viewModel.state.lowMemoryModeEnabled },
+                    set: { newValue in
+                        viewModel.orchestrator.setLowMemoryModeEnabled(newValue)
+                        viewModel.refreshModelStatuses()
+                        let nextMode: SkydiveMemoryBudgetMode = newValue ? .lowMemory4GB : .fullPerformance
+                        selectedIDs = Set(
+                            StartupModelPromptPolicy.defaultSelectedModelIDs(
+                                from: viewModel.modelStatuses,
+                                memoryMode: nextMode
+                            )
+                        )
+                    }
+                )
+            )
+            .toggleStyle(.checkbox)
+            .font(.system(size: 11, weight: .medium))
+            .disabled(viewModel.isDownloadingModels)
 
             VStack(spacing: 8) {
                 ForEach(viewModel.modelStatuses) { item in
@@ -140,13 +165,18 @@ public struct DefaultModelsSetupView: View {
             }
         }
         .padding(18)
-        .frame(width: 490, height: 420)
+        .frame(width: 490, height: 452)
         .onAppear {
             initializeDefaultSelectionIfNeeded()
         }
         .onChange(of: viewModel.modelStatuses) { _, _ in
             // Drop any models that have finished installing from the selection set.
-            let missingSet = Set(StartupModelPromptPolicy.defaultSelectedModelIDs(from: viewModel.modelStatuses))
+            let missingSet = Set(
+                StartupModelPromptPolicy.defaultSelectedModelIDs(
+                    from: viewModel.modelStatuses,
+                    memoryMode: activeMemoryMode
+                )
+            )
             selectedIDs = selectedIDs.intersection(missingSet)
             if !didInitializeSelection && !missingSet.isEmpty {
                 selectedIDs = missingSet
@@ -157,7 +187,12 @@ public struct DefaultModelsSetupView: View {
 
     private func initializeDefaultSelectionIfNeeded() {
         guard !didInitializeSelection else { return }
-        selectedIDs = Set(StartupModelPromptPolicy.defaultSelectedModelIDs(from: viewModel.modelStatuses))
+        selectedIDs = Set(
+            StartupModelPromptPolicy.defaultSelectedModelIDs(
+                from: viewModel.modelStatuses,
+                memoryMode: activeMemoryMode
+            )
+        )
         didInitializeSelection = true
     }
 
@@ -247,7 +282,7 @@ public final class DefaultModelsSetupWindowController: NSWindowController, NSWin
         )
         let hostingController = NSHostingController(rootView: rootView)
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 490, height: 420),
+            contentRect: NSRect(x: 0, y: 0, width: 490, height: 452),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false

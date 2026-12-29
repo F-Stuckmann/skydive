@@ -26,12 +26,22 @@ public actor CompositeStochasticBackend: StochasticModelBackend {
     /// Standard macOS local stack: Metal Single-Encoder + ANE Overlapped Direct (`hybrid_ane_overlapped`,
     /// primary by default unless disabled via `SKYDIVE_PREFER_METAL_DECODE=0` or overridden by `SKYDIVE_PREFER_ANE=1`
     /// or `SKYDIVE_LLM_BASE_URL`) -> Apple FoundationModels -> Local OpenAI-compatible MLX / fm serve -> ANE Direct.
+    /// In `.lowMemory4GB` mode, forces Q4 `--no-ane` with idle unload, optionally shares `sharedMetalExecutor`,
+    /// and skips `ANEDirectModelBackend` (~5.4 GB RSS) unless explicitly forced via `SKYDIVE_PREFER_ANE=1`.
     public static func makeDefaultMacOSStack(
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        memoryMode: SkydiveMemoryBudgetMode = .fullPerformance,
+        sharedMetalExecutor: LiveMetalDirectDecodeExecutor? = nil
     ) -> CompositeStochasticBackend {
         var list: [any StochasticModelBackend] = []
-        let openAIConfigs = LocalEndpointConfiguration.defaultConfigurations(environment: environment)
-        let metalConfig = MetalDecodeBackendConfiguration.fromEnvironment(environment)
+        let openAIConfigs = LocalEndpointConfiguration.defaultConfigurations(
+            environment: environment,
+            memoryProfile: memoryMode.memoryFootprintProfile
+        )
+        let metalConfig = MetalDecodeBackendConfiguration.fromEnvironment(
+            environment,
+            memoryMode: memoryMode
+        )
         let rawPreferMetal = environment["SKYDIVE_PREFER_METAL_DECODE"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
@@ -40,16 +50,24 @@ public actor CompositeStochasticBackend: StochasticModelBackend {
 
         let aneConfig = ANEBackendConfiguration.fromEnvironment(environment)
         let preferANE = environment["SKYDIVE_PREFER_ANE"] == "1" || environment["SKYDIVE_PREFER_ANE"]?.lowercased() == "true"
+        let allowANEInList = !memoryMode.isLowMemory || preferANE
         let hasExplicitOverride = (environment["SKYDIVE_LLM_BASE_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
 
         // Canonical default: hybrid ANE+GPU overlapped single-encoder Metal decode comes FIRST unless explicitly overridden or disabled.
         let preferMetalFirst = !metalDisabled && (explicitPreferMetal || (!preferANE && !hasExplicitOverride))
 
-        if preferMetalFirst, let metalConfig {
-            list.append(MetalDirectDecodeBackend(configuration: metalConfig))
+        func makeMetalBackend(_ config: MetalDecodeBackendConfiguration) -> MetalDirectDecodeBackend {
+            if let sharedMetalExecutor {
+                return MetalDirectDecodeBackend(configuration: config, executor: sharedMetalExecutor)
+            }
+            return MetalDirectDecodeBackend(configuration: config)
         }
 
-        if preferANE, let aneConfig {
+        if preferMetalFirst, let metalConfig {
+            list.append(makeMetalBackend(metalConfig))
+        }
+
+        if preferANE, allowANEInList, let aneConfig {
             list.append(ANEDirectModelBackend(configuration: aneConfig))
         }
 
@@ -68,14 +86,39 @@ public actor CompositeStochasticBackend: StochasticModelBackend {
         }
 
         if !preferMetalFirst, !metalDisabled, let metalConfig {
-            list.append(MetalDirectDecodeBackend(configuration: metalConfig))
+            list.append(makeMetalBackend(metalConfig))
         }
 
-        if !preferANE, let aneConfig {
+        if !preferANE, allowANEInList, let aneConfig {
             list.append(ANEDirectModelBackend(configuration: aneConfig))
         }
 
         return CompositeStochasticBackend(backends: list)
+    }
+
+    public func shutdown() async {
+        for backend in backends {
+            await backend.shutdown()
+        }
+    }
+
+    public nonisolated func terminateImmediately() {
+        for backend in backends {
+            backend.terminateImmediately()
+        }
+    }
+
+    public func activeChildProcessIDs() async -> [Int32] {
+        var pids: [Int32] = []
+        var seen = Set<Int32>()
+        for backend in backends {
+            for pid in await backend.activeChildProcessIDs() where pid > 0 {
+                if seen.insert(pid).inserted {
+                    pids.append(pid)
+                }
+            }
+        }
+        return pids
     }
 
     public func activeBackendName() -> String {

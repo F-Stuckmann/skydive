@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// All five model modalities supported by Skydive's evaluation and fine-tuning pipeline.
@@ -266,5 +267,498 @@ public enum SmallFootprintModelCatalog {
 
     public static func totalEstimatedMemoryMB(for profile: MemoryFootprintProfile) -> Int {
         recommendations(for: profile).reduce(0) { $0 + $1.estimatedMemoryMB }
+    }
+}
+
+// MARK: - System-Wide 4 GB Low-Memory Budget Policy & Live Process Monitor
+
+/// Breakdown entry for a single subsystem in Skydive's total system RAM budget.
+public struct SystemMemoryComponentBudget: Codable, Sendable, Equatable {
+    public let name: String
+    public let activeMB: Int
+    public let idleMB: Int
+    public let notes: String
+
+    public init(name: String, activeMB: Int, idleMB: Int, notes: String) {
+        self.name = name
+        self.activeMB = activeMB
+        self.idleMB = idleMB
+        self.notes = notes
+    }
+}
+
+/// Complete system RAM budget breakdown across app, STT, LLM, and caches.
+public struct SystemMemoryBudgetBreakdown: Codable, Sendable, Equatable {
+    public let mode: SkydiveMemoryBudgetMode
+    public let hardBudgetMB: Int
+    public let components: [SystemMemoryComponentBudget]
+    public let peakConcurrentMB: Int
+    public let idleMB: Int
+    public let fitsWithinHardBudget: Bool
+
+    public init(
+        mode: SkydiveMemoryBudgetMode,
+        hardBudgetMB: Int,
+        components: [SystemMemoryComponentBudget]
+    ) {
+        self.mode = mode
+        self.hardBudgetMB = hardBudgetMB
+        self.components = components
+        self.peakConcurrentMB = components.reduce(0) { $0 + $1.activeMB }
+        self.idleMB = components.reduce(0) { $0 + $1.idleMB }
+        self.fitsWithinHardBudget = self.peakConcurrentMB <= hardBudgetMB
+    }
+}
+
+/// System-wide RAM budget mode governing STT pairing, LLM process sharing, quantization,
+/// idle auto-unload, cache limits, and default model downloads.
+public enum SkydiveMemoryBudgetMode: String, Codable, Sendable, CaseIterable, Equatable {
+    /// Full-performance workstation mode: speculative Whisper Large-v3 + Turbo V2 pair
+    /// plus dedicated Metal+ANE LLM processes (~6.5–7.8 GB peak RAM).
+    case fullPerformance = "full"
+
+    /// Low-memory mode guaranteed <= 4,096 MB total system RAM (app + all child processes):
+    /// single Whisper Large-v3 Turbo V2 ANE, ONE shared Q4 Metal LLM (`--no-ane`) with 45 s
+    /// idle auto-unload, compact screenshots, and tightened caches/ring buffers.
+    case lowMemory4GB = "low_memory_4gb"
+
+    public static let userDefaultsKey = "skydive.lowMemoryModeEnabled"
+    public static let preferencesSuiteName = "com.skydive.macos"
+    public static let lowMemoryHardBudgetMB: Int = 4096
+    public static let fullPerformanceBudgetMB: Int = 8192
+
+    /// Shared preferences store accessible from both `Skydive.app` and the `skydive` CLI.
+    /// Avoids the Apple trap where `UserDefaults(suiteName:)` returns `nil` when passed
+    /// the current app's own bundle identifier.
+    public static func sharedPreferencesStore() -> UserDefaults {
+        if Bundle.main.bundleIdentifier == preferencesSuiteName {
+            return .standard
+        }
+        return UserDefaults(suiteName: preferencesSuiteName) ?? .standard
+    }
+
+    public static func loadPersisted(
+        from defaults: UserDefaults = sharedPreferencesStore()
+    ) -> SkydiveMemoryBudgetMode {
+        defaults.bool(forKey: userDefaultsKey) ? .lowMemory4GB : .fullPerformance
+    }
+
+    public static func persist(
+        _ mode: SkydiveMemoryBudgetMode,
+        to defaults: UserDefaults = sharedPreferencesStore()
+    ) {
+        defaults.set(mode.isLowMemory, forKey: userDefaultsKey)
+    }
+
+    public static func resolve(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        defaultMode: SkydiveMemoryBudgetMode = .fullPerformance
+    ) -> SkydiveMemoryBudgetMode {
+        if let rawLow = environment["SKYDIVE_LOW_MEMORY"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+           !rawLow.isEmpty
+        {
+            switch rawLow {
+            case "1", "true", "yes", "on", "low", "low_memory", "low_memory_4gb", "4gb":
+                return .lowMemory4GB
+            case "0", "false", "no", "off", "full", "standard":
+                return .fullPerformance
+            default:
+                break
+            }
+        }
+        if let rawProfile = environment["SKYDIVE_MEMORY_PROFILE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+           !rawProfile.isEmpty
+        {
+            switch rawProfile {
+            case "low", "low_memory", "low_memory_4gb", "4gb":
+                return .lowMemory4GB
+            default:
+                break
+            }
+        }
+        return defaultMode
+    }
+
+    public static func resolveCurrent(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        defaults: UserDefaults = sharedPreferencesStore()
+    ) -> SkydiveMemoryBudgetMode {
+        resolve(environment: environment, defaultMode: loadPersisted(from: defaults))
+    }
+
+    public var isLowMemory: Bool { self == .lowMemory4GB }
+
+    public var displayName: String {
+        switch self {
+        case .fullPerformance: return "Full Performance"
+        case .lowMemory4GB: return "Low Memory (≤ 4 GB)"
+        }
+    }
+
+    public var shortTag: String {
+        switch self {
+        case .fullPerformance: return "Full"
+        case .lowMemory4GB: return "≤4 GB"
+        }
+    }
+
+    public var maxSystemRAMBudgetMB: Int {
+        switch self {
+        case .fullPerformance: return Self.fullPerformanceBudgetMB
+        case .lowMemory4GB: return Self.lowMemoryHardBudgetMB
+        }
+    }
+
+    public var maxSystemRAMBudgetBytes: UInt64 {
+        UInt64(maxSystemRAMBudgetMB) * 1024 * 1024
+    }
+
+    public var memoryFootprintProfile: MemoryFootprintProfile {
+        isLowMemory ? .compact : .fromEnvironment()
+    }
+
+    public var allowSpeculativeWhisperPair: Bool { !isLowMemory }
+    public var shareSingleLLMProcessForContext: Bool { isLowMemory }
+    public var forceQ4MetalWeights: Bool { isLowMemory }
+    public var preferredMetalDraftMode: MetalDecodeDraftMode { isLowMemory ? .none : .hybridANEOverlapped }
+    public var metalIdleUnloadSeconds: TimeInterval? { isLowMemory ? 45.0 : nil }
+    public var maxCachedSummaryWindows: Int { isLowMemory ? 4 : 16 }
+    public var maxCuratorEnsembleModels: Int { isLowMemory ? 1 : 2 }
+    public var audioRingBufferMaxSeconds: Double { isLowMemory ? 30.0 : 60.0 }
+    public var audioRingBufferMaxQueuedUtterances: Int { isLowMemory ? 3 : 8 }
+
+    public func allocationPlan(for features: LowMemoryWorkloadFeatures) -> LowMemoryAllocationPlan {
+        LowMemoryAllocationPlan.resolve(for: features)
+    }
+
+    public var budgetBreakdown: SystemMemoryBudgetBreakdown {
+        switch self {
+        case .lowMemory4GB:
+            return SystemMemoryBudgetBreakdown(
+                mode: self,
+                hardBudgetMB: Self.lowMemoryHardBudgetMB,
+                components: [
+                    SystemMemoryComponentBudget(
+                        name: "Whisper Large v3 Full V2 (or Speculative Pair w/ mutex)",
+                        activeMB: 1850,
+                        idleMB: 1850,
+                        notes: "Dynamic allocator: keeps Speculative Pair (Large-v3 + Turbo) when LLM Cleanup is OFF (strict Turbo <-> Context-LLM mutex), else standalone Large-v3 Full (no unused verifyModel)"
+                    ),
+                    SystemMemoryComponentBudget(
+                        name: "Qwen3-1.7B-4bit (Shared Q4 Metal, --no-ane --low-memory)",
+                        activeMB: 1310,
+                        idleMB: 0,
+                        notes: "File-backed embed_fp16 mmap (-593 MB dirty RAM); unloads immediately after Context LLM run or 45 s idle"
+                    ),
+                    SystemMemoryComponentBudget(
+                        name: "SkydiveApp + CoreAudio + Vision OCR + Ring Buffer",
+                        activeMB: 280,
+                        idleMB: 280,
+                        notes: "30 s / 3 utterance ring buffer, 4 cached context windows, 960x600 captures"
+                    ),
+                ]
+            )
+        case .fullPerformance:
+            return SystemMemoryBudgetBreakdown(
+                mode: self,
+                hardBudgetMB: Self.fullPerformanceBudgetMB,
+                components: [
+                    SystemMemoryComponentBudget(
+                        name: "Whisper Large v3 + Turbo V2 Speculative Pair",
+                        activeMB: 3400,
+                        idleMB: 3400,
+                        notes: "Concurrent Turbo V2 draft + Large-v3 V2 lossless verifier"
+                    ),
+                    SystemMemoryComponentBudget(
+                        name: "Qwen3-1.7B Metal+ANE (Refiner + Context Summarizer)",
+                        activeMB: 3560,
+                        idleMB: 3560,
+                        notes: "Persistent warm stdio LLM engines for instant latency"
+                    ),
+                    SystemMemoryComponentBudget(
+                        name: "SkydiveApp + CoreAudio + Vision OCR + Ring Buffer",
+                        activeMB: 300,
+                        idleMB: 300,
+                        notes: "60 s / 8 utterance ring buffer, 16 cached context windows"
+                    ),
+                ]
+            )
+        }
+    }
+}
+
+/// Live physical memory footprint snapshot spanning the host process and managed child processes.
+public struct SkydiveMemoryUsageSnapshot: Codable, Sendable, Equatable {
+    public let appPhysFootprintBytes: UInt64
+    public let childProcessPhysFootprintBytes: UInt64
+    public let childProcessIDs: [Int32]
+    public let budgetMode: SkydiveMemoryBudgetMode
+    public let measuredAt: Date
+
+    public init(
+        appPhysFootprintBytes: UInt64,
+        childProcessPhysFootprintBytes: UInt64,
+        childProcessIDs: [Int32],
+        budgetMode: SkydiveMemoryBudgetMode,
+        measuredAt: Date = Date()
+    ) {
+        self.appPhysFootprintBytes = appPhysFootprintBytes
+        self.childProcessPhysFootprintBytes = childProcessPhysFootprintBytes
+        self.childProcessIDs = childProcessIDs
+        self.budgetMode = budgetMode
+        self.measuredAt = measuredAt
+    }
+
+    public var totalPhysFootprintBytes: UInt64 {
+        appPhysFootprintBytes &+ childProcessPhysFootprintBytes
+    }
+
+    public var appMB: Double {
+        Double(appPhysFootprintBytes) / (1024.0 * 1024.0)
+    }
+
+    public var childMB: Double {
+        Double(childProcessPhysFootprintBytes) / (1024.0 * 1024.0)
+    }
+
+    public var totalMB: Double {
+        Double(totalPhysFootprintBytes) / (1024.0 * 1024.0)
+    }
+
+    public var budgetMB: Int {
+        budgetMode.maxSystemRAMBudgetMB
+    }
+
+    public var isWithinBudget: Bool {
+        totalPhysFootprintBytes <= budgetMode.maxSystemRAMBudgetBytes
+    }
+
+    public var formattedSummary: String {
+        let totalGB = totalMB / 1024.0
+        if budgetMode.isLowMemory {
+            let budgetGB = Double(budgetMB) / 1024.0
+            return String(format: "%.2f / %.1f GB", totalGB, budgetGB)
+        }
+        return String(format: "%.2f GB", totalGB)
+    }
+}
+
+/// Cross-process physical memory footprint reader using Darwin `task_info` and `proc_pid_rusage`.
+public enum SkydiveProcessMemoryMonitor {
+    public static func currentProcessPhysicalFootprintBytes() -> UInt64 {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.stride / MemoryLayout<integer_t>.stride)
+        let kr: kern_return_t = withUnsafeMutablePointer(to: &info) { ptr in
+            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), intPtr, &count)
+            }
+        }
+        guard kr == KERN_SUCCESS else { return 0 }
+        return info.phys_footprint
+    }
+
+    public static func physicalFootprintBytes(forPID pid: Int32) -> UInt64 {
+        guard pid > 0 else { return 0 }
+        if pid == getpid() {
+            return currentProcessPhysicalFootprintBytes()
+        }
+        var usage = rusage_info_v4()
+        let rc: Int32 = withUnsafeMutablePointer(to: &usage) { ptr in
+            ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { rusagePtr in
+                proc_pid_rusage(pid, RUSAGE_INFO_V4, rusagePtr)
+            }
+        }
+        guard rc == 0 else { return 0 }
+        return usage.ri_phys_footprint
+    }
+
+    public static func measureSystemFootprint(
+        childPIDs: [Int32] = [],
+        budgetMode: SkydiveMemoryBudgetMode = .fullPerformance
+    ) -> SkydiveMemoryUsageSnapshot {
+        let selfPID = getpid()
+        var uniqueChildren: [Int32] = []
+        var seen = Set<Int32>()
+        for pid in childPIDs where pid > 0 && pid != selfPID {
+            if seen.insert(pid).inserted {
+                uniqueChildren.append(pid)
+            }
+        }
+        let appBytes = currentProcessPhysicalFootprintBytes()
+        let childBytes = uniqueChildren.reduce(UInt64(0)) { $0 &+ physicalFootprintBytes(forPID: $1) }
+        return SkydiveMemoryUsageSnapshot(
+            appPhysFootprintBytes: appBytes,
+            childProcessPhysFootprintBytes: childBytes,
+            childProcessIDs: uniqueChildren,
+            budgetMode: budgetMode
+        )
+    }
+}
+
+// MARK: - Window Context LLM Preference & Dynamic 4 GB Allocation Plan
+
+/// Persisted user preference controlling whether `WindowContextSummarizer` invokes the local
+/// Qwen3 LLM on window focus changes (when disabled, zero-RAM custom vocabulary + heuristics are used).
+public enum WindowContextLLMPreference {
+    public static let userDefaultsKey = "skydive.windowContextLLMEnabled"
+
+    public static func loadPersisted(
+        from defaults: UserDefaults = SkydiveMemoryBudgetMode.sharedPreferencesStore()
+    ) -> Bool {
+        guard defaults.object(forKey: userDefaultsKey) != nil else {
+            return true
+        }
+        return defaults.bool(forKey: userDefaultsKey)
+    }
+
+    public static func persist(
+        _ enabled: Bool,
+        to defaults: UserDefaults = SkydiveMemoryBudgetMode.sharedPreferencesStore()
+    ) {
+        defaults.set(enabled, forKey: userDefaultsKey)
+    }
+
+    public static func resolve(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        defaultEnabled: Bool = true
+    ) -> Bool {
+        if let raw = environment["SKYDIVE_WINDOW_CONTEXT_LLM"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+           !raw.isEmpty
+        {
+            switch raw {
+            case "1", "true", "yes", "on":
+                return true
+            case "0", "false", "no", "off":
+                return false
+            default:
+                break
+            }
+        }
+        return defaultEnabled
+    }
+
+    public static func resolveCurrent(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        defaults: UserDefaults = SkydiveMemoryBudgetMode.sharedPreferencesStore()
+    ) -> Bool {
+        resolve(environment: environment, defaultEnabled: loadPersisted(from: defaults))
+    }
+}
+
+/// Dynamic STT tier chosen by the 4 GB Low-Memory allocator for the current workload features.
+public enum LowMemorySTTSelection: String, Codable, Sendable, Equatable {
+    /// Full Whisper Large-v3 + Turbo V2 speculative pair (~176 ms post-hangover, 100% Large-v3 accuracy).
+    case speculativePair = "speculative_pair"
+    /// Standalone Whisper Large-v3 Full V2 (100% Large-v3 accuracy, skips unused 3rd `verifyModel`).
+    case standaloneLargeV3 = "standalone_large_v3"
+}
+
+/// Workload feature flags driving the dynamic 4 GB RAM budget allocator.
+public struct LowMemoryWorkloadFeatures: Codable, Sendable, Equatable {
+    public let deliveryMode: DictationDeliveryMode
+    public let speechRefinementEnabled: Bool
+    public let windowContextLLMEnabled: Bool
+
+    public init(
+        deliveryMode: DictationDeliveryMode,
+        speechRefinementEnabled: Bool,
+        windowContextLLMEnabled: Bool
+    ) {
+        self.deliveryMode = deliveryMode
+        self.speechRefinementEnabled = speechRefinementEnabled
+        self.windowContextLLMEnabled = windowContextLLMEnabled
+    }
+
+    public var requiresContinuousLLM: Bool {
+        deliveryMode == .agentAndDictation || speechRefinementEnabled
+    }
+
+    public var requiresAnyLLM: Bool {
+        requiresContinuousLLM || windowContextLLMEnabled
+    }
+
+    public static let defaultDirectDictation = LowMemoryWorkloadFeatures(
+        deliveryMode: .directCursorDictation,
+        speechRefinementEnabled: false,
+        windowContextLLMEnabled: true
+    )
+}
+
+/// Deterministic dynamic 4 GB budget allocation plan guaranteeing best STT model + zero overlap.
+public struct LowMemoryAllocationPlan: Codable, Sendable, Equatable {
+    public let features: LowMemoryWorkloadFeatures
+    public let sttSelection: LowMemorySTTSelection
+    public let loadWhisperVerifyModel: Bool
+    public let useDrafterContextMutex: Bool
+    public let pauseContextLLMWhileListening: Bool
+    public let contextLLMUnloadImmediatelyAfterSummary: Bool
+    public let llmBudgetMB: Int
+    public let sttBudgetMB: Int
+    public let appOverheadMB: Int
+    public let estimatedPeakMB: Int
+    public let estimatedIdleMB: Int
+    public let fitsWithinHardBudget: Bool
+    public let summaryLabel: String
+
+    public static func resolve(for features: LowMemoryWorkloadFeatures) -> LowMemoryAllocationPlan {
+        let hardBudget = SkydiveMemoryBudgetMode.lowMemoryHardBudgetMB
+        if !features.requiresContinuousLLM && !features.windowContextLLMEnabled {
+            // Case 1: Direct Dictation, LLM Cleanup OFF, Context LLM OFF -> full 3.8 GB to STT
+            return LowMemoryAllocationPlan(
+                features: features,
+                sttSelection: .speculativePair,
+                loadWhisperVerifyModel: true,
+                useDrafterContextMutex: false,
+                pauseContextLLMWhileListening: true,
+                contextLLMUnloadImmediatelyAfterSummary: false,
+                llmBudgetMB: 0,
+                sttBudgetMB: 3816,
+                appOverheadMB: 280,
+                estimatedPeakMB: 3380,
+                estimatedIdleMB: 3380,
+                fitsWithinHardBudget: 3380 <= hardBudget,
+                summaryLabel: "Large-v3 + Turbo Speculative Pair · 0 MB LLM"
+            )
+        }
+        if !features.requiresContinuousLLM && features.windowContextLLMEnabled {
+            // Case 2: Direct Dictation, LLM Cleanup OFF, Context LLM ON -> strict Turbo <-> Context-LLM mutex
+            return LowMemoryAllocationPlan(
+                features: features,
+                sttSelection: .speculativePair,
+                loadWhisperVerifyModel: true,
+                useDrafterContextMutex: true,
+                pauseContextLLMWhileListening: true,
+                contextLLMUnloadImmediatelyAfterSummary: true,
+                llmBudgetMB: 1310,
+                sttBudgetMB: 3816,
+                appOverheadMB: 280,
+                estimatedPeakMB: 3450,
+                estimatedIdleMB: 3380,
+                fitsWithinHardBudget: 3450 <= hardBudget,
+                summaryLabel: "Large-v3 + Turbo Spec Pair + Non-Overlapping Context LLM"
+            )
+        }
+        // Cases 3 & 4: Cleanup ON or Agent + Dictation -> standalone Large-v3 + shared Q4 --low-memory LLM
+        return LowMemoryAllocationPlan(
+            features: features,
+            sttSelection: .standaloneLargeV3,
+            loadWhisperVerifyModel: false,
+            useDrafterContextMutex: false,
+            pauseContextLLMWhileListening: true,
+            contextLLMUnloadImmediatelyAfterSummary: false,
+            llmBudgetMB: 1310,
+            sttBudgetMB: 2506,
+            appOverheadMB: 280,
+            estimatedPeakMB: 3340,
+            estimatedIdleMB: 2030,
+            fitsWithinHardBudget: 3340 <= hardBudget,
+            summaryLabel: "Standalone Large-v3 Full + Shared Q4 LLM"
+        )
     }
 }

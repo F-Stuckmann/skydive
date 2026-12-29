@@ -217,13 +217,17 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         viewModel.refresh()
-        viewModel.modelStatuses = modelManager.statusSnapshot()
+        let activeMemoryMode: SkydiveMemoryBudgetMode = viewModel.state.lowMemoryModeEnabled
+            ? .lowMemory4GB
+            : .fullPerformance
+        viewModel.modelStatuses = modelManager.statusSnapshot(for: activeMemoryMode)
         let suppressModelPrompt = UserDefaults.standard.bool(
             forKey: StartupModelPromptPolicy.suppressPromptDefaultsKey
         )
         if StartupModelPromptPolicy.shouldPresentPrompt(
             statuses: viewModel.modelStatuses,
-            userSuppressed: suppressModelPrompt
+            userSuppressed: suppressModelPrompt,
+            memoryMode: activeMemoryMode
         ) {
             showDefaultModelsSetupWindow()
         }
@@ -386,7 +390,10 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func downloadDefaultModels(force: Bool = false) {
-        downloadModels(DefaultModelID.allCases, force: force)
+        let mode: SkydiveMemoryBudgetMode = viewModel.state.lowMemoryModeEnabled
+            ? .lowMemory4GB
+            : .fullPerformance
+        downloadModels(DefaultModelDescriptor.defaults(for: mode).map(\.id), force: force)
     }
 
     func downloadModels(_ ids: [DefaultModelID], force: Bool = false) {
@@ -397,29 +404,38 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
         activeModelDownloadTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let updated = try await self.modelManager.downloadModels(ids, force: force) { [weak self] progress in
+                _ = try await self.modelManager.downloadModels(ids, force: force) { [weak self] progress in
                     Task { @MainActor [weak self] in
                         self?.viewModel.activeModelDownload = progress
                     }
                 }
                 await MainActor.run {
-                    self.viewModel.modelStatuses = updated
+                    let mode: SkydiveMemoryBudgetMode = self.viewModel.state.lowMemoryModeEnabled
+                        ? .lowMemory4GB
+                        : .fullPerformance
+                    self.viewModel.modelStatuses = self.modelManager.statusSnapshot(for: mode)
                     self.viewModel.isDownloadingModels = false
                     self.viewModel.activeModelDownload = nil
                 }
                 _ = await self.viewModel.orchestrator.reloadDefaultBackends()
             } catch is CancellationError {
                 await MainActor.run {
+                    let mode: SkydiveMemoryBudgetMode = self.viewModel.state.lowMemoryModeEnabled
+                        ? .lowMemory4GB
+                        : .fullPerformance
                     self.viewModel.isDownloadingModels = false
                     self.viewModel.activeModelDownload = nil
-                    self.viewModel.modelStatuses = self.modelManager.statusSnapshot()
+                    self.viewModel.modelStatuses = self.modelManager.statusSnapshot(for: mode)
                 }
             } catch {
                 await MainActor.run {
+                    let mode: SkydiveMemoryBudgetMode = self.viewModel.state.lowMemoryModeEnabled
+                        ? .lowMemory4GB
+                        : .fullPerformance
                     self.viewModel.isDownloadingModels = false
                     self.viewModel.activeModelDownload = nil
                     self.viewModel.modelDownloadError = error.localizedDescription
-                    self.viewModel.modelStatuses = self.modelManager.statusSnapshot()
+                    self.viewModel.modelStatuses = self.modelManager.statusSnapshot(for: mode)
                 }
             }
         }
@@ -430,7 +446,10 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
         activeModelDownloadTask = nil
         viewModel.isDownloadingModels = false
         viewModel.activeModelDownload = nil
-        viewModel.modelStatuses = modelManager.statusSnapshot()
+        let mode: SkydiveMemoryBudgetMode = viewModel.state.lowMemoryModeEnabled
+            ? .lowMemory4GB
+            : .fullPerformance
+        viewModel.modelStatuses = modelManager.statusSnapshot(for: mode)
     }
 
     func openModelsFolder() {
@@ -442,6 +461,7 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         viewModel.orchestrator.stopFocusMonitoring()
         viewModel.orchestrator.cancelRetentionTimer()
+        viewModel.orchestrator.shutdownBackendsImmediately()
         if let wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
             self.wakeObserver = nil

@@ -92,6 +92,15 @@ public protocol StochasticModelBackend: Sendable {
         _ type: T.Type,
         request: StochasticGenerationRequest
     ) async throws -> T
+    func shutdown() async
+    func terminateImmediately()
+    func activeChildProcessIDs() async -> [Int32]
+}
+
+public extension StochasticModelBackend {
+    func shutdown() async {}
+    func terminateImmediately() {}
+    func activeChildProcessIDs() async -> [Int32] { [] }
 }
 
 /// Extracts valid JSON objects from raw, `<think>...</think>`-prefixed, or markdown-fenced local model responses.

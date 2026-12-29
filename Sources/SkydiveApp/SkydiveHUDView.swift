@@ -68,9 +68,17 @@ public final class SkydiveViewModel: ObservableObject {
         }
     }
 
+    public func refreshModelStatuses() {
+        let mode: SkydiveMemoryBudgetMode = state.lowMemoryModeEnabled
+            ? .lowMemory4GB
+            : .fullPerformance
+        modelStatuses = SkydiveModelManager().statusSnapshot(for: mode)
+    }
+
     public func refresh() {
         accessibilityTrusted = AXCursorInspector().isAccessibilityTrusted()
         microphoneStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+        refreshModelStatuses()
         Task.detached(priority: .utility) { [weak self] in
             let summary = AudioInputRouter.shared.resolveRoutingDecision().menuBarSummary
             await MainActor.run {

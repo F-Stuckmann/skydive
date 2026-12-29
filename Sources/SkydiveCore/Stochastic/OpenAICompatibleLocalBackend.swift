@@ -26,7 +26,10 @@ public struct LocalEndpointConfiguration: Sendable, Equatable {
     }
 
     /// Default probe order on macOS: explicit env override -> LM Studio -> MLX / fm serve.
-    public static func defaultConfigurations(environment: [String: String] = ProcessInfo.processInfo.environment) -> [LocalEndpointConfiguration] {
+    public static func defaultConfigurations(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        memoryProfile: MemoryFootprintProfile = .fromEnvironment()
+    ) -> [LocalEndpointConfiguration] {
         var configs: [LocalEndpointConfiguration] = []
         let envModel = environment["SKYDIVE_MODEL"]?.trimmingCharacters(in: .whitespacesAndNewlines)
         let preferredModel = (envModel?.isEmpty == false) ? envModel : nil
@@ -41,7 +44,8 @@ public struct LocalEndpointConfiguration: Sendable, Equatable {
                     baseURL: url,
                     preferredModel: preferredModel,
                     apiKey: environment["SKYDIVE_LLM_API_KEY"],
-                    timeoutSeconds: 20
+                    timeoutSeconds: 20,
+                    memoryProfile: memoryProfile
                 )
             )
         }
@@ -52,7 +56,8 @@ public struct LocalEndpointConfiguration: Sendable, Equatable {
                     name: "LM Studio Local",
                     baseURL: lmStudioURL,
                     preferredModel: preferredModel,
-                    timeoutSeconds: 15
+                    timeoutSeconds: 15,
+                    memoryProfile: memoryProfile
                 )
             )
         }
@@ -63,7 +68,8 @@ public struct LocalEndpointConfiguration: Sendable, Equatable {
                     name: "MLX / fm serve Local",
                     baseURL: mlxURL,
                     preferredModel: preferredModel,
-                    timeoutSeconds: 15
+                    timeoutSeconds: 15,
+                    memoryProfile: memoryProfile
                 )
             )
         }

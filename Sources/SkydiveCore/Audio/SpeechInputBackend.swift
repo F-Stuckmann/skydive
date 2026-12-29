@@ -1233,6 +1233,13 @@ public protocol SpeechInputBackend: Sendable {
     func stopListening(discardPending: Bool) async
     /// Pre-warms heavy ML/CoreML/Speech assets asynchronously without blocking live microphone capture.
     func prewarm() async
+    /// Releases loaded ML/CoreML weights from RAM without destroying the backend wrapper.
+    func unloadModels() async
+    /// Temporarily unloads only the speculative drafter (keeping the primary verifier warm) so a
+    /// low-memory Context LLM pass can run without exceeding the 4 GB RAM budget.
+    func suspendDrafterForLowMemoryLLM() async
+    /// Re-warms the speculative drafter after a low-memory Context LLM pass completes.
+    func resumeDrafterAfterLowMemoryLLM() async
     /// Refreshes standby CoreAudio capture hardware cleanly (e.g. after macOS sleep/wake or mic permission grant).
     func refreshAudioStandby() async
     /// Atomically discards all buffered voice audio, VAD/manual-toggle speech buffers,
@@ -1275,6 +1282,9 @@ public extension SpeechInputBackend {
     }
 
     func prewarm() async {}
+    func unloadModels() async {}
+    func suspendDrafterForLowMemoryLLM() async {}
+    func resumeDrafterAfterLowMemoryLLM() async {}
     func refreshAudioStandby() async { await prewarm() }
     func discardBufferedVoice() async {}
     func resetTranscriptionForFocusChange() async {
@@ -1310,7 +1320,9 @@ public extension OfflineCapableSpeechInputBackend {
 public enum SpeechInputBackendFactory {
     public static func makeDefault(
         environment: [String: String] = ProcessInfo.processInfo.environment,
-        computePreference: WhisperComputePreference = .pureANE
+        computePreference: WhisperComputePreference = .pureANE,
+        memoryMode: SkydiveMemoryBudgetMode = .fullPerformance,
+        lowMemoryPlan: LowMemoryAllocationPlan? = nil
     ) -> any SpeechInputBackend {
         let rawPref = environment["SKYDIVE_STT_ENGINE"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1324,20 +1336,30 @@ public enum SpeechInputBackendFactory {
                 return Qwen3ASRHybridBackend(configuration: qwenCfg)
             }
         }
-        // Canonical default: Whisper Large v3 + Turbo V2 speculative pair (large_v2_spec_hangover)
+        let effectivePlan: LowMemoryAllocationPlan? = memoryMode.isLowMemory
+            ? (lowMemoryPlan ?? LowMemoryAllocationPlan.resolve(for: .defaultDirectDictation))
+            : nil
+        // Canonical default: Whisper Large v3 + Turbo V2 speculative pair (large_v2_spec_hangover).
+        // In Low-Memory (<= 4 GB) mode, keeps the speculative pair whenever LLM Cleanup is OFF
+        // (with strict Turbo <-> Context-LLM mutex when Context LLM is ON), and switches to
+        // standalone Large-v3 Full V2 (no unused verifyModel) when continuous LLM is active.
         if let pairCfg = WhisperSpeculativePairConfiguration.fromEnvironment(
             environment,
-            defaultComputePreference: computePreference
+            defaultComputePreference: computePreference,
+            memoryMode: memoryMode,
+            lowMemoryPlan: effectivePlan
         ) {
             return WhisperSpeculativePairBackend(configuration: pairCfg)
         }
         if let whisperCfg = WhisperCoreMLANEConfiguration.fromEnvironment(
             environment,
-            defaultComputePreference: computePreference
+            defaultComputePreference: computePreference,
+            memoryMode: memoryMode,
+            lowMemoryPlan: effectivePlan
         ) {
-            return WhisperCoreMLANEBackend(configuration: whisperCfg)
+            return WhisperCoreMLANEBackend(configuration: whisperCfg, memoryMode: memoryMode)
         }
-        if let qwenCfg = Qwen3ASRConfiguration.fromEnvironment(environment) {
+        if !memoryMode.isLowMemory, let qwenCfg = Qwen3ASRConfiguration.fromEnvironment(environment) {
             return Qwen3ASRHybridBackend(configuration: qwenCfg)
         }
         return AppleSpeechAnalyzerBackend()
@@ -1348,10 +1370,12 @@ public enum SpeechInputBackendFactory {
     ///   so pre-processing uses the exact current live model and its already-warm weights).
     /// - Following slots: the remaining ranked native local STT backends discovered from `environment`
     ///   (with `SKYDIVE_STT_ENGINE` cleared for runner-up discovery so an active engine override never hides
-    ///   the second-best local model).
+    ///   the second-best local model). In `.lowMemory4GB` mode, returns at most 1 backend (reusing the active
+    ///   backend without loading runner-up models into RAM).
     public static func makeRankedOfflineBackends(
         activeBackend: (any SpeechInputBackend)? = nil,
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        memoryMode: SkydiveMemoryBudgetMode = .fullPerformance
     ) -> [any OfflineCapableSpeechInputBackend] {
         var ordered: [any OfflineCapableSpeechInputBackend] = []
         var seenIDs = Set<String>()
@@ -1364,19 +1388,23 @@ public enum SpeechInputBackendFactory {
         }
 
         // 1. Current active backend first (reusing live instance when supplied).
-        let current = activeBackend ?? makeDefault(environment: environment)
+        let current = activeBackend ?? makeDefault(environment: environment, memoryMode: memoryMode)
         if let offlineCurrent = current as? any OfflineCapableSpeechInputBackend {
             appendIfNew(offlineCurrent)
+        }
+
+        if memoryMode.isLowMemory && !ordered.isEmpty {
+            return Array(ordered.prefix(memoryMode.maxCuratorEnsembleModels))
         }
 
         // 2. Discover remaining canonical local STT backends without letting SKYDIVE_STT_ENGINE hide runner-ups.
         var discoveryEnv = environment
         discoveryEnv.removeValue(forKey: "SKYDIVE_STT_ENGINE")
 
-        if let whisperCfg = WhisperCoreMLANEConfiguration.fromEnvironment(discoveryEnv) {
-            appendIfNew(WhisperCoreMLANEBackend(configuration: whisperCfg))
+        if let whisperCfg = WhisperCoreMLANEConfiguration.fromEnvironment(discoveryEnv, memoryMode: memoryMode) {
+            appendIfNew(WhisperCoreMLANEBackend(configuration: whisperCfg, memoryMode: memoryMode))
         }
-        if let qwenCfg = Qwen3ASRConfiguration.fromEnvironment(discoveryEnv) {
+        if !memoryMode.isLowMemory, let qwenCfg = Qwen3ASRConfiguration.fromEnvironment(discoveryEnv) {
             appendIfNew(Qwen3ASRHybridBackend(configuration: qwenCfg))
         }
 
@@ -1384,25 +1412,30 @@ public enum SpeechInputBackendFactory {
         //    only if no explicit SKYDIVE_WHISPER_ANE_DIR pinned a single directory.
         let hasExplicitWhisperDir = !(environment["SKYDIVE_WHISPER_ANE_DIR"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-        if !hasExplicitWhisperDir {
+        if !memoryMode.isLowMemory && !hasExplicitWhisperDir {
             for variant in [WhisperCoreMLANEVariant.largeV3Turbo, WhisperCoreMLANEVariant.largeV3] {
                 guard !seenIDs.contains(variant.rawValue) else { continue }
                 var variantEnv = discoveryEnv
                 variantEnv["SKYDIVE_STT_ENGINE"] = variant.rawValue
-                if let cfg = WhisperCoreMLANEConfiguration.fromEnvironment(variantEnv),
+                if let cfg = WhisperCoreMLANEConfiguration.fromEnvironment(variantEnv, memoryMode: memoryMode),
                    cfg.variant == variant
                 {
-                    appendIfNew(WhisperCoreMLANEBackend(configuration: cfg))
+                    appendIfNew(WhisperCoreMLANEBackend(configuration: cfg, memoryMode: memoryMode))
                 }
             }
         }
 
+        if memoryMode.isLowMemory {
+            return Array(ordered.prefix(memoryMode.maxCuratorEnsembleModels))
+        }
         return ordered
     }
 
     public static func checkDefaultStatus(
         environment: [String: String] = ProcessInfo.processInfo.environment,
-        computePreference: WhisperComputePreference = .pureANE
+        computePreference: WhisperComputePreference = .pureANE,
+        memoryMode: SkydiveMemoryBudgetMode = .fullPerformance,
+        lowMemoryPlan: LowMemoryAllocationPlan? = nil
     ) -> SpeechBackendStatus {
         let rawPref = environment["SKYDIVE_STT_ENGINE"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1416,19 +1449,26 @@ public enum SpeechInputBackendFactory {
         {
             return qwenStatus
         }
+        let effectivePlan: LowMemoryAllocationPlan? = memoryMode.isLowMemory
+            ? (lowMemoryPlan ?? LowMemoryAllocationPlan.resolve(for: .defaultDirectDictation))
+            : nil
         if let pairStatus = WhisperSpeculativePairBackend.checkStaticStatus(
             environment: environment,
-            defaultComputePreference: computePreference
+            defaultComputePreference: computePreference,
+            memoryMode: memoryMode,
+            lowMemoryPlan: effectivePlan
         ) {
             return pairStatus
         }
         if let whisperStatus = WhisperCoreMLANEBackend.checkStaticStatus(
             environment: environment,
-            defaultComputePreference: computePreference
+            defaultComputePreference: computePreference,
+            memoryMode: memoryMode,
+            lowMemoryPlan: effectivePlan
         ) {
             return whisperStatus
         }
-        if let qwenStatus = Qwen3ASRHybridBackend.checkStaticStatus(environment: environment) {
+        if !memoryMode.isLowMemory, let qwenStatus = Qwen3ASRHybridBackend.checkStaticStatus(environment: environment) {
             return qwenStatus
         }
         return AppleSpeechAnalyzerBackend.checkStaticStatus()

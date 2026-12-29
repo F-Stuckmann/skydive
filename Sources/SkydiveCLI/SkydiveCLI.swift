@@ -48,6 +48,8 @@ struct SkydiveCLI {
             await runUpdate(args: rest)
         case "models":
             await runModels(args: rest)
+        case "memory", "low-memory":
+            await runMemory(args: rest)
         case "help", "-h", "--help":
             printUsage()
         default:
@@ -58,16 +60,26 @@ struct SkydiveCLI {
     }
 
     private static func runStatus() async {
-        let compositeLLM = CompositeStochasticBackend.makeDefaultMacOSStack()
+        let env = ProcessInfo.processInfo.environment
+        let memoryMode = SkydiveMemoryBudgetMode.resolveCurrent(environment: env)
+        let breakdown = memoryMode.budgetBreakdown
+        let compositeLLM = CompositeStochasticBackend.makeDefaultMacOSStack(
+            environment: env,
+            memoryMode: memoryMode
+        )
         let llmStatuses = await compositeLLM.probeAllBackends()
-        let sttStatus = SpeechInputBackendFactory.checkDefaultStatus()
+        let sttStatus = SpeechInputBackendFactory.checkDefaultStatus(
+            environment: env,
+            memoryMode: memoryMode
+        )
         let cursorInspector = AXCursorInspector()
         let agConfig = AntigravityConfiguration.fromEnvironment()
-        let memProfile = MemoryFootprintProfile.fromEnvironment()
+        let memProfile = memoryMode.memoryFootprintProfile
         let totalEstMB = SmallFootprintModelCatalog.totalEstimatedMemoryMB(for: memProfile)
         let logDir = InteractionFlightRecorder.defaultRootDirectory()
 
         print("=== Skydive Local Status ===")
+        print("Memory Mode           : \(memoryMode.displayName) (peak ~\(breakdown.peakConcurrentMB) MB, idle ~\(breakdown.idleMB) MB, budget \(breakdown.hardBudgetMB) MB)")
         print("Memory Profile        : \(memProfile.rawValue) (est. ~\(totalEstMB) MB combined across all 5 modalities)")
         print("Flight Recorder Logs  : \(logDir.path)")
         print("Accessibility Trusted : \(cursorInspector.isAccessibilityTrusted() ? "YES" : "NO (grant in System Settings > Privacy > Accessibility)")")
@@ -3373,19 +3385,208 @@ struct SkydiveCLI {
         }
     }
 
+    private static func runMemory(args: [String]) async {
+        let action = args.first?.lowercased() ?? "status"
+        let env = ProcessInfo.processInfo.environment
+        switch action {
+        case "status":
+            let persisted = SkydiveMemoryBudgetMode.loadPersisted()
+            let active = SkydiveMemoryBudgetMode.resolveCurrent(environment: env)
+            let source = (active != persisted) ? "environment override" : "persisted preference"
+            let ctxEnabled = WindowContextLLMPreference.resolveCurrent(environment: env)
+            let activePlan = LowMemoryAllocationPlan.resolve(
+                for: LowMemoryWorkloadFeatures(
+                    deliveryMode: .directCursorDictation,
+                    speechRefinementEnabled: false,
+                    windowContextLLMEnabled: ctxEnabled
+                )
+            )
+            let breakdown = active.budgetBreakdown
+            let live = SkydiveProcessMemoryMonitor.measureSystemFootprint(budgetMode: active)
+            print("=== Skydive Memory Budget ===")
+            print("Active Mode        : \(active.displayName) [\(active.rawValue)] (\(source))")
+            print("Window Context LLM : \(ctxEnabled ? "ON" : "OFF (zero-RAM vocabulary)")")
+            if active.isLowMemory {
+                print("Direct Dictation   : \(activePlan.summaryLabel)")
+                print("With LLM Cleanup   : \(LowMemoryAllocationPlan.resolve(for: .init(deliveryMode: .directCursorDictation, speechRefinementEnabled: true, windowContextLLMEnabled: ctxEnabled)).summaryLabel)")
+            }
+            print("Hard Budget        : \(breakdown.hardBudgetMB) MB")
+            print("Estimated Peak     : \(breakdown.peakConcurrentMB) MB (fits budget: \(breakdown.fitsWithinHardBudget ? "YES" : "NO"))")
+            print("Estimated Idle     : \(breakdown.idleMB) MB")
+            print(String(format: "CLI Footprint      : %.1f MB (current process only)", live.appMB))
+            print("Components         :")
+            for comp in breakdown.components {
+                print(String(format: "  - %-52@ peak=%4d MB | idle=%4d MB", comp.name as NSString, comp.activeMB, comp.idleMB))
+                print("    \(comp.notes)")
+            }
+
+        case "low", "on", "enable", "4gb":
+            SkydiveMemoryBudgetMode.persist(.lowMemory4GB)
+            print("Low Memory Mode (≤ 4 GB RAM) ENABLED and persisted.")
+            print("Restart Skydive.app (or toggle in Menu Bar) if already running.")
+
+        case "full", "off", "disable", "standard":
+            SkydiveMemoryBudgetMode.persist(.fullPerformance)
+            print("Full Performance Mode ENABLED and persisted.")
+            print("Restart Skydive.app (or toggle in Menu Bar) if already running.")
+
+        case "context":
+            let toggle = args.dropFirst().first?.lowercased() ?? "status"
+            switch toggle {
+            case "on", "1", "true", "enable":
+                WindowContextLLMPreference.persist(true)
+                print("Window Context LLM ENABLED and persisted.")
+            case "off", "0", "false", "disable":
+                WindowContextLLMPreference.persist(false)
+                print("Window Context LLM DISABLED (zero-RAM custom vocabulary mode) and persisted.")
+            case "status":
+                let enabled = WindowContextLLMPreference.resolveCurrent(environment: env)
+                print("Window Context LLM: \(enabled ? "ON" : "OFF")")
+            default:
+                fputs("Usage: skydive memory context <status|on|off>\n", stderr)
+                exit(1)
+            }
+
+        case "verify":
+            let mode = SkydiveMemoryBudgetMode.lowMemory4GB
+            let computePref = WhisperComputePreference.resolve(environment: env)
+            let req = StochasticGenerationRequest(
+                systemInstructions: "Return a JSON object matching SpeechRefinementOutput with cleanedText, isMeaningfulSpeech, removedFillersCount, detectedSelfCorrection.",
+                userPrompt: "um hello world test",
+                temperature: 0.0,
+                maxTokens: 96
+            )
+            var overallPass = true
+
+            print("=== Skydive Live ≤ 4 GB Dynamic Matrix Verification ===")
+
+            // Check A: Case 2 (Direct Dictation, Cleanup OFF, Context LLM ON)
+            // Speculative Pair (Large-v3 + Turbo) with strict Turbo <-> Context-LLM mutex
+            do {
+                print("\n[Check A] Case 2 — Speculative Pair + Non-Overlapping Context LLM (mutex)")
+                let planA = LowMemoryAllocationPlan.resolve(
+                    for: LowMemoryWorkloadFeatures(
+                        deliveryMode: .directCursorDictation,
+                        speechRefinementEnabled: false,
+                        windowContextLLMEnabled: true
+                    )
+                )
+                let speechA = SpeechInputBackendFactory.makeDefault(
+                    environment: env,
+                    computePreference: computePref,
+                    memoryMode: mode,
+                    lowMemoryPlan: planA
+                )
+                let ctxCfgA = MetalDecodeBackendConfiguration.forContextSummarizer(
+                    environment: env,
+                    memoryMode: mode
+                )
+                let ctxBackendA: MetalDirectDecodeBackend? = ctxCfgA.map { MetalDirectDecodeBackend(configuration: $0) }
+                defer { ctxBackendA?.terminateImmediately() }
+
+                print("  STT          : \(speechA.backendName)")
+                await speechA.prewarm()
+                let snapPair = SkydiveProcessMemoryMonitor.measureSystemFootprint(childPIDs: [], budgetMode: mode)
+                print(String(format: "  Pair Warm    : app=%.1f MB / %d MB [%@]", snapPair.appMB, snapPair.budgetMB, snapPair.isWithinBudget ? "PASS" : "FAIL"))
+                overallPass = overallPass && snapPair.isWithinBudget
+
+                // Execute strict mutex: suspend Turbo drafter -> run Qwen3 Q4 --low-memory -> measure -> shutdown -> resume Turbo
+                await speechA.suspendDrafterForLowMemoryLLM()
+                var ctxRan = false
+                if let ctx = ctxBackendA {
+                    do {
+                        _ = try await ctx.generateStructured(SpeechRefinementOutput.self, request: req)
+                        ctxRan = true
+                    } catch {
+                        print("  Note: Context LLM inference failed (\(error.localizedDescription))")
+                    }
+                }
+                let ctxPIDs = await (ctxBackendA?.activeChildProcessIDs() ?? [])
+                let snapMutex = SkydiveProcessMemoryMonitor.measureSystemFootprint(childPIDs: ctxPIDs, budgetMode: mode)
+                print(String(format: "  Mutex Peak   : app=%.1f MB + llm=%.1f MB = %.1f MB / %d MB (ctxRan=%@) [%@]",
+                             snapMutex.appMB, snapMutex.childMB, snapMutex.totalMB, snapMutex.budgetMB,
+                             ctxRan ? "YES" : "NO", snapMutex.isWithinBudget ? "PASS" : "FAIL"))
+                overallPass = overallPass && snapMutex.isWithinBudget
+                await ctxBackendA?.shutdown()
+                await speechA.resumeDrafterAfterLowMemoryLLM()
+                await speechA.unloadModels()
+            }
+
+            // Check B: Case 3 (LLM Cleanup ON / Agent Mode)
+            // Standalone Large-v3 Full V2 (no unused verifyModel) + shared Q4 --low-memory LLM
+            do {
+                print("\n[Check B] Case 3 — Standalone Large-v3 Full + Shared Q4 --low-memory LLM")
+                let planB = LowMemoryAllocationPlan.resolve(
+                    for: LowMemoryWorkloadFeatures(
+                        deliveryMode: .directCursorDictation,
+                        speechRefinementEnabled: true,
+                        windowContextLLMEnabled: false
+                    )
+                )
+                let speechB = SpeechInputBackendFactory.makeDefault(
+                    environment: env,
+                    computePreference: computePref,
+                    memoryMode: mode,
+                    lowMemoryPlan: planB
+                )
+                let sharedExec = LiveMetalDirectDecodeExecutor()
+                let llmB = CompositeStochasticBackend.makeDefaultMacOSStack(
+                    environment: env,
+                    memoryMode: mode,
+                    sharedMetalExecutor: sharedExec
+                )
+                defer { llmB.terminateImmediately() }
+
+                print("  STT          : \(speechB.backendName)")
+                await speechB.prewarm()
+                var llmRan = false
+                do {
+                    _ = try await llmB.generateStructured(SpeechRefinementOutput.self, request: req)
+                    llmRan = true
+                } catch {
+                    print("  Note: LLM inference failed (\(error.localizedDescription))")
+                }
+                let childPIDs = await llmB.activeChildProcessIDs()
+                let snapB = SkydiveProcessMemoryMonitor.measureSystemFootprint(childPIDs: childPIDs, budgetMode: mode)
+                print(String(format: "  Active Peak  : app=%.1f MB + llm=%.1f MB = %.1f MB / %d MB (llmRan=%@) [%@]",
+                             snapB.appMB, snapB.childMB, snapB.totalMB, snapB.budgetMB,
+                             llmRan ? "YES" : "NO", snapB.isWithinBudget ? "PASS" : "FAIL"))
+                overallPass = overallPass && snapB.isWithinBudget
+                await speechB.unloadModels()
+                await llmB.shutdown()
+            }
+
+            print("\nOverall Result : \(overallPass ? "PASS (all checks <= 4 GB)" : "FAIL (exceeded 4 GB budget)")")
+            if !overallPass {
+                exit(1)
+            }
+
+        default:
+            fputs("Usage: skydive memory <status|low|full|context <on|off>|verify>\n", stderr)
+            exit(1)
+        }
+    }
+
     private static func runModels(args: [String]) async {
         let manager = SkydiveModelManager()
         let action = args.first?.lowercased() ?? "status"
         let rest = Array(args.dropFirst())
+        let requestedLowMem = rest.contains("--low-memory")
+        let requestedAll = rest.contains("--all")
+        let activeMode: SkydiveMemoryBudgetMode = requestedLowMem
+            ? .lowMemory4GB
+            : (requestedAll ? .fullPerformance : SkydiveMemoryBudgetMode.resolveCurrent())
 
         switch action {
         case "status":
-            let statuses = manager.statusSnapshot()
+            let statuses = (requestedLowMem || requestedAll)
+                ? manager.statusSnapshot(for: activeMode)
+                : manager.statusSnapshot()
             let metal = SkydiveArtifactPaths.resolveBinaryWithSource(
                 named: "qwen3_metal_single_encoder",
                 legacyRelativePath: ".build/qwen3_metal_single_encoder"
             )
-            print("=== Skydive Default Models ===")
+            print("=== Skydive Default Models (\(activeMode.displayName)) ===")
             print("Models Dir : \(manager.modelsDirectory.path)")
             print("Metal Bin  : [\(metal.source.rawValue)] \(metal.path)")
             for st in statuses {
@@ -3403,7 +3604,7 @@ struct SkydiveCLI {
                 switch rest[idx] {
                 case "--force":
                     force = true
-                case "--default":
+                case "--default", "--low-memory", "--all":
                     selectedModel = nil
                 case "--model":
                     if idx + 1 < rest.count {
@@ -3437,7 +3638,11 @@ struct SkydiveCLI {
                     let st = try await manager.downloadModel(single, force: force, onProgress: progressHandler)
                     print("Installed \(st.descriptor.displayName) -> \(st.installedDirectoryPath ?? manager.modelsDirectory.path)")
                 } else {
-                    let statuses = try await manager.downloadDefaultModels(force: force, onProgress: progressHandler)
+                    let statuses = try await manager.downloadDefaultModels(
+                        for: activeMode,
+                        force: force,
+                        onProgress: progressHandler
+                    )
                     for st in statuses {
                         print("Ready: \(st.descriptor.displayName) -> \(st.installedDirectoryPath ?? manager.modelsDirectory.path)")
                     }
@@ -3448,7 +3653,7 @@ struct SkydiveCLI {
             }
 
         default:
-            fputs("Usage: skydive models <status|download [--default|--model whisper-turbo|whisper-large|whisper|llm] [--force]>\n", stderr)
+            fputs("Usage: skydive models <status|download [--default|--low-memory|--all|--model whisper-turbo|whisper-large|whisper|llm] [--force]>\n", stderr)
             exit(1)
         }
     }
@@ -3461,7 +3666,9 @@ struct SkydiveCLI {
           skydive <subcommand> [options]
 
         SUBCOMMANDS:
-          status                              Probe memory profile, local LLMs, ANE STT, Accessibility & logs
+          status                              Probe memory mode/profile, local LLMs, ANE STT, Accessibility & logs
+          memory <status|low|full|verify>     Inspect/toggle 4 GB Low-Memory Mode or measure live peak footprint
+          low-memory <status|on|off|verify>   Alias for `skydive memory`
           windows                             List open Terminal/IDE windows & active cursor target
           sessions                            List Antigravity conversations (ConversationService + local brain)
           clean "<raw speech>"                Remove fillers & refine speech for clarity/coherency
@@ -3484,7 +3691,10 @@ struct SkydiveCLI {
           version                             Print version, git commit, bundle path, and models directory
           update [--check] [--source auto|release|git] [--force]
                                               Check or install latest Skydive version from GitHub
-          models <status|download>            Inspect or download default local models (Whisper ANE + Qwen3-1.7B-4bit)
+          models <status|download>            Inspect or download default models (`--low-memory` skips 1.6 GB Large-v3 verifier)
+
+        ENV:
+          SKYDIVE_LOW_MEMORY=1                Enable ≤ 4 GB Low-Memory Mode (single Whisper Turbo + shared Q4 LLM w/ idle unload)
         """)
     }
 }

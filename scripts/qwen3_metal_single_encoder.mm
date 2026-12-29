@@ -1920,6 +1920,10 @@ struct Qwen3MetalEngine {
     id<MTLComputePipelineState> psoArgmax1, psoArgmax2;
 
     id<MTLBuffer> embed_fp16, final_norm, rope_freq, ext_embed_buf;
+    size_t embedOffset = 0;
+    void* mmapBase = nullptr;
+    size_t mmapSize = 0;
+    int mmapFd = -1;
     id<MTLBuffer> w_lm_head, sb_lm_head;
     std::vector<LayerBuffers> layers;
 
@@ -1946,7 +1950,20 @@ struct Qwen3MetalEngine {
         return pr;
     }
 
-    bool init(const std::string& binPath, const std::string& tokenizerPath = "", bool enableANE = false) {
+    ~Qwen3MetalEngine() {
+        embed_fp16 = nil;
+        if (mmapBase != nullptr && mmapSize > 0) {
+            munmap(mmapBase, mmapSize);
+            mmapBase = nullptr;
+            mmapSize = 0;
+        }
+        if (mmapFd >= 0) {
+            close(mmapFd);
+            mmapFd = -1;
+        }
+    }
+
+    bool init(const std::string& binPath, const std::string& tokenizerPath = "", bool enableANE = false, bool lowMemoryMmap = false) {
         dev = MTLCreateSystemDefaultDevice();
         if (!dev) return false;
         queue = [dev newCommandQueue];
@@ -2062,7 +2079,29 @@ struct Qwen3MetalEngine {
             }
         };
 
-        embed_fp16 = takeShared((size_t)VOCAB_SIZE * HIDDEN_SIZE * 2);
+        const size_t embedBytes = (size_t)VOCAB_SIZE * HIDDEN_SIZE * 2;
+        bool keepMmap = false;
+        if (lowMemoryMmap) {
+            const size_t pageSize = (size_t)getpagesize();
+            const size_t embedEnd = sizeof(FileHeader) + embedBytes;
+            const size_t alignedLen = ((embedEnd + pageSize - 1) / pageSize) * pageSize;
+            if (alignedLen <= (size_t)st.st_size) {
+                id<MTLBuffer> mapped = [dev newBufferWithBytesNoCopy:(void*)base
+                                                             length:alignedLen
+                                                            options:MTLResourceStorageModeShared
+                                                        deallocator:nil];
+                if (mapped != nil) {
+                    embed_fp16 = mapped;
+                    embedOffset = sizeof(FileHeader);
+                    off += embedBytes;
+                    keepMmap = true;
+                }
+            }
+        }
+        if (!keepMmap) {
+            embed_fp16 = takeShared(embedBytes);
+            embedOffset = 0;
+        }
         final_norm = takePriv((size_t)HIDDEN_SIZE * 4, false);
         layers.resize(NUM_LAYERS);
         for (uint32_t L = 0; L < NUM_LAYERS; L++) {
@@ -2078,7 +2117,14 @@ struct Qwen3MetalEngine {
             takeMat(HIDDEN_SIZE, INTER_SIZE, lb.w_down, lb.sb_down, false);
         }
         takeMat(VOCAB_SIZE, HIDDEN_SIZE, w_lm_head, sb_lm_head, false);
-        munmap((void*)base, (size_t)st.st_size); close(fd);
+        if (keepMmap) {
+            mmapBase = (void*)base;
+            mmapSize = (size_t)st.st_size;
+            mmapFd = fd;
+        } else {
+            munmap((void*)base, (size_t)st.st_size);
+            close(fd);
+        }
 
         size_t kvBytes = (size_t)NUM_LAYERS * NUM_KV_HEADS * MAX_SEQ * HEAD_DIM * 2;
         k_cache   = [dev newBufferWithLength:kvBytes options:MTLResourceStorageModePrivate];
@@ -2141,7 +2187,7 @@ struct Qwen3MetalEngine {
 
         if (!linearOnly) {
             [enc setComputePipelineState:psoEmbedB1];
-            [enc setBuffer:embed_fp16 offset:0 atIndex:0]; [enc setBuffer:layers[0].in_ln offset:0 atIndex:1];
+            [enc setBuffer:embed_fp16 offset:embedOffset atIndex:0]; [enc setBuffer:layers[0].in_ln offset:0 atIndex:1];
             [enc setBuffer:tok_ring offset:0 atIndex:2]; [enc setBuffer:x_res offset:0 atIndex:3];
             [enc setBuffer:x_norm offset:0 atIndex:4]; [enc setBytes:&stepIdx length:4 atIndex:5];
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -2239,7 +2285,7 @@ struct Qwen3MetalEngine {
 
         if (!linearOnly) {
             [enc setComputePipelineState:psoEmbedB2T];
-            [enc setBuffer:embed_fp16 offset:0 atIndex:0]; [enc setBuffer:layers[0].in_ln offset:0 atIndex:1];
+            [enc setBuffer:embed_fp16 offset:embedOffset atIndex:0]; [enc setBuffer:layers[0].in_ln offset:0 atIndex:1];
             [enc setBuffer:tok_ring offset:0 atIndex:2]; [enc setBuffer:x_res offset:0 atIndex:3];
             [enc setBuffer:x_norm offset:0 atIndex:4]; [enc setBytes:&baseSlot length:4 atIndex:5];
             [enc dispatchThreadgroups:MTLSizeMake(1, SPEC_B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -2395,7 +2441,7 @@ struct Qwen3MetalEngine {
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         MTLSize tg256 = MTLSizeMake(256, 1, 1);
         [enc setComputePipelineState:psoEmbedBN];
-        [enc setBuffer:embed_fp16 offset:0 atIndex:0]; [enc setBuffer:layers[0].in_ln offset:0 atIndex:1];
+        [enc setBuffer:embed_fp16 offset:embedOffset atIndex:0]; [enc setBuffer:layers[0].in_ln offset:0 atIndex:1];
         [enc setBuffer:tok_ring offset:0 atIndex:2]; [enc setBuffer:x_res offset:0 atIndex:3];
         [enc setBuffer:x_norm offset:0 atIndex:4]; [enc setBytes:&basePos length:4 atIndex:5];
         [enc dispatchThreadgroups:MTLSizeMake(1, B, 1) threadsPerThreadgroup:tg256];
@@ -2494,7 +2540,7 @@ struct Qwen3MetalEngine {
         res.prefillCachedTokens = (uint32_t)shared;
         res.prefillComputedTokens = (uint32_t)(nPrefill - shared);
 
-        const _Float16* embTbl = (const _Float16*)embed_fp16.contents;
+        const _Float16* embTbl = (const _Float16*)((const uint8_t*)embed_fp16.contents + embedOffset);
         _Float16* dst = (_Float16*)ext_embed_buf.contents;
         size_t pos = shared;
         for (size_t k = shared; k < prefixIds.size(); k++) {
@@ -2639,7 +2685,7 @@ struct Qwen3MetalEngine {
         uint32_t* tr = (uint32_t*)tok_ring.contents;
         uint32_t* pr = (uint32_t*)pos_ring.contents;
         uint32_t* so = (uint32_t*)spec_out_ring.contents;
-        const _Float16* embedPtr = (const _Float16*)embed_fp16.contents;
+        const _Float16* embedPtr = (const _Float16*)((const uint8_t*)embed_fp16.contents + embedOffset);
 
         FastSuffixTable suffix;
         for (const auto& s : builtinSeedTokenSeqs) suffix.insertSequence(s);
@@ -2950,7 +2996,7 @@ int main(int argc, char** argv) {
     @autoreleasepool {
         mach_timebase_info(&g_tb);
         std::string weightsPath, tokenizerPath;
-        bool benchMode = false, stdioMode = false, profileMode = false, disableANE = false;
+        bool benchMode = false, stdioMode = false, profileMode = false, disableANE = false, lowMemoryMmap = false;
         for (int i = 1; i < argc; i++) {
             if (strcmp(argv[i], "--weights") == 0 && i + 1 < argc) weightsPath = argv[++i];
             else if (strcmp(argv[i], "--tokenizer") == 0 && i + 1 < argc) tokenizerPath = argv[++i];
@@ -2958,12 +3004,13 @@ int main(int argc, char** argv) {
             else if (strcmp(argv[i], "--stdio") == 0) stdioMode = true;
             else if (strcmp(argv[i], "--profile-stages") == 0) profileMode = true;
             else if (strcmp(argv[i], "--no-ane") == 0) disableANE = true;
+            else if (strcmp(argv[i], "--low-memory") == 0) lowMemoryMmap = true;
         }
         if (weightsPath.empty()) return 1;
         uint64_t tLoad0 = mach_absolute_time();
         Qwen3MetalEngine engine;
         bool enableANE = stdioMode && !disableANE;
-        if (!engine.init(weightsPath, tokenizerPath, enableANE)) return 2;
+        if (!engine.init(weightsPath, tokenizerPath, enableANE, lowMemoryMmap)) return 2;
         double loadMs = ticksToSec(mach_absolute_time() - tLoad0) * 1e3;
         if (profileMode) { engine.runProfileStages(); return 0; }
         if (benchMode) { engine.runBench(); return 0; }
@@ -2975,6 +3022,7 @@ int main(int argc, char** argv) {
                 @"default_draft_mode": @"hybrid_ane_overlapped",
                 @"tokenizer_ready": @(engine.tokenizer.ready),
                 @"ane_drafter_ready": @(engine.aneDrafter.ready),
+                @"low_memory_mmap": @(engine.embedOffset > 0),
                 @"builtin_schema_seeds": @(engine.builtinSeedTokenSeqs.size()),
                 @"load_ms": @(std::round(loadMs * 10.0) / 10.0),
                 @"weight_bytes": @(engine.totalQuantizedWeightBytes),

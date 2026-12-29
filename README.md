@@ -7,8 +7,9 @@ A local-model, voice-first macOS desktop agent inspired by OpenAI Skydive — bu
 - **Codex-Grade Dictation Stack (`WhisperSpeechInputBackend` + CoreAudio AEC)**:
   - Hardware macOS Acoustic Echo Cancellation (`AVAudioInputNode.setVoiceProcessingEnabled(true)`), `HysteresisVAD` (click-resistant onset + `0.75s` mid-thought pause hangover), pure-Swift 16 kHz WAV encoding, and dynamic technical vocabulary `initial_prompt`.
   - Runs 100% locally via `/v1/audio/transcriptions` (`mlx-community/whisper-large-v3-turbo` / `whisper.cpp` server) or direct local CLI (`mlx_whisper`, `whisper-cli`, `/opt/homebrew/bin/whisper`), with optional opt-in OpenAI `gpt-4o-transcribe` Codex parity (`SKYDIVE_STT_PROVIDER=openai`) and Apple `SpeechAnalyzer` fallback.
-- **100% Local Stochastic LLM Stack (Unified Abstraction)**:
+- **100% Local Stochastic LLM Stack (Unified Abstraction)** — with optional **≤ 4 GB Low-Memory Mode**:
   - Automatically probes and fails over across **Apple `FoundationModels`** (`DynamicGenerationSchema`), **LM Studio** (`127.0.0.1:1234`), and **MLX / `fm serve`** (`127.0.0.1:8080`).
+  - Toggle **Low Memory Mode (≤ 4 GB RAM)** anytime from the Menu Bar, first-run model setup sheet, `skydive memory low`, or `SKYDIVE_LOW_MEMORY=1`: dynamically allocates the 4 GB budget to the best Whisper model (full **Whisper Large-v3 + Turbo Speculative Pair** whenever LLM Cleanup is OFF, with a strict Turbo ↔ Context-LLM mutex when **Window Context LLM** is ON; **Standalone Whisper Large-v3 Full** + one shared `--low-memory` mmap Q4 LLM when LLM Cleanup or Agent mode is ON).
 - **Two Switchable Modes Driven by Pure `SkydiveControlFSM`**:
   - **Mode 1 — Guided · Hotkey (`Option+Space`)**: Toggle listening, stochastically route commands vs cleaned dictation, and stage text at the active cursor without pressing Enter until you say *"send it"* / *"run it"*.
   - **Mode 2 — Live · Hands-Free**: Continuous listening with VAD **barge-in** (speaking immediately halts TTS reading) and auto-submit for terminal/agent prompts (protected by deterministic destructive-command gating into `.awaitingDestructiveConfirmation`).
@@ -39,8 +40,10 @@ Once installed, use the **Update** button in the Menu Bar popover (or **Updates 
 skydive version
 skydive update --check
 skydive update
+skydive memory status
+skydive memory low      # or: skydive memory full / skydive memory verify
 skydive models status
-skydive models download --default
+skydive models download --default      # add --low-memory to skip 1.6 GB Large-v3 verifier
 ```
 
 ## Quick Start
@@ -74,7 +77,9 @@ swift run skydive logs promote latest --modality llm_control --expected-action n
 ```
 
 ## Key Environment Variables
-- `SKYDIVE_MEMORY_PROFILE`: `compact` (default, ~2.0 GB combined across all 5 modalities; prioritizes <=4B 4-bit models) or `standard`.
+- `SKYDIVE_LOW_MEMORY`: Set `1` to enforce the dynamic **≤ 4 GB RAM** budget (always picks the best Whisper model; uses `--low-memory` mmap Q4 LLM and Turbo ↔ Context-LLM mutex).
+- `SKYDIVE_WINDOW_CONTEXT_LLM`: Set `0` to disable `WindowContextSummarizer` LLM calls and use zero-RAM custom vocabulary + heuristics instead.
+- `SKYDIVE_MEMORY_PROFILE`: `compact` (default, ~2.0 GB combined across all 5 modalities; prioritizes <=4B 4-bit models), `low_memory` / `4gb`, or `standard`.
 - `SKYDIVE_LOG_DIR`: Flight-recorder log & flagged bundle directory (default `~/.skydive/logs`).
 - `SKYDIVE_LLM_BASE_URL` / `SKYDIVE_MODEL`: Local OpenAI-compatible LLM server (e.g. `http://127.0.0.1:1234/v1` or `http://127.0.0.1:8080/v1`).
 - `SKYDIVE_STT_BASE_URL` / `SKYDIVE_STT_MODEL` / `SKYDIVE_WHISPER_BIN`: Local Whisper HTTP server or binary (`mlx_whisper`, `whisper-cli`, `/opt/homebrew/bin/whisper`).

@@ -112,6 +112,9 @@ public struct WhisperCoreMLANEConfiguration: Sendable, Equatable {
     public let computePreference: WhisperComputePreference
     /// Legacy V1 bundles are disabled by default; opt in explicitly via `SKYDIVE_ALLOW_LEGACY_WHISPER_V1=1`.
     public let allowLegacyV1: Bool
+    /// When `false`, skips loading the 3rd CoreML `verify` function (`MLModel`) to save RAM
+    /// during standalone Whisper Large-v3 execution (no speculative drafter attached).
+    public let loadVerifyModel: Bool
 
     public init(
         variant: WhisperCoreMLANEVariant = .largeV3Turbo,
@@ -125,7 +128,8 @@ public struct WhisperCoreMLANEConfiguration: Sendable, Equatable {
         minSpeechPeakAmplitude: Float = 0.008,
         minSpeechRMS: Float = 0.0018,
         computePreference: WhisperComputePreference = .pureANE,
-        allowLegacyV1: Bool = false
+        allowLegacyV1: Bool = false,
+        loadVerifyModel: Bool = true
     ) {
         self.variant = variant
         self.modelDirectory = modelDirectory
@@ -139,6 +143,7 @@ public struct WhisperCoreMLANEConfiguration: Sendable, Equatable {
         self.minSpeechRMS = minSpeechRMS
         self.computePreference = computePreference
         self.allowLegacyV1 = allowLegacyV1
+        self.loadVerifyModel = loadVerifyModel
     }
 
     public var melModelURL: URL { URL(fileURLWithPath: modelDirectory).appendingPathComponent("MelSpectrogram.mlmodelc") }
@@ -185,7 +190,9 @@ public struct WhisperCoreMLANEConfiguration: Sendable, Equatable {
 
     public static func fromEnvironment(
         _ env: [String: String] = ProcessInfo.processInfo.environment,
-        defaultComputePreference: WhisperComputePreference = .pureANE
+        defaultComputePreference: WhisperComputePreference = .pureANE,
+        memoryMode: SkydiveMemoryBudgetMode = .fullPerformance,
+        lowMemoryPlan: LowMemoryAllocationPlan? = nil
     ) -> WhisperCoreMLANEConfiguration? {
         let rawEngine = env["SKYDIVE_STT_ENGINE"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         if rawEngine == "apple" || rawEngine == "speechanalyzer"
@@ -206,6 +213,9 @@ public struct WhisperCoreMLANEConfiguration: Sendable, Equatable {
             defaultPreference: defaultComputePreference
         )
         let allowLegacy = env["SKYDIVE_ALLOW_LEGACY_WHISPER_V1"] == "1"
+        let shouldLoadVerifyModel: Bool = memoryMode.isLowMemory
+            ? (lowMemoryPlan?.loadWhisperVerifyModel ?? false)
+            : true
 
         let requestedSpecPair = rawEngine == "whisper_spec"
             || rawEngine == "whisper_large_v2_spec"
@@ -229,7 +239,8 @@ public struct WhisperCoreMLANEConfiguration: Sendable, Equatable {
                 modelDirectory: explicitDir,
                 language: language,
                 computePreference: computePref,
-                allowLegacyV1: allowLegacy
+                allowLegacyV1: allowLegacy,
+                loadVerifyModel: shouldLoadVerifyModel
             )
             return cfg.hasRequiredArtifacts ? cfg : nil
         }
@@ -250,14 +261,16 @@ public struct WhisperCoreMLANEConfiguration: Sendable, Equatable {
             modelDirectory: turboResolved.path,
             language: language,
             computePreference: computePref,
-            allowLegacyV1: allowLegacy
+            allowLegacyV1: allowLegacy,
+            loadVerifyModel: shouldLoadVerifyModel
         )
         let largeCfg = WhisperCoreMLANEConfiguration(
             variant: .largeV3,
             modelDirectory: largeResolved.path,
             language: language,
             computePreference: computePref,
-            allowLegacyV1: allowLegacy
+            allowLegacyV1: allowLegacy,
+            loadVerifyModel: shouldLoadVerifyModel
         )
 
         if requestedLargeV3 || rawEngine.isEmpty {
@@ -1615,7 +1628,7 @@ private final class WhisperCoreMLANEV2Engine: WhisperANERunnerProtocol, @uncheck
         self.state = self.decodeModel.makeState()
         self.beamStates = [self.state]
 
-        if parsedVerifyT > 1 {
+        if configuration.loadVerifyModel, parsedVerifyT > 1 {
             let verCfg = MLModelConfiguration()
             verCfg.computeUnits = decUnits
             verCfg.functionName = "verify"
@@ -3748,10 +3761,16 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
     private var transcriptionContinuation: AsyncStream<PendingWhisperUtterance>.Continuation?
     private var transcriptionWorkerTask: Task<Void, Never>?
 
-    public init(configuration: WhisperCoreMLANEConfiguration) {
+    public init(
+        configuration: WhisperCoreMLANEConfiguration,
+        memoryMode: SkydiveMemoryBudgetMode = .fullPerformance
+    ) {
         self.configuration = configuration
         self.backendName = configuration.variant.displayName(computePreference: configuration.computePreference)
-        let ring = LosslessAudioCaptureRingBuffer(maxDurationSeconds: 60.0, maxQueuedUtterances: 8)
+        let ring = LosslessAudioCaptureRingBuffer(
+            maxDurationSeconds: memoryMode.audioRingBufferMaxSeconds,
+            maxQueuedUtterances: memoryMode.audioRingBufferMaxQueuedUtterances
+        )
         self.captureBuffer = ring
         self.frameSink = WhisperAudioFrameSink(captureBuffer: ring)
     }
@@ -3770,11 +3789,15 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
 
     public static func checkStaticStatus(
         environment: [String: String] = ProcessInfo.processInfo.environment,
-        defaultComputePreference: WhisperComputePreference = .pureANE
+        defaultComputePreference: WhisperComputePreference = .pureANE,
+        memoryMode: SkydiveMemoryBudgetMode = .fullPerformance,
+        lowMemoryPlan: LowMemoryAllocationPlan? = nil
     ) -> SpeechBackendStatus? {
         guard let cfg = WhisperCoreMLANEConfiguration.fromEnvironment(
             environment,
-            defaultComputePreference: defaultComputePreference
+            defaultComputePreference: defaultComputePreference,
+            memoryMode: memoryMode,
+            lowMemoryPlan: lowMemoryPlan
         ), cfg.hasRequiredArtifacts
         else {
             return nil
@@ -3835,6 +3858,14 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
 
     public func warmUp() async throws {
         _ = try await waitForLoadedEngine()
+    }
+
+    public func unloadModels() async {
+        warmUpTask?.cancel()
+        warmUpTask = nil
+        speculativePreEncodeTask?.cancel()
+        speculativePreEncodeTask = nil
+        loadedEngine = nil
     }
 
     public func prewarm() async {

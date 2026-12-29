@@ -568,9 +568,80 @@ public struct SkydiveMenuBarView: View {
                 .labelsHidden()
             }
 
-            windowContextSizeControl
+            Toggle(
+                isOn: Binding(
+                    get: { viewModel.state.windowContextLLMEnabled },
+                    set: { enabled in
+                        viewModel.orchestrator.setWindowContextLLMEnabled(enabled)
+                        viewModel.refreshModelStatuses()
+                    }
+                )
+            ) {
+                HStack(spacing: 5) {
+                    Text("Window Context LLM (priming)")
+                        .font(.system(size: 11))
+                    Text(viewModel.state.windowContextLLMEnabled ? "ON" : "0 MB")
+                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(
+                            (viewModel.state.windowContextLLMEnabled ? Color.accentColor : Color.green).opacity(0.16),
+                            in: Capsule()
+                        )
+                        .foregroundStyle(viewModel.state.windowContextLLMEnabled ? Color.accentColor : Color.green)
+                }
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+
+            if viewModel.state.windowContextLLMEnabled {
+                windowContextSizeControl
+            }
             whisperGPUAccelerationControl
+            lowMemoryModeControl
         }
+    }
+
+    private var lowMemoryModeControl: some View {
+        let enabled = viewModel.state.lowMemoryModeEnabled
+        let planLabel = viewModel.state.lowMemoryAllocationPlan?.summaryLabel
+            ?? "Dynamic ≤ 4 GB budget: always picks best Whisper model."
+        return VStack(alignment: .leading, spacing: 2) {
+            Toggle(
+                isOn: Binding(
+                    get: { viewModel.state.lowMemoryModeEnabled },
+                    set: { newValue in
+                        viewModel.orchestrator.setLowMemoryModeEnabled(newValue)
+                        viewModel.refreshModelStatuses()
+                    }
+                )
+            ) {
+                HStack(spacing: 5) {
+                    Text("Low Memory Mode (≤ 4 GB RAM)")
+                        .font(.system(size: 11))
+                    Text(enabled ? "≤4 GB" : "Full")
+                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(
+                            (enabled ? Color.green : Color.secondary).opacity(0.16),
+                            in: Capsule()
+                        )
+                        .foregroundStyle(enabled ? Color.green : Color.secondary)
+                }
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+
+            Text(
+                enabled
+                    ? planLabel
+                    : "Full performance: Whisper Large-v3 + Turbo speculative pair + warm LLMs (~6–7 GB RAM)."
+            )
+            .font(.system(size: 9.5))
+            .foregroundStyle(.tertiary)
+        }
+        .padding(.top, 2)
     }
 
     private var whisperGPUAccelerationControl: some View {
@@ -1264,10 +1335,13 @@ public struct SkydiveMenuBarView: View {
                             HStack {
                                 Spacer()
                                 if missingCount > 0 {
+                                    let missingIDs = viewModel.modelStatuses.filter { !$0.isInstalled }.map(\.id)
+                                    let estMB = StartupModelPromptPolicy.estimatedDownloadMB(for: missingIDs)
+                                    let estGBLabel = String(format: "%.1f GB", Double(estMB) / 1000.0)
                                     Button {
                                         onDownloadDefaultModels(false)
                                     } label: {
-                                        Label("Download Default Models (~1.6 GB)", systemImage: "arrow.down.to.line")
+                                        Label("Download Default Models (~\(estGBLabel))", systemImage: "arrow.down.to.line")
                                             .font(.system(size: 10, weight: .semibold))
                                     }
                                     .buttonStyle(.borderedProminent)
@@ -1383,6 +1457,15 @@ public struct SkydiveMenuBarView: View {
                 value: viewModel.state.activeBackendName,
                 ok: true
             )
+
+            if let usage = viewModel.state.memoryUsage {
+                let modeLabel = usage.budgetMode.isLowMemory ? "Low Memory" : "Full"
+                statusRow(
+                    label: "Memory",
+                    value: "\(usage.formattedSummary) · \(modeLabel)",
+                    ok: usage.isWithinBudget
+                )
+            }
         }
     }
 
