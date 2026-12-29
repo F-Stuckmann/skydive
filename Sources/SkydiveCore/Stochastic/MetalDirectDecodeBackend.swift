@@ -382,12 +382,79 @@ private actor PersistentMetalStdioSession {
         let lowMemoryMmap: Bool
     }
 
-    private struct ActiveProcess {
+    private final class ActiveProcess: @unchecked Sendable {
         let key: SessionKey
         let process: Process
         let stdinHandle: FileHandle
         let stdoutHandle: FileHandle
         let stderrHandle: FileHandle
+        private let lock = NSLock()
+        private var stdoutFD: Int32
+        private var stderrFD: Int32
+        private var handlesClosed = false
+
+        init(
+            key: SessionKey,
+            process: Process,
+            stdinHandle: FileHandle,
+            stdoutHandle: FileHandle,
+            stderrHandle: FileHandle
+        ) {
+            self.key = key
+            self.process = process
+            self.stdinHandle = stdinHandle
+            self.stdoutHandle = stdoutHandle
+            self.stderrHandle = stderrHandle
+            self.stdoutFD = stdoutHandle.fileDescriptor
+            self.stderrFD = stderrHandle.fileDescriptor
+        }
+
+        func currentStdoutFD() -> Int32 {
+            lock.lock()
+            defer { lock.unlock() }
+            return handlesClosed ? -1 : stdoutFD
+        }
+
+        func currentStderrFD() -> Int32 {
+            lock.lock()
+            defer { lock.unlock() }
+            return handlesClosed ? -1 : stderrFD
+        }
+
+        var isClosed: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return handlesClosed
+        }
+
+        func closeHandlesOnce() {
+            let stdinToClose: FileHandle
+            let stdoutToClose: FileHandle
+            let stderrToClose: FileHandle
+            lock.lock()
+            guard !handlesClosed else {
+                lock.unlock()
+                return
+            }
+            handlesClosed = true
+            stdoutFD = -1
+            stderrFD = -1
+            stdinToClose = stdinHandle
+            stdoutToClose = stdoutHandle
+            stderrToClose = stderrHandle
+            lock.unlock()
+
+            try? stdinToClose.close()
+            try? stdoutToClose.close()
+            try? stderrToClose.close()
+        }
+    }
+
+    private struct TurnWaiter {
+        let id: UUID
+        let allowCancellation: Bool
+        let grant: () -> Void
+        let cancel: () -> Void
     }
 
     private let processBox: ManagedProcessHandleBox
@@ -396,6 +463,8 @@ private actor PersistentMetalStdioSession {
     private var idleUnloadTask: Task<Void, Never>?
     private var generation: UInt64 = 0
     private var spawnCount: Int = 0
+    private var isBusy = false
+    private var waiters: [TurnWaiter] = []
 
     init(processBox: ManagedProcessHandleBox = ManagedProcessHandleBox()) {
         self.processBox = processBox
@@ -406,7 +475,85 @@ private actor PersistentMetalStdioSession {
         return proc.processIdentifier
     }
 
-    func shutdown() {
+    private func acquireExclusiveTurn() async throws {
+        try Task.checkCancellation()
+        if !isBusy {
+            isBusy = true
+            return
+        }
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled {
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
+                waiters.append(
+                    TurnWaiter(
+                        id: id,
+                        allowCancellation: true,
+                        grant: { cont.resume(returning: ()) },
+                        cancel: { cont.resume(throwing: CancellationError()) }
+                    )
+                )
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id: id) }
+        }
+    }
+
+    private func acquireExclusiveTurnForShutdown() async {
+        if !isBusy {
+            isBusy = true
+            return
+        }
+        let id = UUID()
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            waiters.append(
+                TurnWaiter(
+                    id: id,
+                    allowCancellation: false,
+                    grant: { cont.resume(returning: ()) },
+                    cancel: { cont.resume(returning: ()) }
+                )
+            )
+        }
+    }
+
+    private func cancelWaiter(id: UUID) {
+        guard let idx = waiters.firstIndex(where: { $0.id == id && $0.allowCancellation }) else {
+            return
+        }
+        let entry = waiters.remove(at: idx)
+        entry.cancel()
+    }
+
+    private func releaseExclusiveTurn() {
+        if !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            next.grant()
+        } else {
+            isBusy = false
+        }
+    }
+
+    func shutdown() async {
+        idleUnloadTask?.cancel()
+        idleUnloadTask = nil
+        generation &+= 1
+        if isBusy {
+            if let proc = active?.process, proc.isRunning {
+                proc.terminate()
+            }
+            await acquireExclusiveTurnForShutdown()
+            shutdownLocked()
+            releaseExclusiveTurn()
+            return
+        }
+        shutdownLocked()
+    }
+
+    private func shutdownLocked() {
         idleUnloadTask?.cancel()
         idleUnloadTask = nil
         generation &+= 1
@@ -417,17 +564,15 @@ private actor PersistentMetalStdioSession {
         active = nil
         processBox.set(nil)
         stdoutRemainder.removeAll(keepingCapacity: false)
-        try? current.stdinHandle.close()
         if current.process.isRunning {
             current.process.terminate()
         }
-        try? current.stdoutHandle.close()
-        try? current.stderrHandle.close()
+        current.closeHandlesOnce()
     }
 
     private func shutdownIfUnchanged(expectedGeneration: UInt64) {
-        guard generation == expectedGeneration else { return }
-        shutdown()
+        guard generation == expectedGeneration, !isBusy else { return }
+        shutdownLocked()
     }
 
     private func scheduleIdleUnloadIfNeeded(seconds: TimeInterval?) {
@@ -451,6 +596,10 @@ private actor PersistentMetalStdioSession {
         configuration: MetalDecodeBackendConfiguration,
         request: StochasticGenerationRequest
     ) async throws -> MetalDecodeExecutionOutput {
+        try await acquireExclusiveTurn()
+        defer { releaseExclusiveTurn() }
+
+        try Task.checkCancellation()
         idleUnloadTask?.cancel()
         idleUnloadTask = nil
         generation &+= 1
@@ -463,8 +612,8 @@ private actor PersistentMetalStdioSession {
             lowMemoryMmap: configuration.lowMemoryMmap
         )
 
-        if let current = active, (current.key != key || !current.process.isRunning) {
-            shutdown()
+        if let current = active, (current.key != key || !current.process.isRunning || current.isClosed) {
+            shutdownLocked()
             generation &+= 1
         }
 
@@ -519,9 +668,9 @@ private actor PersistentMetalStdioSession {
         do {
             try current.stdinHandle.write(contentsOf: lineData)
         } catch {
-            let errDetail = drainStderr(current.stderrHandle)
+            let errDetail = drainStderr(current)
             let code = current.process.isRunning ? Int32(-1) : current.process.terminationStatus
-            shutdown()
+            shutdownLocked()
             throw MetalDirectDecodeError.processFailed(
                 exitCode: code,
                 detail: errDetail.isEmpty ? error.localizedDescription : errDetail
@@ -531,13 +680,11 @@ private actor PersistentMetalStdioSession {
         let responseLine: String
         do {
             responseLine = try await readLineWithTimeout(
-                handle: current.stdoutHandle,
-                process: current.process,
-                stderrHandle: current.stderrHandle,
+                activeProcess: current,
                 timeoutSeconds: configuration.timeoutSeconds
             )
         } catch {
-            shutdown()
+            shutdownLocked()
             throw error
         }
 
@@ -608,26 +755,25 @@ private actor PersistentMetalStdioSession {
             throw MetalDirectDecodeError.processFailed(exitCode: -1, detail: error.localizedDescription)
         }
 
-        processBox.set(process)
-        active = ActiveProcess(
+        let activeProcess = ActiveProcess(
             key: key,
             process: process,
             stdinHandle: stdinPipe.fileHandleForWriting,
             stdoutHandle: stdoutPipe.fileHandleForReading,
             stderrHandle: stderrPipe.fileHandleForReading
         )
+        processBox.set(process)
+        active = activeProcess
         stdoutRemainder.removeAll(keepingCapacity: false)
 
         let readyLine: String
         do {
             readyLine = try await readLineWithTimeout(
-                handle: stdoutPipe.fileHandleForReading,
-                process: process,
-                stderrHandle: stderrPipe.fileHandleForReading,
+                activeProcess: activeProcess,
                 timeoutSeconds: timeoutSeconds
             )
         } catch {
-            shutdown()
+            shutdownLocked()
             throw error
         }
 
@@ -635,89 +781,121 @@ private actor PersistentMetalStdioSession {
               let readyObj = try? JSONSerialization.jsonObject(with: readyData) as? [String: Any],
               (readyObj["ready"] as? Bool) == true
         else {
-            shutdown()
+            shutdownLocked()
             throw MetalDirectDecodeError.malformedOutput("Metal stdio engine failed ready handshake: \(readyLine)")
         }
     }
 
     private func readLineWithTimeout(
-        handle: FileHandle,
-        process: Process,
-        stderrHandle: FileHandle,
+        activeProcess: ActiveProcess,
         timeoutSeconds: TimeInterval
     ) async throws -> String {
         if let buffered = popBufferedLine() {
             return buffered
         }
 
+        let fd = activeProcess.currentStdoutFD()
+        guard fd >= 0 else {
+            let errDetail = drainStderr(activeProcess)
+            let code = activeProcess.process.isRunning ? Int32(-1) : activeProcess.process.terminationStatus
+            throw MetalDirectDecodeError.processFailed(
+                exitCode: code,
+                detail: errDetail.isEmpty ? "Metal stdio stdout pipe is closed" : errDetail
+            )
+        }
+
         let initialRemainder = stdoutRemainder
         stdoutRemainder.removeAll(keepingCapacity: true)
+        let deadline = CFAbsoluteTimeGetCurrent() + max(0.05, timeoutSeconds)
 
-        let fd = handle.fileDescriptor
         enum ReadOutcome: Sendable {
             case line(String, Data)
             case eof
             case timedOut
+            case cancelled
         }
 
-        let outcome: ReadOutcome = await withTaskGroup(of: ReadOutcome.self) { group in
-            group.addTask {
-                await Task.detached(priority: .userInitiated) {
-                    var buffer = initialRemainder
-                    var chunk = [UInt8](repeating: 0, count: 4096)
-                    while true {
-                        if let nl = buffer.firstIndex(of: 0x0A) {
-                            let lineBytes = buffer.prefix(upTo: nl)
-                            let rest = Data(buffer.suffix(from: buffer.index(after: nl)))
-                            let str = String(decoding: lineBytes, as: UTF8.self)
-                            return ReadOutcome.line(str, rest)
+        let readerTask = Task.detached(priority: .userInitiated) { () -> ReadOutcome in
+            var buffer = initialRemainder
+            var chunk = [UInt8](repeating: 0, count: 4096)
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+
+            while true {
+                if let nl = buffer.firstIndex(of: 0x0A) {
+                    let lineBytes = buffer.prefix(upTo: nl)
+                    let rest = Data(buffer.suffix(from: buffer.index(after: nl)))
+                    let str = String(decoding: lineBytes, as: UTF8.self)
+                    return .line(str, rest)
+                }
+                if Task.isCancelled {
+                    return .cancelled
+                }
+                let remaining = deadline - CFAbsoluteTimeGetCurrent()
+                if remaining <= 0 {
+                    return .timedOut
+                }
+                let waitMs = Int32(max(1, min(25, Int((remaining * 1000.0).rounded(.up)))))
+                pfd.revents = 0
+                let ready = Darwin.poll(&pfd, 1, waitMs)
+                if ready < 0 {
+                    if errno == EINTR { continue }
+                    return .eof
+                }
+                if ready == 0 {
+                    continue
+                }
+                if (pfd.revents & Int16(POLLIN)) != 0 {
+                    let n = Darwin.read(fd, &chunk, chunk.count)
+                    if n > 0 {
+                        buffer.append(contentsOf: chunk[0..<n])
+                        continue
+                    } else if n == 0 {
+                        if !buffer.isEmpty {
+                            return .line(String(decoding: buffer, as: UTF8.self), Data())
                         }
-                        let n = Darwin.read(fd, &chunk, chunk.count)
-                        if n > 0 {
-                            buffer.append(contentsOf: chunk[0..<n])
-                        } else if n == 0 {
-                            if !buffer.isEmpty {
-                                return ReadOutcome.line(String(decoding: buffer, as: UTF8.self), Data())
-                            }
-                            return ReadOutcome.eof
-                        } else {
-                            if errno == EINTR { continue }
-                            return ReadOutcome.eof
-                        }
+                        return .eof
+                    } else {
+                        if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }
+                        return .eof
                     }
-                }.value
-            }
-
-            group.addTask {
-                let ns = UInt64(max(0.05, timeoutSeconds) * 1_000_000_000.0)
-                try? await Task.sleep(nanoseconds: ns)
-                return ReadOutcome.timedOut
-            }
-
-            let first = await group.next() ?? .eof
-            if case .timedOut = first {
-                if process.isRunning {
-                    process.terminate()
+                }
+                if (pfd.revents & Int16(POLLHUP | POLLERR | POLLNVAL)) != 0 {
+                    if !buffer.isEmpty {
+                        return .line(String(decoding: buffer, as: UTF8.self), Data())
+                    }
+                    return .eof
                 }
             }
-            group.cancelAll()
-            return first
+        }
+
+        let outcome = await withTaskCancellationHandler {
+            await readerTask.value
+        } onCancel: {
+            readerTask.cancel()
         }
 
         switch outcome {
         case .line(let line, let remainder):
             stdoutRemainder = remainder
             return line
+        case .cancelled:
+            if activeProcess.process.isRunning {
+                activeProcess.process.terminate()
+            }
+            throw CancellationError()
         case .timedOut:
+            if activeProcess.process.isRunning {
+                activeProcess.process.terminate()
+            }
             throw StochasticBackendError.timeout(
                 "Metal direct decode timed out after \(String(format: "%.2f", timeoutSeconds))s"
             )
         case .eof:
-            if process.isRunning {
-                process.waitUntilExit()
+            if activeProcess.process.isRunning {
+                activeProcess.process.waitUntilExit()
             }
-            let errDetail = drainStderr(stderrHandle)
-            let code = process.terminationStatus
+            let errDetail = drainStderr(activeProcess)
+            let code = activeProcess.process.terminationStatus
             throw MetalDirectDecodeError.processFailed(
                 exitCode: code,
                 detail: errDetail.isEmpty ? "Unexpected EOF from Metal stdio engine" : errDetail
@@ -732,9 +910,11 @@ private actor PersistentMetalStdioSession {
         return String(decoding: lineData, as: UTF8.self)
     }
 
-    private func drainStderr(_ handle: FileHandle) -> String {
-        let fd = handle.fileDescriptor
+    private func drainStderr(_ activeProcess: ActiveProcess) -> String {
+        let fd = activeProcess.currentStderrFD()
+        guard fd >= 0 else { return "" }
         let oldFlags = fcntl(fd, F_GETFL)
+        guard oldFlags >= 0 else { return "" }
         _ = fcntl(fd, F_SETFL, oldFlags | O_NONBLOCK)
         defer { _ = fcntl(fd, F_SETFL, oldFlags) }
         var data = Data()
@@ -743,6 +923,8 @@ private actor PersistentMetalStdioSession {
             let n = Darwin.read(fd, &buf, buf.count)
             if n > 0 {
                 data.append(contentsOf: buf[0..<n])
+            } else if n < 0 && errno == EINTR {
+                continue
             } else {
                 break
             }

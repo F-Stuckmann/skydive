@@ -164,12 +164,29 @@ public struct WhisperCoreMLANEConfiguration: Sendable, Equatable {
             && fm.fileExists(atPath: crossKVV2ModelURL.path)
     }
 
+    /// Checks that `TextDecoder_v2.mlmodelc/model.mil` wraps `write_state` inside `slice_update`
+    /// as required by CoreML's Apple Neural Engine compiler. Returns `true` when `model.mil` is
+    /// absent (e.g., synthetic mock directories used in unit tests).
+    public var hasANECompatibleDecoderV2StateWrite: Bool {
+        let milURL = decoderV2ModelURL.appendingPathComponent("model.mil")
+        guard FileManager.default.fileExists(atPath: milURL.path),
+              let mil = try? String(contentsOf: milURL, encoding: .utf8)
+        else {
+            return true
+        }
+        if mil.contains("write_state(") && !mil.contains("slice_update(") {
+            return false
+        }
+        return true
+    }
+
     public var hasV2ComputeBoundArtifacts: Bool {
         let fm = FileManager.default
         let hasEncoder = fm.fileExists(atPath: encoderV2ModelURL.path) || hasFastSplitEncoderCrossKV
         return fm.fileExists(atPath: melModelURL.path)
             && hasEncoder
             && fm.fileExists(atPath: decoderV2ModelURL.path)
+            && hasANECompatibleDecoderV2StateWrite
             && fm.fileExists(atPath: tokenEmbeddingsURL.path)
             && fm.fileExists(atPath: posEmbeddingsURL.path)
             && fm.fileExists(atPath: tokenizerURL.path)

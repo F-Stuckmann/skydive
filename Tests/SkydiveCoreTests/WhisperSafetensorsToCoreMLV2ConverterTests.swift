@@ -170,6 +170,42 @@ final class WhisperSafetensorsToCoreMLV2ConverterTests: XCTestCase {
             maxDiff = max(maxDiff, abs(Float(logitsWithHistory[i].doubleValue - logitsWithoutHistory[i].doubleValue)))
         }
         XCTAssertGreaterThan(maxDiff, 1e-4, "MLState KV cache must persist from decode step 0 into step 1")
+
+        // Verify ANE compatibility gate & actual .cpuAndNeuralEngine loading + MLState persistence
+        let turboCfg = WhisperCoreMLANEConfiguration(
+            variant: .largeV3Turbo,
+            modelDirectory: outDir.path,
+            allowLegacyV1: false
+        )
+        XCTAssertTrue(turboCfg.hasANECompatibleDecoderV2StateWrite)
+
+        let anePreCfg = MLModelConfiguration()
+        anePreCfg.computeUnits = .cpuAndNeuralEngine
+        anePreCfg.functionName = "prefill"
+        let anePreModel = try MLModel(contentsOf: outDir.appendingPathComponent("TextDecoder_v2.mlmodelc"), configuration: anePreCfg)
+
+        let aneDecCfg = MLModelConfiguration()
+        aneDecCfg.computeUnits = .cpuAndNeuralEngine
+        aneDecCfg.functionName = "decode"
+        let aneDecModel = try MLModel(contentsOf: outDir.appendingPathComponent("TextDecoder_v2.mlmodelc"), configuration: aneDecCfg)
+
+        let aneState = aneDecModel.makeState()
+        let anePreOut = try anePreModel.prediction(
+            from: MLDictionaryFeatureProvider(dictionary: [
+                "input_embeds": preEmbeds, "cross_k": crossK, "cross_v": crossV,
+                "attention_mask": preMask, "write_mask": preWrite,
+            ]),
+            using: aneState
+        )
+        assertAllFinite(try XCTUnwrap(anePreOut.featureValue(for: "logits")?.multiArrayValue))
+        let aneDecOut = try aneDecModel.prediction(
+            from: MLDictionaryFeatureProvider(dictionary: [
+                "input_embeds": step1Emb, "cross_k": crossK, "cross_v": crossV,
+                "attention_mask": maskPos01, "write_mask": writePos1,
+            ]),
+            using: aneState
+        )
+        assertAllFinite(try XCTUnwrap(aneDecOut.featureValue(for: "logits")?.multiArrayValue))
     }
 
     // MARK: - 2. MLX BF16/F32 Stacked-State + Verify (Large-v3-like)
@@ -251,6 +287,88 @@ final class WhisperSafetensorsToCoreMLV2ConverterTests: XCTestCase {
             }
         }
         XCTAssertGreaterThan(nonZeroStateCount, 0, "Stacked MLState self_k must be written by verify()")
+
+        // Verify ANE compatibility gate & actual .cpuAndNeuralEngine loading for prefill, decode, and verify
+        let largeCfg = WhisperCoreMLANEConfiguration(
+            variant: .largeV3,
+            modelDirectory: outDir.path,
+            allowLegacyV1: false
+        )
+        XCTAssertTrue(largeCfg.hasANECompatibleDecoderV2StateWrite)
+
+        let anePreCfg = MLModelConfiguration()
+        anePreCfg.computeUnits = .cpuAndNeuralEngine
+        anePreCfg.functionName = "prefill"
+        _ = try MLModel(contentsOf: outDir.appendingPathComponent("TextDecoder_v2.mlmodelc"), configuration: anePreCfg)
+
+        let aneDecCfg = MLModelConfiguration()
+        aneDecCfg.computeUnits = .cpuAndNeuralEngine
+        aneDecCfg.functionName = "decode"
+        _ = try MLModel(contentsOf: outDir.appendingPathComponent("TextDecoder_v2.mlmodelc"), configuration: aneDecCfg)
+
+        let aneVerCfg = MLModelConfiguration()
+        aneVerCfg.computeUnits = .cpuAndNeuralEngine
+        aneVerCfg.functionName = "verify"
+        let aneVerModel = try MLModel(contentsOf: outDir.appendingPathComponent("TextDecoder_v2.mlmodelc"), configuration: aneVerCfg)
+        let aneState = aneVerModel.makeState()
+        let aneVerOut = try aneVerModel.prediction(
+            from: MLDictionaryFeatureProvider(dictionary: [
+                "input_embeds": vEmb, "cross_k": crossK, "cross_v": crossV,
+                "attention_mask": vMask, "write_mask": vWrite,
+            ]),
+            using: aneState
+        )
+        assertAllFinite(try XCTUnwrap(aneVerOut.featureValue(for: "logits")?.multiArrayValue))
+        var aneNonZeroStateCount = 0
+        aneState.withMultiArray(for: "self_k") { arr in
+            for idx in 0..<arr.count where abs(arr[idx].doubleValue) > 1e-6 {
+                aneNonZeroStateCount += 1
+            }
+        }
+        XCTAssertGreaterThan(aneNonZeroStateCount, 0, "Stacked MLState self_k must be written by ANE verify()")
+    }
+
+    func testANEStateWriteCompatibilityGateDetectsBrokenDecoderAndAllowsValidOrMockBundles() throws {
+        let fm = FileManager.default
+        let root = try makeTempDir()
+        defer { try? fm.removeItem(at: root) }
+
+        let modelsDir = root.appendingPathComponent("models", isDirectory: true)
+        let turboDir = modelsDir.appendingPathComponent(DefaultModelID.whisperLargeV3TurboANE.rawValue, isDirectory: true)
+        let decDir = turboDir.appendingPathComponent("TextDecoder_v2.mlmodelc", isDirectory: true)
+        try fm.createDirectory(at: turboDir.appendingPathComponent("MelSpectrogram.mlmodelc"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: turboDir.appendingPathComponent("AudioEncoder_v2.mlmodelc"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: decDir, withIntermediateDirectories: true)
+        try Data([1]).write(to: turboDir.appendingPathComponent("decoder_token_embeddings.bin"))
+        try Data([1]).write(to: turboDir.appendingPathComponent("decoder_pos_embeddings.bin"))
+        try Data("{}".utf8).write(to: turboDir.appendingPathComponent("v2_config.json"))
+        try Data("{}".utf8).write(to: turboDir.appendingPathComponent("tokenizer.json"))
+
+        let cfg = WhisperCoreMLANEConfiguration(variant: .largeV3Turbo, modelDirectory: turboDir.path, allowLegacyV1: false)
+        let manager = SkydiveModelManager(environment: [
+            "SKYDIVE_MODELS_DIR": modelsDir.path,
+            "SKYDIVE_REPO_ROOT": root.path,
+        ])
+
+        // 1. Mock directory without model.mil remains valid (backward compatible with unit tests)
+        XCTAssertTrue(cfg.hasANECompatibleDecoderV2StateWrite)
+        XCTAssertTrue(manager.status(for: .whisperLargeV3TurboANE).isInstalled)
+
+        // 2. Broken direct write_state without slice_update is rejected
+        let brokenMIL = "program(1.3) { func decode() { write_state(data = add_1, input = self_k_0); } }"
+        try brokenMIL.write(to: decDir.appendingPathComponent("model.mil"), atomically: true, encoding: .utf8)
+        XCTAssertFalse(cfg.hasANECompatibleDecoderV2StateWrite)
+        XCTAssertFalse(cfg.hasV2ComputeBoundArtifacts)
+        let brokenStatus = manager.status(for: .whisperLargeV3TurboANE)
+        XCTAssertFalse(brokenStatus.isInstalled)
+        XCTAssertTrue(brokenStatus.missingFiles.contains { $0.contains("incompatible ANE state op") })
+
+        // 3. Valid slice_update + write_state is accepted
+        let validMIL = "program(1.3) { func decode() { su = slice_update(x = rs, update = add_1); write_state(data = su, input = self_k_0); } }"
+        try validMIL.write(to: decDir.appendingPathComponent("model.mil"), atomically: true, encoding: .utf8)
+        XCTAssertTrue(cfg.hasANECompatibleDecoderV2StateWrite)
+        XCTAssertTrue(cfg.hasV2ComputeBoundArtifacts)
+        XCTAssertTrue(manager.status(for: .whisperLargeV3TurboANE).isInstalled)
     }
 
     // MARK: - 3. Error & Validation Edge Cases

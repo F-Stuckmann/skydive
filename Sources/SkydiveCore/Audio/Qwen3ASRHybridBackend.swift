@@ -284,6 +284,8 @@ private final class Qwen3ASRMetalDecoderProcess: @unchecked Sendable {
         if let proc = process, proc.isRunning {
             proc.terminate()
         }
+        try? stdinHandle?.close()
+        try? stdoutHandle?.close()
         process = nil
         stdinHandle = nil
         stdoutHandle = nil
@@ -333,7 +335,7 @@ private final class Qwen3ASRMetalDecoderProcess: @unchecked Sendable {
                 stdoutBuffer.removeSubrange(0..<nlRange.upperBound)
                 return line
             }
-            let chunk = out.availableData
+            let chunk = (try? out.read(upToCount: 4096)) ?? Data()
             if chunk.isEmpty {
                 return nil
             }

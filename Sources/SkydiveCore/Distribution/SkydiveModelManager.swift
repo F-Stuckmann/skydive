@@ -706,6 +706,12 @@ public struct SkydiveModelManager: Sendable {
                     missing.append("AudioEncoder_v2.mlmodelc")
                 }
             }
+            if fm.fileExists(atPath: cfg.decoderV2ModelURL.path) && !cfg.hasANECompatibleDecoderV2StateWrite {
+                let reason = "TextDecoder_v2.mlmodelc (incompatible ANE state op — re-download required)"
+                if !missing.contains(reason) {
+                    missing.append(reason)
+                }
+            }
         }
         let installed = resolved.source != .missing && cfg.hasV2ComputeBoundArtifacts && missing.isEmpty
         return ModelArtifactStatus(

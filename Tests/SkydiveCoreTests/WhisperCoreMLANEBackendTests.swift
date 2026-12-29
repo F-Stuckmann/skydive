@@ -353,9 +353,13 @@ final class WhisperCoreMLANEBackendTests: XCTestCase {
     }
 
     func testWhisperBeamScoringCapturesUnmaskedStep0EOSProb() throws {
-        let tokURL = repoRootURL().appendingPathComponent("experiments/models/whisper-large-v3-ane/tokenizer.json")
+        let tokPath = SkydiveArtifactPaths.resolveModelArtifact(
+            modelRelativeSubpath: "whisper-large-v3-ane/tokenizer.json",
+            legacyRelativePath: "experiments/models/whisper-large-v3-ane/tokenizer.json"
+        )
+        let tokURL = URL(fileURLWithPath: tokPath)
         guard FileManager.default.fileExists(atPath: tokURL.path) else {
-            throw XCTSkip("Local Whisper tokenizer.json not present in experiments/models/whisper-large-v3-ane")
+            throw XCTSkip("Local Whisper tokenizer.json not found in default models directory")
         }
         let tokenizer = try WhisperBPETokenizer(tokenizerURL: tokURL)
         let vocab = WhisperBPETokenizer.vocabSize
@@ -439,10 +443,16 @@ final class WhisperCoreMLANEBackendTests: XCTestCase {
     // MARK: - 3. Pure-Swift Whisper BPE Tokenizer Edge Cases (Multilingual UTF-8 + Language Codes)
 
     func testWhisperBPETokenizerRoundTripAndMultilingualResolution() throws {
-        let tokURL = repoRootURL().appendingPathComponent("experiments/models/whisper-large-v3-ane/tokenizer.json")
-        let genURL = repoRootURL().appendingPathComponent("experiments/models/whisper-large-v3-ane/generation_config.json")
+        let tokURL = URL(fileURLWithPath: SkydiveArtifactPaths.resolveModelArtifact(
+            modelRelativeSubpath: "whisper-large-v3-ane/tokenizer.json",
+            legacyRelativePath: "experiments/models/whisper-large-v3-ane/tokenizer.json"
+        ))
+        let genURL = URL(fileURLWithPath: SkydiveArtifactPaths.resolveModelArtifact(
+            modelRelativeSubpath: "whisper-large-v3-ane/generation_config.json",
+            legacyRelativePath: "experiments/models/whisper-large-v3-ane/generation_config.json"
+        ))
         guard FileManager.default.fileExists(atPath: tokURL.path) else {
-            throw XCTSkip("Local Whisper tokenizer.json not present in experiments/models/whisper-large-v3-ane")
+            throw XCTSkip("Local Whisper tokenizer.json not found in default models directory")
         }
 
         let tokenizer = try WhisperBPETokenizer(tokenizerURL: tokURL, generationConfigURL: genURL)
@@ -1411,8 +1421,11 @@ final class WhisperCoreMLANEBackendTests: XCTestCase {
             "Pure stopword leading fragment must NOT trigger echo guard"
         )
 
-        // 2. Sentence/word boundary truncation and terminal punctuation (when tokenizer.json exists in checkout)
-        let tokURL = URL(fileURLWithPath: "experiments/models/whisper-large-v3-turbo-ane/tokenizer.json")
+        // 2. Sentence/word boundary truncation and terminal punctuation (when tokenizer.json exists)
+        let tokURL = URL(fileURLWithPath: SkydiveArtifactPaths.resolveModelArtifact(
+            modelRelativeSubpath: "whisper-large-v3-turbo-ane/tokenizer.json",
+            legacyRelativePath: "experiments/models/whisper-large-v3-turbo-ane/tokenizer.json"
+        ))
         guard FileManager.default.fileExists(atPath: tokURL.path) else { return }
         let tokenizer = try WhisperBPETokenizer(tokenizerURL: tokURL)
 

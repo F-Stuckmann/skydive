@@ -1321,8 +1321,8 @@ public enum WhisperSafetensorsToCoreMLV2Converter {
                 newKList.append(kcNew)
                 newVList.append(vcNew)
             } else {
-                b.addWriteState(stateName: "self_k_\(j)", data: kcNew)
-                b.addWriteState(stateName: "self_v_\(j)", data: vcNew)
+                b.addWriteState(stateName: "self_k_\(j)", readState: kc, data: kcNew, shape: [1, h, M, hd])
+                b.addWriteState(stateName: "self_v_\(j)", readState: vc, data: vcNew, shape: [1, h, M, hd])
             }
 
             let qScaled = b.addBinary("mul", lhs: q, rhs: attnScaleConst, shape: [1, h, T, hd])
@@ -1369,8 +1369,8 @@ public enum WhisperSafetensorsToCoreMLV2Converter {
             let vCat = (L == 1)
                 ? newVList[0]
                 : b.addConcat(values: newVList, axisConst: axis0, interleaveConst: interleaveFalse, outShape: [L, h, M, hd])
-            b.addWriteState(stateName: "self_k", data: kCat)
-            b.addWriteState(stateName: "self_v", data: vCat)
+            b.addWriteState(stateName: "self_k", readState: kcAll, data: kCat, shape: [L, h, M, hd])
+            b.addWriteState(stateName: "self_v", readState: vcAll, data: vCat, shape: [L, h, M, hd])
         }
 
         let headIn: String
@@ -2088,10 +2088,59 @@ public enum WhisperSafetensorsToCoreMLV2Converter {
             return out
         }
 
-        func addWriteState(stateName: String, data: String) {
+        private var cachedSliceUpdateZero4: String?
+        private var cachedSliceUpdateStride4: String?
+        private var cachedSliceUpdateBeginMask4: String?
+        private var cachedSliceUpdateEndMask4: String?
+        private var cachedSliceUpdateSqueezeMask4: String?
+
+        func addWriteState(stateName: String, readState: String, data: String, shape: [Int]) {
+            // CoreML's ANE compiler requires `write_state`'s `data` to flow through `slice_update`
+            // over the prior `read_state` tensor; direct `write_state(data = add_...)` fails ANE
+            // compilation and falls back to the legacy NeuralNetwork loader (`.functionName` error).
+            let zero4 = cachedSliceUpdateZero4 ?? {
+                let c = addConstInt32Vec([0, 0, 0, 0])
+                cachedSliceUpdateZero4 = c
+                return c
+            }()
+            let stride4 = cachedSliceUpdateStride4 ?? {
+                let c = addConstInt32Vec([1, 1, 1, 1])
+                cachedSliceUpdateStride4 = c
+                return c
+            }()
+            let beginMask4 = cachedSliceUpdateBeginMask4 ?? {
+                let c = addConstBoolVec([false, false, false, false])
+                cachedSliceUpdateBeginMask4 = c
+                return c
+            }()
+            let endMask4 = cachedSliceUpdateEndMask4 ?? {
+                let c = addConstBoolVec([true, true, true, true])
+                cachedSliceUpdateEndMask4 = c
+                return c
+            }()
+            let squeezeMask4 = cachedSliceUpdateSqueezeMask4 ?? {
+                let c = addConstBoolVec([false, false, false, false])
+                cachedSliceUpdateSqueezeMask4 = c
+                return c
+            }()
+            let updated = fresh("su")
+            appendOp(
+                type: "slice_update",
+                inputs: [
+                    ("x", .name(readState)),
+                    ("update", .name(data)),
+                    ("begin", .name(zero4)),
+                    ("end", .name(zero4)),
+                    ("stride", .name(stride4)),
+                    ("begin_mask", .name(beginMask4)),
+                    ("end_mask", .name(endMask4)),
+                    ("squeeze_mask", .name(squeezeMask4)),
+                ],
+                outputs: [(updated, shape, .float16)]
+            )
             appendOp(
                 type: "write_state",
-                inputs: [("input", .name(stateName)), ("data", .name(data))],
+                inputs: [("input", .name(stateName)), ("data", .name(updated))],
                 outputs: [],
                 explicitName: fresh("coreml_update_state_write")
             )

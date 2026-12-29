@@ -372,6 +372,128 @@ final class MetalDirectDecodeAndRooflineTests: XCTestCase {
         await executor.shutdown()
     }
 
+    func testLivePersistentStdioExecutorSerializesConcurrentCallsAndHandlesShutdownRace() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-metal-stdio-race-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let fakeWeights = tmpDir.appendingPathComponent("fake_q4.bin")
+        let fakeTok = tmpDir.appendingPathComponent("tokenizer.json")
+        try Data("Q4".utf8).write(to: fakeWeights)
+        try Data("{}".utf8).write(to: fakeTok)
+
+        // Echoes each request's user_prompt back inside cleanedText after a short delay so overlapping
+        // callers would corrupt stdoutRemainder or cross-talk responses if not FIFO-serialized.
+        let stdioScript = tmpDir.appendingPathComponent("fake_metal_echo.sh")
+        let scriptBody = #"""
+        #!/bin/sh
+        printf '%s\n' '{"ready":true,"default_draft_mode":"hybrid_ane_overlapped","ane_drafter_ready":true}'
+        while IFS= read -r line; do
+            id=$(printf '%s' "$line" | sed -n 's/.*"user_prompt"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+            case "$id" in
+                SLOW_*)
+                    sleep 0.25
+                    ;;
+                *)
+                    sleep 0.02
+                    ;;
+            esac
+            printf '{"text":"{\\"isMeaningfulSpeech\\":true,\\"cleanedText\\":\\"%s\\",\\"removedFillersCount\\":0,\\"detectedSelfCorrection\\":false}","decode_tok_s":240.0,"effective_bw_gbs":310.0,"accepted_per_verify":1.5,"ttft_ms":10.0,"ane_active":true,"ane_draft_ms":0.3}\n' "$id"
+        done
+        """#
+        try scriptBody.write(to: stdioScript, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stdioScript.path)
+
+        let executor = LiveMetalDirectDecodeExecutor()
+        let cfg = MetalDecodeBackendConfiguration(
+            binaryPath: stdioScript.path,
+            weightsPath: fakeWeights.path,
+            tokenizerPath: fakeTok.path,
+            draftMode: .hybridANEOverlapped,
+            timeoutSeconds: 5.0
+        )
+        let backend = MetalDirectDecodeBackend(configuration: cfg, executor: executor)
+
+        // 1. Six concurrent overlapping calls must serialize strictly with zero cross-talk or crashes.
+        let prompts = (0..<6).map { "REQ_\($0)" }
+        let results = try await withThrowingTaskGroup(of: (String, String).self) { group in
+            for p in prompts {
+                group.addTask {
+                    let out: SpeechRefinementOutput = try await backend.generateStructured(
+                        SpeechRefinementOutput.self,
+                        request: StochasticGenerationRequest(systemInstructions: "sys", userPrompt: p)
+                    )
+                    return (p, out.cleanedText)
+                }
+            }
+            var pairs: [(String, String)] = []
+            for try await pair in group {
+                pairs.append(pair)
+            }
+            return pairs
+        }
+        XCTAssertEqual(results.count, prompts.count)
+        for (expected, actual) in results {
+            XCTAssertEqual(actual, expected, "Concurrent stdio call received wrong response")
+        }
+
+        // 2. Calling shutdown() while a slow request is in flight must never raise NSFileHandleOperationException
+        //    and the executor must cleanly recover on the next call.
+        let slowTask = Task {
+            let _: SpeechRefinementOutput = try await backend.generateStructured(
+                SpeechRefinementOutput.self,
+                request: StochasticGenerationRequest(systemInstructions: "sys", userPrompt: "SLOW_SHUTDOWN")
+            )
+        }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        let shutdownTask = Task { await executor.shutdown() }
+        await shutdownTask.value
+        _ = try? await slowTask.value
+
+        // Repeated idempotent shutdowns must be safe.
+        await executor.shutdown()
+        await executor.shutdown()
+
+        let recovered: SpeechRefinementOutput = try await backend.generateStructured(
+            SpeechRefinementOutput.self,
+            request: StochasticGenerationRequest(systemInstructions: "sys", userPrompt: "AFTER_RACE")
+        )
+        XCTAssertEqual(recovered.cleanedText, "AFTER_RACE")
+
+        // 3. Task cancellation while queued behind a slow request must cancel cleanly without wedging the queue.
+        let blocker = Task {
+            let _: SpeechRefinementOutput = try await backend.generateStructured(
+                SpeechRefinementOutput.self,
+                request: StochasticGenerationRequest(systemInstructions: "sys", userPrompt: "SLOW_BLOCK")
+            )
+        }
+        try await Task.sleep(nanoseconds: 30_000_000)
+        let queued = Task {
+            let _: SpeechRefinementOutput = try await backend.generateStructured(
+                SpeechRefinementOutput.self,
+                request: StochasticGenerationRequest(systemInstructions: "sys", userPrompt: "QUEUED_CANCEL")
+            )
+        }
+        try await Task.sleep(nanoseconds: 20_000_000)
+        queued.cancel()
+        do {
+            try await queued.value
+            XCTFail("Expected cancelled queued request to throw CancellationError")
+        } catch is CancellationError {
+            // expected
+        }
+        _ = try await blocker.value
+
+        let afterCancel: SpeechRefinementOutput = try await backend.generateStructured(
+            SpeechRefinementOutput.self,
+            request: StochasticGenerationRequest(systemInstructions: "sys", userPrompt: "QUEUE_HEALTHY")
+        )
+        XCTAssertEqual(afterCancel.cleanedText, "QUEUE_HEALTHY")
+
+        await executor.shutdown()
+    }
+
     // MARK: - 5. CompositeStochasticBackend Default Priority, Opt-Out & Overrides
 
     func testCompositeStochasticBackendDefaultsToMetalHybridAndRespectsOverrides() async throws {
