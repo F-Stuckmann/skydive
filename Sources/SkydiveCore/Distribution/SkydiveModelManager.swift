@@ -48,6 +48,7 @@ public enum DefaultModelID: String, Codable, Sendable, CaseIterable, Identifiabl
     case whisperLargeV3TurboANE = "whisper-large-v3-turbo-ane"
     case whisperLargeV3ANE = "whisper-large-v3-ane"
     case qwen3Instruct1_7BQ4 = "qwen3-1.7b-4bit"
+    case sileroVAD = "silero-vad-coreml"
 
     public var id: String { rawValue }
 }
@@ -119,10 +120,24 @@ public struct DefaultModelDescriptor: Codable, Sendable, Equatable, Identifiable
         ]
     )
 
+    public static let sileroVAD = DefaultModelDescriptor(
+        id: .sileroVAD,
+        displayName: "Silero VAD v6.2 (Neural Speech · CPU)",
+        roleSummary: "Neural voice activity detector · prevents cutoffs & false triggers · 0% ANE/GPU",
+        approximateDownloadMB: 1,
+        requiredRelativeFiles: [
+            "silero_vad.mlmodelc/model.mil",
+            "silero_vad.mlmodelc/weights/weight.bin",
+            "silero_vad.mlmodelc/coremldata.bin",
+            "silero_vad.mlmodelc/metadata.json",
+        ]
+    )
+
     public static let allDefaults: [DefaultModelDescriptor] = [
         .whisperLargeV3TurboANE,
         .whisperLargeV3ANE,
         .qwen3Instruct1_7BQ4,
+        .sileroVAD,
     ]
 
     public static func defaults(
@@ -134,17 +149,17 @@ public struct DefaultModelDescriptor: Codable, Sendable, Equatable, Identifiable
             return allDefaults
         case .lowMemory4GB:
             guard let allocation else {
-                // Default low-memory download includes all 3 so the best model
-                // (Speculative Pair + Large-v3 Full) is always available.
+                // Default low-memory download includes all 4 so the best model
+                // (Speculative Pair + Large-v3 Full + Silero VAD) is always available.
                 return allDefaults
             }
             switch allocation.sttSelection {
             case .speculativePair:
                 return allocation.features.requiresAnyLLM
                     ? allDefaults
-                    : [.whisperLargeV3ANE, .whisperLargeV3TurboANE]
+                    : [.whisperLargeV3ANE, .whisperLargeV3TurboANE, .sileroVAD]
             case .standaloneLargeV3:
-                return [.whisperLargeV3ANE, .qwen3Instruct1_7BQ4]
+                return [.whisperLargeV3ANE, .qwen3Instruct1_7BQ4, .sileroVAD]
             }
         }
     }
@@ -388,6 +403,8 @@ public struct SkydiveModelManager: Sendable {
     public static let whisperMelCoreMLSubdir = "openai_whisper-large-v3-v20240930_turbo_632MB/MelSpectrogram.mlmodelc"
     public static let whisperTokenizerRepo = "openai/whisper-large-v3-turbo"
     public static let qwen3InstructRepo = "mlx-community/Qwen3-1.7B-4bit"
+    public static let sileroVADHFRepo = "aufklarer/Silero-VAD-v6.2.1-CoreML"
+    public static let sileroVADSubdir = "silero_vad.mlmodelc"
 
     private let transport: any ModelDownloadTransport
     private let environment: [String: String]
@@ -488,6 +505,27 @@ public struct SkydiveModelManager: Sendable {
                 isInstalled: installed,
                 installedDirectoryPath: installedDir,
                 resolvedSource: source,
+                missingFiles: missing
+            )
+
+        case .sileroVAD:
+            let resolved = SkydiveArtifactPaths.resolveModelArtifactWithSource(
+                modelRelativeSubpath: "silero-vad-coreml",
+                legacyRelativePath: "experiments/models/silero-vad-coreml",
+                environment: environment,
+                bundle: bundle
+            )
+            let dirURL = URL(fileURLWithPath: resolved.path)
+            let fm = FileManager.default
+            let missing = descriptor.requiredRelativeFiles.filter { rel in
+                !fm.fileExists(atPath: dirURL.appendingPathComponent(rel).path)
+            }
+            let installed = resolved.source != .missing && missing.isEmpty
+            return ModelArtifactStatus(
+                descriptor: descriptor,
+                isInstalled: installed,
+                installedDirectoryPath: resolved.source == .missing ? nil : resolved.path,
+                resolvedSource: installed ? resolved.source : .missing,
                 missingFiles: missing
             )
         }
@@ -593,6 +631,13 @@ public struct SkydiveModelManager: Sendable {
                 )
             case .qwen3Instruct1_7BQ4:
                 try await downloadQwen3InstructQ4(
+                    stagingDir: stagingDir,
+                    targetDir: modelsDirectory.appendingPathComponent(id.rawValue, isDirectory: true),
+                    headers: headers,
+                    onProgress: onProgress
+                )
+            case .sileroVAD:
+                try await downloadSileroVAD(
                     stagingDir: stagingDir,
                     targetDir: modelsDirectory.appendingPathComponent(id.rawValue, isDirectory: true),
                     headers: headers,
@@ -1157,6 +1202,99 @@ public struct SkydiveModelManager: Sendable {
             phase: .installing,
             fractionCompleted: 0.98,
             message: "Installing Qwen3-1.7B-4bit..."
+        ))
+        try Self.atomicReplaceDirectory(stagingDir: stagingDir, targetDir: targetDir)
+    }
+
+    // MARK: - Silero VAD v6.2 CoreML (CPU-only, ~640 KB)
+
+    private func downloadSileroVAD(
+        stagingDir: URL,
+        targetDir: URL,
+        headers: [String: String],
+        onProgress: @escaping @Sendable (ModelDownloadProgress) -> Void
+    ) async throws {
+        let repo: String
+        if let rawOverride = environment["SKYDIVE_SILERO_VAD_HF_REPO"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawOverride.isEmpty
+        {
+            repo = rawOverride
+        } else {
+            repo = Self.sileroVADHFRepo
+        }
+
+        onProgress(ModelDownloadProgress(
+            modelID: .sileroVAD,
+            phase: .listing,
+            fractionCompleted: 0.05,
+            message: "Listing Silero VAD files from \(repo)..."
+        ))
+
+        let treeURL = URL(string: "https://huggingface.co/api/models/\(repo)/tree/main/\(Self.sileroVADSubdir)?recursive=true")!
+        let (treeData, treeStatus) = try await transport.fetchData(from: treeURL, headers: headers)
+        guard (200...299).contains(treeStatus) else {
+            throw ModelDownloadError.httpError(statusCode: treeStatus, url: treeURL.absoluteString)
+        }
+        let entries = try Self.parseHuggingFaceTree(data: treeData)
+        guard !entries.isEmpty else {
+            throw ModelDownloadError.invalidManifest("No files found in \(repo)/\(Self.sileroVADSubdir)")
+        }
+
+        let prefix = Self.sileroVADSubdir + "/"
+        let modelEntries = entries.filter { $0.path.hasPrefix(prefix) }
+        guard !modelEntries.isEmpty else {
+            throw ModelDownloadError.invalidManifest("No files under \(prefix) in \(repo)")
+        }
+
+        let modelDstDir = stagingDir.appendingPathComponent(Self.sileroVADSubdir, isDirectory: true)
+        let totalExpectedBytes = max(1, modelEntries.reduce(Int64(0)) { $0 + max(0, $1.size) })
+        var completedBytes: Int64 = 0
+
+        for entry in modelEntries {
+            if Task.isCancelled { throw ModelDownloadError.cancelled }
+            let relativePath = String(entry.path.dropFirst(prefix.count))
+            try Self.validateRelativePath(relativePath)
+
+            let dstURL = modelDstDir.appendingPathComponent(relativePath)
+            let encodedPath = Self.encodeURLPath(entry.path)
+            let fileURL = URL(string: "https://huggingface.co/\(repo)/resolve/main/\(encodedPath)")!
+
+            let baseCompleted = completedBytes
+            try await transport.downloadFile(from: fileURL, to: dstURL, headers: headers) { fileBytes, _ in
+                let overall = min(0.92, 0.08 + Double(baseCompleted + fileBytes) / Double(totalExpectedBytes) * 0.82)
+                onProgress(ModelDownloadProgress(
+                    modelID: .sileroVAD,
+                    phase: .downloading,
+                    fractionCompleted: overall,
+                    bytesDownloaded: baseCompleted + fileBytes,
+                    totalBytes: totalExpectedBytes,
+                    message: "Downloading \(URL(fileURLWithPath: relativePath).lastPathComponent)..."
+                ))
+            }
+
+            try verifyNonEmptyAndChecksum(
+                fileURL: dstURL,
+                relativePath: "\(Self.sileroVADSubdir)/\(relativePath)",
+                expectedSHA256: entry.lfsSHA256,
+                modelID: .sileroVAD,
+                fraction: min(0.94, 0.08 + Double(baseCompleted + max(0, entry.size)) / Double(totalExpectedBytes) * 0.84),
+                onProgress: onProgress
+            )
+            completedBytes += max(0, entry.size)
+        }
+
+        // Best-effort config.json metadata (non-fatal if absent).
+        if let cfgURL = URL(string: "https://huggingface.co/\(repo)/resolve/main/config.json") {
+            let cfgDst = stagingDir.appendingPathComponent("config.json")
+            try? await transport.downloadFile(from: cfgURL, to: cfgDst, headers: headers) { _, _ in }
+        }
+
+        onProgress(ModelDownloadProgress(
+            modelID: .sileroVAD,
+            phase: .installing,
+            fractionCompleted: 0.98,
+            message: "Installing Silero VAD v6.2..."
         ))
         try Self.atomicReplaceDirectory(stagingDir: stagingDir, targetDir: targetDir)
     }

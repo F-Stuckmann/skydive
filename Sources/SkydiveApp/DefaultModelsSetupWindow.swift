@@ -165,7 +165,7 @@ public struct DefaultModelsSetupView: View {
             }
         }
         .padding(18)
-        .frame(width: 490, height: 452)
+        .frame(width: 490, height: 516)
         .onAppear {
             initializeDefaultSelectionIfNeeded()
         }
@@ -282,7 +282,7 @@ public final class DefaultModelsSetupWindowController: NSWindowController, NSWin
         )
         let hostingController = NSHostingController(rootView: rootView)
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 490, height: 452),
+            contentRect: NSRect(x: 0, y: 0, width: 490, height: 516),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false

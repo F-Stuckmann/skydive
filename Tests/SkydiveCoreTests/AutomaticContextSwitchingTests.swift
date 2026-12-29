@@ -588,6 +588,7 @@ final class AutomaticContextSwitchingTests: XCTestCase {
             tokenizerPath: "/nonexistent/tok.json"
         )
         let backend = Qwen3ASRHybridBackend(configuration: dummyCfg)
+        await backend.debugUseEnergyVAD()
         let recordedEvents = LockedEventRecorder()
 
         // 1. Feed sustained loud speech into continuousVAD (enough frames to enter active speech!)

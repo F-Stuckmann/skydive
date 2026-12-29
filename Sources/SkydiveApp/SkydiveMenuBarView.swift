@@ -11,6 +11,8 @@ public struct SkydiveMenuBarView: View {
     let onOpenCuratorWindow: (String?) -> Void
     let onPromptAccessibility: () -> Void
     let onOpenAccessibilitySettings: () -> Void
+    let onRepairAccessibility: () -> Void
+    let onRefreshAccessibilityDiagnostics: () -> Void
     let onRequestMicrophone: () -> Void
     let onOpenMicrophoneSettings: () -> Void
     let onStartHotkeyRecording: (AttachedKeyboardInfo?) -> Void
@@ -67,6 +69,7 @@ public struct SkydiveMenuBarView: View {
         .onAppear {
             contextSizeDraft = Double(viewModel.state.windowContextMaxCharacters)
             onRefreshKeyboards()
+            onRefreshAccessibilityDiagnostics()
             Task {
                 _ = await viewModel.orchestrator.purgeExpiredUnflaggedTranscriptionsIfNeeded()
                 _ = await viewModel.orchestrator.reloadCustomVocabulary()
@@ -1354,11 +1357,13 @@ public struct SkydiveMenuBarView: View {
                             if missingCount > 0 {
                                 let missingIDs = viewModel.modelStatuses.filter { !$0.isInstalled }.map(\.id)
                                 let estMB = StartupModelPromptPolicy.estimatedDownloadMB(for: missingIDs)
-                                let estGBLabel = String(format: "%.1f GB", Double(estMB) / 1000.0)
+                                let estSizeLabel = estMB < 100
+                                    ? "\(estMB) MB"
+                                    : String(format: "%.1f GB", Double(estMB) / 1000.0)
                                 Button {
                                     onDownloadDefaultModels(false)
                                 } label: {
-                                    Label("Download Default Models (~\(estGBLabel))", systemImage: "arrow.down.to.line")
+                                    Label("Download Default Models (~\(estSizeLabel))", systemImage: "arrow.down.to.line")
                                         .font(.system(size: 10, weight: .semibold))
                                 }
                                 .buttonStyle(.borderedProminent)
@@ -1380,6 +1385,76 @@ public struct SkydiveMenuBarView: View {
                 .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
             }
         }
+    }
+
+    private var accessibilityRepairBox: some View {
+        let diagnostics = viewModel.accessibilityDiagnostics
+        let buttonTitle: String = {
+            if diagnostics?.recommendedAction == .resignAndResetTCC {
+                return "Sign & Reset Access"
+            }
+            return "Reset & Re-grant"
+        }()
+
+        return VStack(alignment: .leading, spacing: 6) {
+            Text(
+                diagnostics?.summaryHint
+                    ?? "If Skydive is already toggled ON in System Settings, macOS may hold a stale permission from an older version."
+            )
+            .font(.system(size: 10))
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+
+            if let duplicates = diagnostics?.duplicateAppBundlePaths, !duplicates.isEmpty {
+                Text("Duplicate app found: \(duplicates.joined(separator: ", "))")
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let feedback = viewModel.accessibilityRepairFeedback, !feedback.isEmpty {
+                Text(feedback)
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack(spacing: 6) {
+                Button {
+                    onRepairAccessibility()
+                } label: {
+                    HStack(spacing: 4) {
+                        if viewModel.isRepairingAccessibility {
+                            ProgressView()
+                                .controlSize(.mini)
+                        } else {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                                .font(.system(size: 9.5, weight: .semibold))
+                        }
+                        Text(viewModel.isRepairingAccessibility ? "Repairing..." : buttonTitle)
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.orange)
+                .controlSize(.mini)
+                .disabled(viewModel.isRepairingAccessibility)
+
+                if let sig = diagnostics?.signature {
+                    Spacer()
+                    Text(sig.stability.displayName)
+                        .font(.system(size: 9))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+        }
+        .padding(8)
+        .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(Color.orange.opacity(0.28), lineWidth: 1)
+        )
     }
 
     private var healthAndPermissionsSection: some View {
@@ -1413,6 +1488,10 @@ public struct SkydiveMenuBarView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
                 }
+            }
+
+            if !viewModel.accessibilityTrusted {
+                accessibilityRepairBox
             }
 
             HStack(spacing: 6) {

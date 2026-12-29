@@ -948,6 +948,7 @@ final class DictationHotkeyAndMenuBarFlowTests: XCTestCase {
                 tokenizerPath: "/nonexistent/tokenizer"
             )
         )
+        await qwenBackend.debugUseEnergyVAD()
         let emittedEvents = StopEventBox()
         let activeSpeech = [Float](repeating: 0.08, count: 16_000) // 1.0s active speech (no trailing silence -> held in VAD)
         await qwenBackend.debugIngestSyntheticAudio(
@@ -1185,6 +1186,7 @@ final class DictationHotkeyAndMenuBarFlowTests: XCTestCase {
                 modelDirectory: "/nonexistent/whisper"
             )
         )
+        await whisperBackend.debugUseEnergyVAD()
         let whisperEvents = StopEventBox()
         await whisperBackend.debugIngestSyntheticAudio(
             samples: activeSpeech,
@@ -1229,6 +1231,7 @@ final class DictationHotkeyAndMenuBarFlowTests: XCTestCase {
                 tokenizerPath: "/nonexistent/tokenizer"
             )
         )
+        await qwenBackend.debugUseEnergyVAD()
         let qwenEvents = StopEventBox()
         await qwenBackend.debugIngestSyntheticAudio(
             samples: activeSpeech,

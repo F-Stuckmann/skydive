@@ -128,6 +128,7 @@ private struct PendingSpeculativeUtterance: Sendable {
     let samples: [Float]
     let hangoverTask: Task<SpeculativeHangoverResult, Never>?
     let maxTrailingRMS: Float
+    let trailingSafeForPreEncode: Bool
     let completionReason: HysteresisVAD.CompletionReason
     let handler: @Sendable (SpeechInputEvent) -> Void
 }
@@ -153,7 +154,7 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
     private var activeCaptureMode: SpeechCaptureMode = .continuousVAD
     private var activeEventHandler: (@Sendable (SpeechInputEvent) -> Void)?
     private var sessionEpoch: UInt64 = 0
-    private var vad = HysteresisVAD.makeContinuousDictationVAD(maxUtteranceSeconds: 28.0)
+    private var vad = HysteresisVAD.makeLiveDictationVAD(maxUtteranceSeconds: 28.0)
     private var manualRecorder = ManualUtteranceRecorder(silencePeakFloor: 0.0015, maxDurationSeconds: 60.0)
     private var lastSpeechActive = false
     private var sessionIngestedSamples: Int = 0
@@ -513,7 +514,8 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
                         epoch: stopEpoch,
                         samples: utterance,
                         hangoverTask: pendingSpec,
-                        maxTrailingRMS: max(0.004, vad.currentEffectiveReleaseThreshold * 1.15),
+                        maxTrailingRMS: vad.lastPreEncodeMaxTrailingRMS,
+                        trailingSafeForPreEncode: false,
                         completionReason: reason,
                         handler: handler
                     )
@@ -614,6 +616,7 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
                 samples: samples,
                 hangoverTask: task,
                 maxTrailingRMS: maxTrailingRMS,
+                trailingSafeForPreEncode: true,
                 completionReason: completionReason,
                 handler: handler
             )
@@ -658,28 +661,38 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
                     didComplete = true
                     let pendingSpec = (speculativeHangoverEpoch == epoch) ? speculativeHangoverTask : nil
                     speculativeHangoverTask = nil
-                    let maxTailRMS = max(0.004, vad.currentEffectiveReleaseThreshold * 1.15)
+                    let maxTailRMS = vad.lastPreEncodeMaxTrailingRMS
+                    let trailingSafe = vad.lastUtteranceTrailingSafeForPreEncode
                     if lastSpeechActive {
                         lastSpeechActive = false
                         onEvent(.vadSpeechDetected(false))
                     }
-                    let speechGate = vad.sustainedSpeechGateThresholds
-                    guard AudioSignalProcessor.hasSustainedSpeech(
-                        completed,
-                        sampleRate: sampleRate,
-                        minActiveSeconds: 0.10,
-                        frameRMSFloor: speechGate.frameRMSFloor,
-                        minPeak: speechGate.minPeak
-                    ) else {
+                    let passesGate: Bool
+                    if vad.usesNeuralVAD {
+                        passesGate = AudioSignalProcessor.hasAudiblePeak(completed, minPeak: 0.001)
+                    } else {
+                        let speechGate = vad.sustainedSpeechGateThresholds
+                        passesGate = AudioSignalProcessor.hasSustainedSpeech(
+                            completed,
+                            sampleRate: sampleRate,
+                            minActiveSeconds: 0.10,
+                            frameRMSFloor: speechGate.frameRMSFloor,
+                            minPeak: speechGate.minPeak
+                        )
+                    }
+                    guard passesGate else {
                         pendingSpec?.cancel()
                         sessionRejectedSegments += 1
                         let durSec = Double(completed.count) / sampleRate
                         let segRMS = HysteresisVAD.computeRMS(completed)
-                        vad.observeNonSpeechSegment(samples: completed, sampleRate: sampleRate)
+                        if !vad.usesNeuralVAD {
+                            vad.observeNonSpeechSegment(samples: completed, sampleRate: sampleRate)
+                        }
                         SkydiveRuntimeLogger.shared.info(
                             "stt.whisper_spec",
                             String(
-                                format: "vad_rejected dur=%.2fs rms=%.4f floor=%.4f onset=%.4f release=%.4f",
+                                format: "vad_rejected vad=%@ dur=%.2fs rms=%.4f floor=%.4f onset=%.4f release=%.4f",
+                                vad.usesNeuralVAD ? "silero" : "energy",
                                 durSec,
                                 segRMS,
                                 vad.currentNoiseFloorEstimate,
@@ -696,6 +709,7 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
                             samples: completed,
                             hangoverTask: pendingSpec,
                             maxTrailingRMS: maxTailRMS,
+                            trailingSafeForPreEncode: trailingSafe,
                             completionReason: vad.lastCompletionReason,
                             handler: onEvent
                         )
@@ -771,11 +785,18 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
                 let waitStart = CFAbsoluteTimeGetCurrent()
                 let res = await specTask.value
                 waitSpecMs = (CFAbsoluteTimeGetCurrent() - waitStart) * 1000.0
-                if WhisperSpeculativeVerifier.isTrailingAudioPureSilence(
-                    fullSamples: job.samples,
-                    preEncodedSampleCount: res.sampleCount,
-                    maxTrailingRMS: job.maxTrailingRMS
-                ) {
+                let tailOK: Bool
+                if vad.usesNeuralVAD {
+                    tailOK = job.trailingSafeForPreEncode
+                } else {
+                    tailOK = job.trailingSafeForPreEncode
+                        && WhisperSpeculativeVerifier.isTrailingAudioPureSilence(
+                            fullSamples: job.samples,
+                            preEncodedSampleCount: res.sampleCount,
+                            maxTrailingRMS: job.maxTrailingRMS
+                        )
+                }
+                if tailOK {
                     usablePreEncoded = res.largePreEncoded
                     usableDraftTokens = res.draftTokens
                 }
@@ -825,8 +846,9 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
                 SkydiveRuntimeLogger.shared.info(
                     "stt.whisper_spec",
                     String(
-                        format: "suppressed reason=%@ release=%@ dur=%.2fs rms=%.4f floor=%.4f lang=%@(%.2f) ns=%.2f eos=%.2f ft=%.2f lp=%.2f ms=%.0f waitSpecMs=%.0f pre=%@ drafts=%d text=\"%@\"",
+                        format: "suppressed reason=%@ vad=%@ release=%@ dur=%.2fs rms=%.4f floor=%.4f lang=%@(%.2f) ns=%.2f eos=%.2f ft=%.2f lp=%.2f ms=%.0f waitSpecMs=%.0f pre=%@ drafts=%d text=\"%@\"",
                         reason,
+                        vad.usesNeuralVAD ? "silero" : "energy",
                         job.completionReason.rawValue,
                         result.audioDurationSeconds,
                         segRMS,
@@ -856,7 +878,8 @@ public actor WhisperSpeculativePairBackend: OfflineCapableSpeechInputBackend {
                 SkydiveRuntimeLogger.shared.info(
                     "stt.whisper_spec",
                     String(
-                        format: "final release=%@ dur=%.2fs rms=%.4f floor=%.4f lang=%@(%.2f) ms=%.0f waitSpecMs=%.0f enc=%.0f dec=%.0f pre=%@ drafts=%d %@ mode=%@ text=\"%@\"",
+                        format: "final vad=%@ release=%@ dur=%.2fs rms=%.4f floor=%.4f lang=%@(%.2f) ms=%.0f waitSpecMs=%.0f enc=%.0f dec=%.0f pre=%@ drafts=%d %@ mode=%@ text=\"%@\"",
+                        vad.usesNeuralVAD ? "silero" : "energy",
                         job.completionReason.rawValue,
                         result.audioDurationSeconds,
                         segRMS,

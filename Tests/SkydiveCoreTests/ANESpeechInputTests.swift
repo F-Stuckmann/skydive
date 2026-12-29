@@ -913,4 +913,233 @@ final class ANESpeechInputTests: XCTestCase {
         XCTAssertGreaterThan(vad.currentNoiseFloorEstimate, 0.015)
         XCTAssertLessThan(vad.currentNoiseFloorEstimate, 0.025)
     }
+
+    func testHysteresisVADNeuralModeHandlesConnectedSoftTailLoudNoiseAndShortSpikes() {
+        final class ScriptedScorer: SpeechProbabilityScorer, @unchecked Sendable {
+            let name = "scripted"
+            let chunkSampleCount = 512
+            private let lock = NSLock()
+            private var probs: [Float]
+            private var idx = 0
+            private(set) var resetCount = 0
+
+            init(probs: [Float]) {
+                self.probs = probs
+            }
+
+            func predictSpeechProbability(chunk16k: [Float]) -> Float {
+                lock.lock()
+                defer { lock.unlock() }
+                guard idx < probs.count else { return 0.0 }
+                let val = probs[idx]
+                idx += 1
+                return val
+            }
+
+            func resetState() {
+                lock.lock()
+                resetCount += 1
+                lock.unlock()
+            }
+        }
+
+        let rate = 16_000.0
+        let chunk = 512 // 32 ms
+
+        // 1. Loud noise (RMS 0.25) with low speech probability (0.10) NEVER triggers onset.
+        let noiseProbs = [Float](repeating: 0.10, count: 40)
+        var noiseVAD = HysteresisVAD.makeLiveDictationVAD(
+            maxUtteranceSeconds: 10.0,
+            neuralScorer: ScriptedScorer(probs: noiseProbs)
+        )
+        XCTAssertTrue(noiseVAD.usesNeuralVAD)
+        let loudNoise = [Float](repeating: 0.25, count: chunk * 40)
+        let noiseActions = noiseVAD.processFrames(monoSamples: loudNoise, sampleRate: rate)
+        XCTAssertFalse(noiseActions.contains(.speechStarted), "Loud non-speech must not trigger neural VAD")
+        XCTAssertFalse(noiseVAD.isCurrentlySpeaking)
+
+        // 2. Single 32 ms speech spike (< 64 ms onsetDuration) is rejected.
+        var spikeProbs = [Float](repeating: 0.05, count: 20)
+        spikeProbs[5] = 0.95
+        var spikeVAD = HysteresisVAD.makeLiveDictationVAD(
+            maxUtteranceSeconds: 10.0,
+            neuralScorer: ScriptedScorer(probs: spikeProbs)
+        )
+        let spikeActions = spikeVAD.processFrames(monoSamples: [Float](repeating: 0.05, count: chunk * 20), sampleRate: rate)
+        XCTAssertFalse(spikeActions.contains(.speechStarted))
+
+        // 3. Connected soft speech tail after loud syllable stays ONE utterance and releases cleanly
+        //    only after hangover silence (even while background RMS stays elevated at 0.04!).
+        // 5 noise + 10 loud speech + 40 soft speech (RMS 0.008) + 12 mid-pause (0.38s < 0.75s) + 10 resumed + 30 trailing noise (0.96s)
+        var seq: [Float] = []
+        seq.append(contentsOf: [Float](repeating: 0.05, count: 5))
+        seq.append(contentsOf: [Float](repeating: 0.95, count: 10))
+        seq.append(contentsOf: [Float](repeating: 0.85, count: 40))
+        seq.append(contentsOf: [Float](repeating: 0.05, count: 12))
+        seq.append(contentsOf: [Float](repeating: 0.90, count: 10))
+        seq.append(contentsOf: [Float](repeating: 0.05, count: 30))
+
+        var samples: [Float] = []
+        samples.append(contentsOf: [Float](repeating: 0.04, count: 5 * chunk))
+        samples.append(contentsOf: [Float](repeating: 0.25, count: 10 * chunk))
+        samples.append(contentsOf: [Float](repeating: 0.008, count: 40 * chunk))
+        samples.append(contentsOf: [Float](repeating: 0.04, count: 12 * chunk))
+        samples.append(contentsOf: [Float](repeating: 0.02, count: 10 * chunk))
+        samples.append(contentsOf: [Float](repeating: 0.04, count: 30 * chunk))
+
+        var speechVAD = HysteresisVAD.makeLiveDictationVAD(
+            maxUtteranceSeconds: 28.0,
+            neuralScorer: ScriptedScorer(probs: seq)
+        )
+        let actions = speechVAD.processFrames(monoSamples: samples, sampleRate: rate)
+        let starts = actions.filter { $0 == .speechStarted }.count
+        let completes = actions.compactMap { action -> [Float]? in
+            if case .utteranceComplete(let seg) = action { return seg }
+            return nil
+        }
+        XCTAssertEqual(starts, 1, "Soft connected speech tail and short pause must stay ONE utterance")
+        XCTAssertEqual(completes.count, 1)
+        XCTAssertEqual(speechVAD.lastCompletionReason, .hangover)
+        XCTAssertGreaterThanOrEqual(completes[0].count, 90 * chunk)
+    }
+
+    func testHysteresisVADNeuralModeSampleRateInvarianceNaNAndTrailingPreEncodeSafety() {
+        final class SequenceScorer: SpeechProbabilityScorer, @unchecked Sendable {
+            let name = "seq"
+            let chunkSampleCount = 512
+            private let lock = NSLock()
+            private let probs: [Float]
+            private var idx = 0
+            private(set) var lastSeenCount = 0
+            private(set) var sawNonFinite = false
+
+            init(probs: [Float]) { self.probs = probs }
+            func predictSpeechProbability(chunk16k: [Float]) -> Float {
+                lock.lock()
+                defer { lock.unlock() }
+                lastSeenCount = chunk16k.count
+                if chunk16k.contains(where: { !$0.isFinite }) { sawNonFinite = true }
+                guard idx < probs.count else { return 0.0 }
+                let v = probs[idx]; idx += 1
+                return v
+            }
+            func resetState() {}
+        }
+
+        // 1. 48 kHz input resamples each 32 ms sub-frame (1536 samples) to 512 @ 16 kHz.
+        let scorer48 = SequenceScorer(probs: [0.9, 0.9, 0.9])
+        var vad48 = HysteresisVAD.makeLiveDictationVAD(maxUtteranceSeconds: 10.0, neuralScorer: scorer48)
+        XCTAssertTrue(vad48.processFrames(monoSamples: [], sampleRate: 48_000).isEmpty)
+        XCTAssertTrue(vad48.processFrames(monoSamples: [0.1, 0.2], sampleRate: 0).isEmpty)
+        XCTAssertTrue(vad48.processFrames(monoSamples: [0.1, 0.2], sampleRate: .nan).isEmpty)
+        var dirty48 = [Float](repeating: 0.05, count: 1536 * 2)
+        dirty48[10] = .nan
+        dirty48[20] = .infinity
+        _ = vad48.processFrames(monoSamples: dirty48, sampleRate: 48_000)
+        XCTAssertEqual(scorer48.lastSeenCount, 512)
+        XCTAssertFalse(scorer48.sawNonFinite, "Resampler must sanitize NaN/Inf before neural scorer")
+        XCTAssertTrue(vad48.isCurrentlySpeaking)
+
+        // 2. Trailing pre-encode safety flag: true when all post-snapshot frames stay < releaseThreshold.
+        // 3 speech frames -> 10 silent frames (take snapshot at frame 8 -> 5 silent frames remain) -> completes
+        let safeProbs = [0.9, 0.9, 0.9] + [Float](repeating: 0.05, count: 30)
+        var safeVAD = HysteresisVAD.makeLiveDictationVAD(
+            maxUtteranceSeconds: 10.0,
+            neuralScorer: SequenceScorer(probs: safeProbs)
+        )
+        var sawCandidate = false
+        for i in 0..<safeProbs.count {
+            let chunk = [Float](repeating: 0.02, count: 512)
+            let acts = safeVAD.processFrames(monoSamples: chunk, sampleRate: 16_000)
+            if !sawCandidate, let cand = safeVAD.takePreEncodeCandidateIfReady(minSilenceSeconds: 0.15, minSpeechSeconds: 0.05) {
+                XCTAssertFalse(cand.isEmpty)
+                sawCandidate = true
+            }
+            if acts.contains(where: { if case .utteranceComplete = $0 { return true }; return false }) {
+                XCTAssertTrue(sawCandidate, "Expected pre-encode snapshot during hangover at i=\(i)")
+                XCTAssertTrue(safeVAD.lastUtteranceTrailingSafeForPreEncode)
+                break
+            }
+        }
+
+        // 3. Flush marks trailing pre-encode unsafe so a mid-speech flush never reuses stale pre-encode.
+        var flushVAD = HysteresisVAD.makeLiveDictationVAD(
+            maxUtteranceSeconds: 10.0,
+            neuralScorer: SequenceScorer(probs: [0.9, 0.9, 0.9, 0.9])
+        )
+        _ = flushVAD.processFrames(monoSamples: [Float](repeating: 0.02, count: 512 * 4), sampleRate: 16_000)
+        let flushed = flushVAD.flush()
+        XCTAssertNotNil(flushed)
+        XCTAssertFalse(flushVAD.lastUtteranceTrailingSafeForPreEncode)
+
+        // 4. Resampler edge cases
+        XCTAssertTrue(SileroCoreMLSpeechScorer.resampleTo16kHz([], from: 48_000).isEmpty)
+        XCTAssertTrue(SileroCoreMLSpeechScorer.resampleTo16kHz([0.1, 0.2], from: -16_000).isEmpty)
+        XCTAssertEqual(SileroCoreMLSpeechScorer.resampleTo16kHz([0.1, 0.2, 0.3], from: 16_000).count, 3)
+        XCTAssertEqual(SileroCoreMLSpeechScorer.resampleTo16kHz([Float](repeating: 0.2, count: 800), from: 8_000).count, 1600)
+    }
+
+    func testHysteresisVADEnergyFallbackDoesNotCutOffConnectedLowerVolumeSpeechTail() {
+        // Reproduce the exact 20261229T120504Z-e87e24 dynamics under energy fallback:
+        // loud initial syllable (0.23 RMS) followed by 1.2s of connected lower-volume modulated
+        // speech (0.02-0.05 RMS) with moving formant frequencies — Path A must NOT poison floor.
+        let rate = 16_000.0
+        var vad = HysteresisVAD.makeContinuousDictationVAD(maxUtteranceSeconds: 28.0)
+        var wave: [Float] = []
+        wave.append(contentsOf: [Float](repeating: 0.0005, count: Int(rate * 0.40))) // quiet pre-roll
+        // Initial stressed syllable ~0.23 RMS
+        wave.append(contentsOf: (0..<Int(rate * 0.30)).map { i in Float(0.32 * sin(Double(i) * 0.14)) })
+        // 1.2s connected speech with alternating vowels/consonants (0.02..0.05 RMS, shifting spectrum)
+        for k in 0..<24 {
+            let durSamples = Int(rate * 0.050)
+            let rms = (k % 3 == 0) ? 0.018 : ((k % 3 == 1) ? 0.048 : 0.032)
+            let amp = Float(rms * sqrt(2.0))
+            // Alternate between low-band vowel and high-band fricative/consonant energy
+            let freqPhase = (k % 2 == 0) ? 0.08 : 0.85
+            wave.append(contentsOf: (0..<durSamples).map { i in amp * sin(Float(Double(i) * freqPhase)) })
+        }
+        // Trailing silence to complete naturally
+        wave.append(contentsOf: [Float](repeating: 0.0005, count: Int(rate * 1.00)))
+
+        let actions = vad.processFrames(monoSamples: wave, sampleRate: rate)
+        let completed = actions.compactMap { action -> [Float]? in
+            if case .utteranceComplete(let seg) = action { return seg }
+            return nil
+        }
+        XCTAssertEqual(completed.count, 1, "Energy fallback must keep connected lower-volume speech tail intact")
+        XCTAssertGreaterThanOrEqual(Double(completed[0].count) / rate, 2.0)
+        XCTAssertLessThan(vad.currentNoiseFloorEstimate, 0.005, "Path A must not poison noise floor on connected speech")
+    }
+
+    func testSileroCoreMLSpeechScorerSmokeOnFlaggedSession() throws {
+        guard let scorer = SileroCoreMLSpeechScorer.loadDefault() else {
+            throw XCTSkip("Silero VAD CoreML model not installed locally; skipping real CoreML smoke test")
+        }
+        let wavURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Benchmarks/samples/flagged/20261229T120504Z-e87e24/utterance.wav")
+        guard FileManager.default.fileExists(atPath: wavURL.path) else {
+            throw XCTSkip("Flagged sample WAV not present at \(wavURL.path)")
+        }
+        let data = try Data(contentsOf: wavURL)
+        XCTAssertGreaterThan(data.count, 44)
+        let payload = data.subdata(in: 44..<data.count)
+        let samples = payload.withUnsafeBytes { raw -> [Float] in
+            let ptr = raw.bindMemory(to: Int16.self)
+            return ptr.map { Float($0.littleEndian) / 32768.0 }
+        }
+        var vad = HysteresisVAD.makeLiveDictationVAD(maxUtteranceSeconds: 28.0, neuralScorer: scorer)
+        let actions = vad.processFrames(monoSamples: samples, sampleRate: 16_000.0)
+        let starts = actions.filter { $0 == .speechStarted }.count
+        let completed = actions.compactMap { action -> [Float]? in
+            if case .utteranceComplete(let seg) = action { return seg }
+            return nil
+        }
+        XCTAssertEqual(starts, 1, "Silero VAD must detect speech start once on e87e24")
+        XCTAssertTrue(completed.isEmpty, "Silero VAD must NOT prematurely cut off e87e24 before EOF (9.48s)")
+        XCTAssertTrue(vad.isCurrentlySpeaking)
+        XCTAssertGreaterThan(vad.lastSpeechProbability, 0.90)
+    }
 }

@@ -612,12 +612,14 @@ public enum WhisperSpeculativeVerifier {
         return (accepted, matched, false)
     }
 
-    /// Returns true iff all samples added after a speculative VAD hangover pre-encode stay below
-    /// `maxTrailingRMS`, making it safe to reuse the pre-computed Mel+Encoder KV tensors directly.
+    /// Returns true iff both the whole trailing slice AND every 20 ms sub-frame added after a
+    /// speculative VAD hangover pre-encode stay below `maxTrailingRMS`, preventing a short late
+    /// word from hiding inside a longer silent tail.
     public static func isTrailingAudioPureSilence(
         fullSamples: [Float],
         preEncodedSampleCount: Int,
-        maxTrailingRMS: Float
+        maxTrailingRMS: Float,
+        sampleRate: Double = 16_000.0
     ) -> Bool {
         guard preEncodedSampleCount > 0, fullSamples.count >= preEncodedSampleCount else {
             return false
@@ -625,14 +627,38 @@ public enum WhisperSpeculativeVerifier {
         if fullSamples.count == preEncodedSampleCount {
             return true
         }
-        let tailSlice = fullSamples[preEncodedSampleCount...]
-        var sumSq: Double = 0
-        for s in tailSlice {
-            let d = Double(s)
-            sumSq += d * d
+        let threshold = Double(max(0.0, maxTrailingRMS))
+        let tailStart = preEncodedSampleCount
+        let tailEnd = fullSamples.count
+        var wholeSumSq: Double = 0
+        for i in tailStart..<tailEnd {
+            let d = Double(fullSamples[i])
+            if d.isFinite { wholeSumSq += d * d }
         }
-        let rms = Float(sqrt(sumSq / Double(tailSlice.count)))
-        return rms <= max(0.0, maxTrailingRMS)
+        let wholeRMS = sqrt(wholeSumSq / Double(tailEnd - tailStart))
+        guard wholeRMS <= threshold else { return false }
+
+        let safeRate = (sampleRate.isFinite && sampleRate > 0) ? sampleRate : 16_000.0
+        let frameSamples = max(1, Int((safeRate * 0.020).rounded()))
+        let minPartialSamples = max(1, frameSamples / 2)
+        var offset = tailStart
+        while offset < tailEnd {
+            let end = min(offset + frameSamples, tailEnd)
+            let count = end - offset
+            if count < minPartialSamples && offset > tailStart {
+                break
+            }
+            var sumSq: Double = 0
+            for i in offset..<end {
+                let d = Double(fullSamples[i])
+                if d.isFinite { sumSq += d * d }
+            }
+            if sqrt(sumSq / Double(count)) > threshold {
+                return false
+            }
+            offset = end
+        }
+        return true
     }
 }
 
@@ -3848,6 +3874,7 @@ private struct PendingWhisperUtterance: Sendable {
     let samples: [Float]
     let preEncodeTask: Task<PreEncodedWhisperChunk?, Never>?
     let maxTrailingRMS: Float
+    let trailingSafeForPreEncode: Bool
     let handler: @Sendable (SpeechInputEvent) -> Void
 }
 
@@ -3913,7 +3940,7 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
     private var activeCaptureMode: SpeechCaptureMode = .continuousVAD
     private var activeEventHandler: (@Sendable (SpeechInputEvent) -> Void)?
     private var sessionEpoch: UInt64 = 0
-    private var vad = HysteresisVAD.makeContinuousDictationVAD(maxUtteranceSeconds: 28.0)
+    private var vad = HysteresisVAD.makeLiveDictationVAD(maxUtteranceSeconds: 28.0)
     private var manualRecorder = ManualUtteranceRecorder(silencePeakFloor: 0.0015, maxDurationSeconds: 60.0)
     private var lastSpeechActive = false
     private var sessionIngestedSamples: Int = 0
@@ -4143,6 +4170,7 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
             samples: samples,
             preEncodeTask: nil,
             maxTrailingRMS: 0,
+            trailingSafeForPreEncode: false,
             handler: handler
         )
         await processUtterance(job)
@@ -4150,6 +4178,10 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
 
     internal func debugNoiseFloorEstimate() -> Float {
         vad.currentNoiseFloorEstimate
+    }
+
+    internal func debugUseEnergyVAD() {
+        vad = HysteresisVAD.makeContinuousDictationVAD(maxUtteranceSeconds: 28.0)
     }
 
     /// Transcribes raw 16 kHz mono Float32 samples directly on ANE (`0% GPU`).
@@ -4398,6 +4430,7 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
                         samples: utterance,
                         preEncodeTask: nil,
                         maxTrailingRMS: 0,
+                        trailingSafeForPreEncode: false,
                         handler: handler
                     )
                 )
@@ -4483,28 +4516,38 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
                     didComplete = true
                     let pendingPreEncode = (speculativePreEncodeEpoch == epoch) ? speculativePreEncodeTask : nil
                     speculativePreEncodeTask = nil
-                    let maxTailRMS = max(0.004, vad.currentEffectiveReleaseThreshold * 1.15)
+                    let maxTailRMS = vad.lastPreEncodeMaxTrailingRMS
+                    let trailingSafe = vad.lastUtteranceTrailingSafeForPreEncode
                     if lastSpeechActive {
                         lastSpeechActive = false
                         onEvent(.vadSpeechDetected(false))
                     }
-                    let speechGate = vad.sustainedSpeechGateThresholds
-                    guard AudioSignalProcessor.hasSustainedSpeech(
-                        completed,
-                        sampleRate: sampleRate,
-                        minActiveSeconds: 0.10,
-                        frameRMSFloor: speechGate.frameRMSFloor,
-                        minPeak: speechGate.minPeak
-                    ) else {
+                    let passesGate: Bool
+                    if vad.usesNeuralVAD {
+                        passesGate = AudioSignalProcessor.hasAudiblePeak(completed, minPeak: 0.001)
+                    } else {
+                        let speechGate = vad.sustainedSpeechGateThresholds
+                        passesGate = AudioSignalProcessor.hasSustainedSpeech(
+                            completed,
+                            sampleRate: sampleRate,
+                            minActiveSeconds: 0.10,
+                            frameRMSFloor: speechGate.frameRMSFloor,
+                            minPeak: speechGate.minPeak
+                        )
+                    }
+                    guard passesGate else {
                         pendingPreEncode?.cancel()
                         sessionRejectedSegments += 1
                         let durSec = Double(completed.count) / sampleRate
                         let segRMS = HysteresisVAD.computeRMS(completed)
-                        vad.observeNonSpeechSegment(samples: completed, sampleRate: sampleRate)
+                        if !vad.usesNeuralVAD {
+                            vad.observeNonSpeechSegment(samples: completed, sampleRate: sampleRate)
+                        }
                         SkydiveRuntimeLogger.shared.info(
                             "stt.whisper",
                             String(
-                                format: "vad_rejected dur=%.2fs rms=%.4f onset=%.4f release=%.4f",
+                                format: "vad_rejected vad=%@ dur=%.2fs rms=%.4f onset=%.4f release=%.4f",
+                                vad.usesNeuralVAD ? "silero" : "energy",
                                 durSec, segRMS, vad.currentEffectiveOnsetThreshold, vad.currentEffectiveReleaseThreshold
                             )
                         )
@@ -4517,6 +4560,7 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
                             samples: completed,
                             preEncodeTask: pendingPreEncode,
                             maxTrailingRMS: maxTailRMS,
+                            trailingSafeForPreEncode: trailingSafe,
                             handler: onEvent
                         )
                     )
@@ -4556,11 +4600,18 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
             }
             var usablePreEncoded: PreEncodedWhisperChunk? = nil
             if let preTask = job.preEncodeTask, let candidatePre = await preTask.value {
-                if WhisperSpeculativeVerifier.isTrailingAudioPureSilence(
-                    fullSamples: job.samples,
-                    preEncodedSampleCount: candidatePre.sampleCount,
-                    maxTrailingRMS: job.maxTrailingRMS
-                ) {
+                let tailOK: Bool
+                if vad.usesNeuralVAD {
+                    tailOK = job.trailingSafeForPreEncode
+                } else {
+                    tailOK = job.trailingSafeForPreEncode
+                        && WhisperSpeculativeVerifier.isTrailingAudioPureSilence(
+                            fullSamples: job.samples,
+                            preEncodedSampleCount: candidatePre.sampleCount,
+                            maxTrailingRMS: job.maxTrailingRMS
+                        )
+                }
+                if tailOK {
                     usablePreEncoded = candidatePre
                 }
             }
@@ -4590,8 +4641,9 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
                 SkydiveRuntimeLogger.shared.info(
                     "stt.whisper",
                     String(
-                        format: "suppressed reason=%@ dur=%.2fs rms=%.4f peak=%.4f lang=%@(%.2f) ns=%.2f eos=%.2f ft=%.2f lp=%.2f ms=%.0f text=\"%@\"",
+                        format: "suppressed reason=%@ vad=%@ dur=%.2fs rms=%.4f peak=%.4f lang=%@(%.2f) ns=%.2f eos=%.2f ft=%.2f lp=%.2f ms=%.0f text=\"%@\"",
                         reason,
+                        vad.usesNeuralVAD ? "silero" : "energy",
                         result.audioDurationSeconds,
                         segRMS,
                         segPeak,
@@ -4614,7 +4666,8 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
                 SkydiveRuntimeLogger.shared.info(
                     "stt.whisper",
                     String(
-                        format: "final dur=%.2fs rms=%.4f peak=%.4f lang=%@(%.2f) ns=%.2f ft=%.2f lp=%.2f ms=%.0f text=\"%@\"",
+                        format: "final vad=%@ dur=%.2fs rms=%.4f peak=%.4f lang=%@(%.2f) ns=%.2f ft=%.2f lp=%.2f ms=%.0f text=\"%@\"",
+                        vad.usesNeuralVAD ? "silero" : "energy",
                         result.audioDurationSeconds,
                         segRMS,
                         segPeak,

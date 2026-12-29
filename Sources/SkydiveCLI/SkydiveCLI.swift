@@ -50,6 +50,10 @@ struct SkydiveCLI {
             await runModels(args: rest)
         case "memory", "low-memory":
             await runMemory(args: rest)
+        case "repair-permissions":
+            await runPermissions(args: ["reset"] + rest)
+        case "permissions":
+            await runPermissions(args: rest)
         case "help", "-h", "--help":
             printUsage()
         default:
@@ -78,11 +82,26 @@ struct SkydiveCLI {
         let totalEstMB = SmallFootprintModelCatalog.totalEstimatedMemoryMB(for: memProfile)
         let logDir = InteractionFlightRecorder.defaultRootDirectory()
 
+        let accessibilityTrusted = cursorInspector.isAccessibilityTrusted()
+        let buildInfo = SkydiveBuildInfo.current()
+        let repairManager = AccessibilityPermissionRepairManager()
+        let diagnostics = await repairManager.diagnose(
+            isTrusted: accessibilityTrusted,
+            runningAppBundlePath: buildInfo.runningAppBundlePath,
+            repoRootPath: buildInfo.repoRootPath
+        )
+
         print("=== Skydive Local Status ===")
         print("Memory Mode           : \(memoryMode.displayName) (peak ~\(breakdown.peakConcurrentMB) MB, idle ~\(breakdown.idleMB) MB, budget \(breakdown.hardBudgetMB) MB)")
         print("Memory Profile        : \(memProfile.rawValue) (est. ~\(totalEstMB) MB combined across all 5 modalities)")
         print("Flight Recorder Logs  : \(logDir.path)")
-        print("Accessibility Trusted : \(cursorInspector.isAccessibilityTrusted() ? "YES" : "NO (grant in System Settings > Privacy > Accessibility)")")
+        print("Accessibility Trusted : \(accessibilityTrusted ? "YES" : "NO (run `skydive repair-permissions` or grant in System Settings > Privacy > Accessibility)")")
+        if let sig = diagnostics.signature {
+            print("Code Signature        : \(sig.stability.displayName)")
+        }
+        if !diagnostics.duplicateAppBundlePaths.isEmpty {
+            print("Duplicate App Bundles : \(diagnostics.duplicateAppBundlePaths.joined(separator: ", "))")
+        }
         print("Antigravity Service   : \(agConfig.isServiceConfigured ? (agConfig.lsAddress ?? "configured") : "env not set (using ~/.gemini/antigravity-cli/brain fallback)")")
         print("Local LLM Backends    :")
         for status in llmStatuses {
@@ -3636,8 +3655,10 @@ struct SkydiveCLI {
                             selectedModel = nil
                         } else if raw == "llm" || raw == "qwen" || raw == "qwen3" || raw == DefaultModelID.qwen3Instruct1_7BQ4.rawValue {
                             selectedModel = .qwen3Instruct1_7BQ4
+                        } else if raw == "vad" || raw == "silero" || raw == "silero-vad" || raw == DefaultModelID.sileroVAD.rawValue {
+                            selectedModel = .sileroVAD
                         } else {
-                            fputs("Unknown model '\(raw)'. Expected: whisper-turbo | whisper-large | whisper | llm\n", stderr)
+                            fputs("Unknown model '\(raw)'. Expected: whisper-turbo | whisper-large | whisper | llm | silero-vad\n", stderr)
                             exit(1)
                         }
                     }
@@ -3671,7 +3692,79 @@ struct SkydiveCLI {
             }
 
         default:
-            fputs("Usage: skydive models <status|download [--default|--low-memory|--all|--model whisper-turbo|whisper-large|whisper|llm] [--force]>\n", stderr)
+            fputs("Usage: skydive models <status|download [--default|--low-memory|--all|--model whisper-turbo|whisper-large|whisper|llm|silero-vad] [--force]>\n", stderr)
+            exit(1)
+        }
+    }
+
+    private static func runPermissions(args: [String]) async {
+        let action = args.first?.lowercased() ?? "status"
+        let buildInfo = SkydiveBuildInfo.current()
+        let repairManager = AccessibilityPermissionRepairManager()
+        let trusted = AXCursorInspector().isAccessibilityTrusted()
+        let appBundlePath = buildInfo.runningAppBundlePath ?? {
+            let candidates = ["/Applications/Skydive.app", "\(NSHomeDirectory())/Applications/Skydive.app"]
+            return candidates.first { FileManager.default.fileExists(atPath: $0) }
+        }()
+        let diagnostics = await repairManager.diagnose(
+            isTrusted: trusted,
+            runningAppBundlePath: appBundlePath,
+            repoRootPath: buildInfo.repoRootPath
+        )
+
+        switch action {
+        case "status":
+            print("=== Skydive Permissions ===")
+            print("Bundle Identifier     : \(diagnostics.bundleIdentifier)")
+            print("Accessibility Trusted : \(diagnostics.isAccessibilityTrusted ? "YES" : "NO")")
+            if let appPath = diagnostics.runningAppBundlePath {
+                print("App Bundle Path       : \(appPath)")
+            }
+            if let sig = diagnostics.signature {
+                print("Code Signature        : \(sig.stability.displayName)")
+                if let req = sig.designatedRequirement {
+                    print("Designated Req        : \(req)")
+                }
+            } else {
+                print("Code Signature        : unavailable")
+            }
+            if !diagnostics.duplicateAppBundlePaths.isEmpty {
+                print("Duplicate App Bundles : \(diagnostics.duplicateAppBundlePaths.joined(separator: ", "))")
+            }
+            print("Recommended Action    : \(diagnostics.summaryHint)")
+
+        case "reset", "repair":
+            do {
+                let outcome = try await repairManager.repairAccessibilityPermission(
+                    diagnostics: diagnostics,
+                    resetTCC: true,
+                    currentPID: ProcessInfo.processInfo.processIdentifier,
+                    repoRootPath: buildInfo.repoRootPath,
+                    launchDetachedScript: true
+                )
+                switch outcome {
+                case .alreadyTrusted:
+                    print("Accessibility permission is already trusted.")
+                case .relaunchScheduledForResignAndReset(let targetAppPath):
+                    print("Scheduled persistent re-signing and Accessibility TCC reset for \(targetAppPath).")
+                    print("Skydive will relaunch shortly. Re-enable Skydive in System Settings > Privacy & Security > Accessibility when prompted.")
+                case .tccResetCompletedPromptReady(let bundleID):
+                    print("Reset Accessibility TCC entry for \(bundleID).")
+                    print("Open Skydive and toggle it ON in System Settings > Privacy & Security > Accessibility.")
+                case .blockedRequiresMoveToApplications(let detail):
+                    fputs("\(detail)\n", stderr)
+                    exit(1)
+                case .failed(let detail, let manualCmd):
+                    fputs("Repair failed: \(detail)\nManual recovery: \(manualCmd)\n", stderr)
+                    exit(1)
+                }
+            } catch {
+                fputs("Permission repair failed: \(error.localizedDescription)\n", stderr)
+                exit(1)
+            }
+
+        default:
+            fputs("Usage: skydive permissions <status|reset>\n", stderr)
             exit(1)
         }
     }
@@ -3685,6 +3778,8 @@ struct SkydiveCLI {
 
         SUBCOMMANDS:
           status                              Probe memory mode/profile, local LLMs, ANE STT, Accessibility & logs
+          permissions <status|reset>          Inspect code signature & reset stale Accessibility TCC entry
+          repair-permissions                  Alias for `skydive permissions reset`
           memory <status|low|full|verify>     Inspect/toggle 4 GB Low-Memory Mode or measure live peak footprint
           low-memory <status|on|off|verify>   Alias for `skydive memory`
           windows                             List open Terminal/IDE windows & active cursor target

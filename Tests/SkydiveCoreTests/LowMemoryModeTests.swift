@@ -417,36 +417,42 @@ final class LowMemoryModeTests: XCTestCase {
         let modelsDir = dir.appendingPathComponent("models", isDirectory: true)
         let turboDir = modelsDir.appendingPathComponent("whisper-large-v3-turbo-ane", isDirectory: true)
         let largeDir = modelsDir.appendingPathComponent("whisper-large-v3-ane", isDirectory: true)
+        let vadDir = modelsDir.appendingPathComponent("silero-vad-coreml", isDirectory: true)
         try createSyntheticWhisperV2Bundle(at: turboDir, descriptor: .whisperLargeV3TurboANE, includeSplitEncoder: true)
         try createSyntheticWhisperV2Bundle(at: largeDir, descriptor: .whisperLargeV3ANE, includeSplitEncoder: false)
+        for rel in DefaultModelDescriptor.sileroVAD.requiredRelativeFiles {
+            let fileURL = vadDir.appendingPathComponent(rel)
+            try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("vad".utf8).write(to: fileURL)
+        }
 
         let manager = SkydiveModelManager(environment: [
             "SKYDIVE_MODELS_DIR": modelsDir.path,
             "SKYDIVE_REPO_ROOT": dir.appendingPathComponent("no-repo").path,
         ])
 
-        // Case 1 (no LLM at all) needs ONLY Large-v3 + Turbo (already installed!)
+        // Case 1 (no LLM at all) needs Large-v3 + Turbo + Silero VAD (already installed!)
         let planNoLLM = LowMemoryAllocationPlan.resolve(
             for: .init(deliveryMode: .directCursorDictation, speechRefinementEnabled: false, windowContextLLMEnabled: false)
         )
         XCTAssertEqual(
             DefaultModelDescriptor.defaults(for: .lowMemory4GB, allocation: planNoLLM).map(\.id),
-            [.whisperLargeV3ANE, .whisperLargeV3TurboANE]
+            [.whisperLargeV3ANE, .whisperLargeV3TurboANE, .sileroVAD]
         )
         XCTAssertTrue(manager.areAllDefaultModelsInstalled(for: .lowMemory4GB, allocation: planNoLLM))
 
-        // Case 3 (LLM Cleanup ON, standalone Large-v3) needs Large-v3 + Qwen3 (Qwen3 missing!)
+        // Case 3 (LLM Cleanup ON, standalone Large-v3) needs Large-v3 + Qwen3 + Silero VAD (Qwen3 missing!)
         let planStandalone = LowMemoryAllocationPlan.resolve(
             for: .init(deliveryMode: .directCursorDictation, speechRefinementEnabled: true, windowContextLLMEnabled: false)
         )
         XCTAssertEqual(
             DefaultModelDescriptor.defaults(for: .lowMemory4GB, allocation: planStandalone).map(\.id),
-            [.whisperLargeV3ANE, .qwen3Instruct1_7BQ4]
+            [.whisperLargeV3ANE, .qwen3Instruct1_7BQ4, .sileroVAD]
         )
         XCTAssertFalse(manager.areAllDefaultModelsInstalled(for: .lowMemory4GB, allocation: planStandalone))
 
-        // Default low-memory download includes all 3 so best model is always available
-        XCTAssertEqual(DefaultModelDescriptor.defaults(for: .lowMemory4GB).count, 3)
+        // Default low-memory download includes all 4 so best model + neural VAD are always available
+        XCTAssertEqual(DefaultModelDescriptor.defaults(for: .lowMemory4GB).count, 4)
     }
 
     // MARK: - 7. Orchestrator Toggles, Non-Overlap Guard & Backend Teardown

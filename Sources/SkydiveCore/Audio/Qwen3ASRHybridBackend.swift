@@ -888,7 +888,7 @@ public actor Qwen3ASRHybridBackend: OfflineCapableSpeechInputBackend {
     private var activeCaptureMode: SpeechCaptureMode = .continuousVAD
     private var activeEventHandler: (@Sendable (SpeechInputEvent) -> Void)?
     private var sessionEpoch: UInt64 = 0
-    private var vad = HysteresisVAD.makeContinuousDictationVAD(maxUtteranceSeconds: 18.0)
+    private var vad = HysteresisVAD.makeLiveDictationVAD(maxUtteranceSeconds: 18.0)
     private var manualRecorder = ManualUtteranceRecorder(silencePeakFloor: 0.0015, maxDurationSeconds: 60.0)
     private var lastSpeechActive = false
 
@@ -1084,6 +1084,10 @@ public actor Qwen3ASRHybridBackend: OfflineCapableSpeechInputBackend {
             manualRecorderEmpty: manualRecorder.isEmpty,
             hasCapturedWAV: captureBuffer.latestCapturedWAVData() != nil
         )
+    }
+
+    internal func debugUseEnergyVAD() {
+        vad = HysteresisVAD.makeContinuousDictationVAD(maxUtteranceSeconds: 18.0)
     }
 
     internal func debugIngestSyntheticAudio(
@@ -1486,15 +1490,23 @@ public actor Qwen3ASRHybridBackend: OfflineCapableSpeechInputBackend {
                     lastSpeechActive = false
                     handler(.vadSpeechDetected(false))
                 }
-                let speechGate = vad.sustainedSpeechGateThresholds
-                guard AudioSignalProcessor.hasSustainedSpeech(
-                    completed,
-                    sampleRate: sampleRate,
-                    minActiveSeconds: 0.10,
-                    frameRMSFloor: speechGate.frameRMSFloor,
-                    minPeak: speechGate.minPeak
-                ) else {
-                    vad.observeNonSpeechSegment(samples: completed, sampleRate: sampleRate)
+                let passesGate: Bool
+                if vad.usesNeuralVAD {
+                    passesGate = AudioSignalProcessor.hasAudiblePeak(completed, minPeak: 0.001)
+                } else {
+                    let speechGate = vad.sustainedSpeechGateThresholds
+                    passesGate = AudioSignalProcessor.hasSustainedSpeech(
+                        completed,
+                        sampleRate: sampleRate,
+                        minActiveSeconds: 0.10,
+                        frameRMSFloor: speechGate.frameRMSFloor,
+                        minPeak: speechGate.minPeak
+                    )
+                }
+                guard passesGate else {
+                    if !vad.usesNeuralVAD {
+                        vad.observeNonSpeechSegment(samples: completed, sampleRate: sampleRate)
+                    }
                     continue
                 }
                 // Clear live ring buffer once a VAD segment is queued so stopListening() never double-transcribes it.

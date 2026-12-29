@@ -653,6 +653,7 @@ final class WhisperCoreMLANEBackendTests: XCTestCase {
         let emptyClip = [Float](repeating: 0.003, count: 16_000)  // 1.0s (empty)
         let valid2 = [Float](repeating: 0.025, count: 24_000)     // 1.5s
 
+        await backend.debugUseEnergyVAD()
         await backend.debugProcessPendingUtterance(samples: valid1, handler: handler)
         let afterValid1 = await backend.lastCapturedWAVData()
         XCTAssertEqual(afterValid1?.count, 96_044)
@@ -1453,6 +1454,49 @@ final class WhisperCoreMLANEBackendTests: XCTestCase {
         XCTAssertTrue(truncated.text.hasSuffix("."), "Truncated prompt must end cleanly with period: '\(truncated.text)'")
         XCTAssertLessThanOrEqual(truncated.tokenIDs.count, 24)
         XCTAssertTrue(truncated.text.contains("Whisper Large V3."))
+    }
+
+    func testIsTrailingAudioPureSilenceFrameWiseAndBoundaryEdgeCases() {
+        let rate = 16_000.0
+        let preSamples = 1_600
+
+        // 1. Boundary conditions
+        XCTAssertFalse(WhisperSpeculativeVerifier.isTrailingAudioPureSilence(fullSamples: [], preEncodedSampleCount: 0, maxTrailingRMS: 0.01))
+        XCTAssertFalse(WhisperSpeculativeVerifier.isTrailingAudioPureSilence(fullSamples: [Float](repeating: 0, count: 100), preEncodedSampleCount: 0, maxTrailingRMS: 0.01))
+        XCTAssertFalse(WhisperSpeculativeVerifier.isTrailingAudioPureSilence(fullSamples: [Float](repeating: 0, count: 100), preEncodedSampleCount: 101, maxTrailingRMS: 0.01))
+        XCTAssertTrue(WhisperSpeculativeVerifier.isTrailingAudioPureSilence(fullSamples: [Float](repeating: 0.1, count: 100), preEncodedSampleCount: 100, maxTrailingRMS: 0.0))
+
+        // 2. Pure silence tail returns true
+        let pureSilence = [Float](repeating: 0.05, count: preSamples) + [Float](repeating: 0.001, count: Int(rate * 0.6))
+        XCTAssertTrue(WhisperSpeculativeVerifier.isTrailingAudioPureSilence(
+            fullSamples: pureSilence,
+            preEncodedSampleCount: preSamples,
+            maxTrailingRMS: 0.005,
+            sampleRate: rate
+        ))
+
+        // 3. Negative threshold rejects any non-zero tail
+        XCTAssertFalse(WhisperSpeculativeVerifier.isTrailingAudioPureSilence(
+            fullSamples: pureSilence,
+            preEncodedSampleCount: preSamples,
+            maxTrailingRMS: -0.01,
+            sampleRate: rate
+        ))
+
+        // 4. CRITICAL DEFECT #2 REGRESSION: short 60 ms speech burst diluted inside 540 ms silence.
+        // Whole-tail mean RMS is ~0.0047 (< 0.006), BUT the 60 ms burst frames have RMS 0.015 (> 0.006).
+        // Frame-wise check MUST return false so speculative pre-encode never drops late trailing words.
+        var dilutedTail = [Float](repeating: 0.0005, count: Int(rate * 0.54))
+        dilutedTail.append(contentsOf: [Float](repeating: 0.015, count: Int(rate * 0.06)))
+        let combined = [Float](repeating: 0.05, count: preSamples) + dilutedTail
+        let wholeTailRMS = HysteresisVAD.computeRMS(dilutedTail)
+        XCTAssertLessThan(wholeTailRMS, 0.006, "Precondition: whole-tail mean RMS must fall below threshold")
+        XCTAssertFalse(WhisperSpeculativeVerifier.isTrailingAudioPureSilence(
+            fullSamples: combined,
+            preEncodedSampleCount: preSamples,
+            maxTrailingRMS: 0.006,
+            sampleRate: rate
+        ), "Frame-wise tail check must reject a late 60 ms word diluted inside longer silence")
     }
 }
 

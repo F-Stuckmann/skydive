@@ -414,27 +414,42 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
             missingFiles: []
         )
 
+        let missingVAD = ModelArtifactStatus(
+            descriptor: .sileroVAD,
+            isInstalled: false,
+            installedDirectoryPath: nil,
+            resolvedSource: .missing,
+            missingFiles: ["silero_vad.mlmodelc/model.mil"]
+        )
+        let installedVAD = ModelArtifactStatus(
+            descriptor: .sileroVAD,
+            isInstalled: true,
+            installedDirectoryPath: "/models/silero-vad-coreml",
+            resolvedSource: .userModelsStore,
+            missingFiles: []
+        )
+
         // All missing, not suppressed
-        XCTAssertTrue(StartupModelPromptPolicy.shouldPresentPrompt(statuses: [missingWhisper, missingLarge, missingLLM], userSuppressed: false))
+        XCTAssertTrue(StartupModelPromptPolicy.shouldPresentPrompt(statuses: [missingWhisper, missingLarge, missingLLM, missingVAD], userSuppressed: false))
         XCTAssertEqual(
-            StartupModelPromptPolicy.defaultSelectedModelIDs(from: [missingWhisper, missingLarge, missingLLM]),
-            [.whisperLargeV3TurboANE, .whisperLargeV3ANE, .qwen3Instruct1_7BQ4]
+            StartupModelPromptPolicy.defaultSelectedModelIDs(from: [missingWhisper, missingLarge, missingLLM, missingVAD]),
+            [.whisperLargeV3TurboANE, .whisperLargeV3ANE, .qwen3Instruct1_7BQ4, .sileroVAD]
         )
         XCTAssertEqual(
-            StartupModelPromptPolicy.estimatedDownloadMB(for: [.whisperLargeV3TurboANE, .whisperLargeV3ANE, .qwen3Instruct1_7BQ4, .whisperLargeV3TurboANE]),
-            1550 + 2950 + 950
+            StartupModelPromptPolicy.estimatedDownloadMB(for: [.whisperLargeV3TurboANE, .whisperLargeV3ANE, .qwen3Instruct1_7BQ4, .sileroVAD, .whisperLargeV3TurboANE]),
+            1550 + 2950 + 950 + 1
         )
 
         // Partially missing
-        XCTAssertTrue(StartupModelPromptPolicy.shouldPresentPrompt(statuses: [installedWhisper, installedLarge, missingLLM], userSuppressed: false))
+        XCTAssertTrue(StartupModelPromptPolicy.shouldPresentPrompt(statuses: [installedWhisper, installedLarge, missingLLM, installedVAD], userSuppressed: false))
         XCTAssertEqual(
-            StartupModelPromptPolicy.defaultSelectedModelIDs(from: [installedWhisper, installedLarge, missingLLM]),
+            StartupModelPromptPolicy.defaultSelectedModelIDs(from: [installedWhisper, installedLarge, missingLLM, installedVAD]),
             [.qwen3Instruct1_7BQ4]
         )
 
         // All installed
-        XCTAssertFalse(StartupModelPromptPolicy.shouldPresentPrompt(statuses: [installedWhisper, installedLarge, installedLLM], userSuppressed: false))
-        XCTAssertEqual(StartupModelPromptPolicy.defaultSelectedModelIDs(from: [installedWhisper, installedLarge, installedLLM]), [])
+        XCTAssertFalse(StartupModelPromptPolicy.shouldPresentPrompt(statuses: [installedWhisper, installedLarge, installedLLM, installedVAD], userSuppressed: false))
+        XCTAssertEqual(StartupModelPromptPolicy.defaultSelectedModelIDs(from: [installedWhisper, installedLarge, installedLLM, installedVAD]), [])
 
         // Suppressed or empty
         XCTAssertFalse(StartupModelPromptPolicy.shouldPresentPrompt(statuses: [missingWhisper, missingLarge, missingLLM], userSuppressed: true))
@@ -1074,6 +1089,11 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
         XCTAssertTrue(script.contains("PARENT_PID=4242"))
         XCTAssertTrue(script.contains("updater.log"))
         XCTAssertTrue(script.contains("grep -Eq 'Signature=adhoc|TeamIdentifier=not set'"))
+        XCTAssertTrue(script.contains("OLD_DESIGNATED_REQ="))
+        XCTAssertTrue(script.contains("NEW_DESIGNATED_REQ="))
+        XCTAssertTrue(script.contains("codesign --verify --deep --strict \"$STAGED_APP\""))
+        XCTAssertTrue(script.contains("\"$OLD_DESIGNATED_REQ\" != \"$NEW_DESIGNATED_REQ\""))
+        XCTAssertTrue(script.contains("/usr/bin/tccutil reset Accessibility \"$BUNDLE_ID\""))
         XCTAssertTrue(script.contains("BACKUP_APP="))
         XCTAssertTrue(script.contains("CLEANUP_DIR='/tmp/skydive-update-abc123'"))
         XCTAssertTrue(script.contains("launchctl kickstart"))
@@ -1180,6 +1200,110 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
         fileData.append(headerJSON)
         fileData.append(dataBlob)
         try fileData.write(to: url)
+    }
+
+    func testSileroVADDownloadVerifiesSHA256RejectsTraversalAndSkipsWhenInstalled() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let modelsDir = dir.appendingPathComponent("models", isDirectory: true)
+        let env = [
+            "SKYDIVE_MODELS_DIR": modelsDir.path,
+            "SKYDIVE_REPO_ROOT": dir.appendingPathComponent("no-repo").path,
+            "SKYDIVE_SILERO_VAD_HF_REPO": "example/silero-vad-coreml",
+        ]
+
+        let milData = Data("mil-content".utf8)
+        let weightsData = Data([0x01, 0x02, 0x03, 0x04])
+        let coremlData = Data("coreml".utf8)
+        let metaData = Data("{}".utf8)
+        let weightsSHA = SHA256.hash(data: weightsData).map { String(format: "%02x", $0) }.joined()
+
+        let treeJSON = """
+        [
+          {"type":"file","path":"silero_vad.mlmodelc/model.mil","size":\(milData.count)},
+          {"type":"file","path":"silero_vad.mlmodelc/weights/weight.bin","size":\(weightsData.count),"lfs":{"oid":"\(weightsSHA)"}},
+          {"type":"file","path":"silero_vad.mlmodelc/coremldata.bin","size":\(coremlData.count)},
+          {"type":"file","path":"silero_vad.mlmodelc/metadata.json","size":\(metaData.count)}
+        ]
+        """
+        let transport = MockModelDownloadTransport(
+            jsonResponses: ["silero-vad-coreml/tree/main/silero_vad.mlmodelc": (Data(treeJSON.utf8), 200)],
+            fileResponses: [
+                "silero_vad.mlmodelc/model.mil": milData,
+                "silero_vad.mlmodelc/weights/weight.bin": weightsData,
+                "silero_vad.mlmodelc/coremldata.bin": coremlData,
+                "silero_vad.mlmodelc/metadata.json": metaData,
+                "resolve/main/config.json": Data("{}".utf8),
+            ]
+        )
+        let manager = SkydiveModelManager(transport: transport, environment: env)
+
+        // 1. Fresh download installs cleanly and sets userModelsStore source
+        let installed = try await manager.downloadModel(.sileroVAD, force: false)
+        XCTAssertTrue(installed.isInstalled)
+        XCTAssertEqual(installed.resolvedSource, .userModelsStore)
+        XCTAssertTrue(installed.missingFiles.isEmpty)
+        let countAfterFirst = transport.downloadCallCount
+        XCTAssertEqual(countAfterFirst, 5) // 4 bundle files + config.json
+
+        // 2. Idempotent skip when already installed and force=false
+        let skipped = try await manager.downloadModel(.sileroVAD, force: false)
+        XCTAssertTrue(skipped.isInstalled)
+        XCTAssertEqual(transport.downloadCallCount, countAfterFirst)
+
+        // 3. SHA-256 mismatch aborts cleanly without replacing existing install or leaking staging dirs
+        let badModelsDir = dir.appendingPathComponent("bad-models", isDirectory: true)
+        let badEnv = [
+            "SKYDIVE_MODELS_DIR": badModelsDir.path,
+            "SKYDIVE_REPO_ROOT": dir.appendingPathComponent("no-repo").path,
+            "SKYDIVE_SILERO_VAD_HF_REPO": "example/silero-vad-coreml",
+        ]
+        let badTreeJSON = """
+        [
+          {"type":"file","path":"silero_vad.mlmodelc/weights/weight.bin","size":4,"lfs":{"oid":"\(String(repeating: "0", count: 64))"}}
+        ]
+        """
+        let badManager = SkydiveModelManager(
+            transport: MockModelDownloadTransport(
+                jsonResponses: ["silero-vad-coreml/tree/main/silero_vad.mlmodelc": (Data(badTreeJSON.utf8), 200)],
+                fileResponses: ["silero_vad.mlmodelc/weights/weight.bin": weightsData]
+            ),
+            environment: badEnv
+        )
+        do {
+            _ = try await badManager.downloadModel(.sileroVAD, force: true)
+            XCTFail("Expected checksumMismatch error")
+        } catch let err as ModelDownloadError {
+            guard case .checksumMismatch = err else {
+                return XCTFail("Expected checksumMismatch, got \(err)")
+            }
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: badModelsDir.appendingPathComponent("silero-vad-coreml").path))
+        let badLeftovers = (try? FileManager.default.contentsOfDirectory(atPath: badModelsDir.path)) ?? []
+        XCTAssertTrue(badLeftovers.filter { $0.hasPrefix(".staging-") }.isEmpty)
+
+        // 4. Path traversal inside manifest is rejected
+        let traversalTreeJSON = """
+        [
+          {"type":"file","path":"silero_vad.mlmodelc/../../evil.bin","size":4}
+        ]
+        """
+        let traversalManager = SkydiveModelManager(
+            transport: MockModelDownloadTransport(
+                jsonResponses: ["silero-vad-coreml/tree/main/silero_vad.mlmodelc": (Data(traversalTreeJSON.utf8), 200)],
+                fileResponses: [:]
+            ),
+            environment: badEnv
+        )
+        do {
+            _ = try await traversalManager.downloadModel(.sileroVAD, force: true)
+            XCTFail("Expected unsafeRelativePath error")
+        } catch let err as ModelDownloadError {
+            guard case .unsafeRelativePath = err else {
+                return XCTFail("Expected unsafeRelativePath, got \(err)")
+            }
+        }
     }
 }
 

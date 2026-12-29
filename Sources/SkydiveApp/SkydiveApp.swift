@@ -18,6 +18,8 @@ struct SkydiveMacApp: App {
                 },
                 onPromptAccessibility: { appDelegate.promptAccessibilityPermission() },
                 onOpenAccessibilitySettings: { appDelegate.openPrivacySettings(anchor: "Privacy_Accessibility") },
+                onRepairAccessibility: { appDelegate.repairAccessibilityPermission() },
+                onRefreshAccessibilityDiagnostics: { appDelegate.refreshAccessibilityDiagnostics() },
                 onRequestMicrophone: { appDelegate.requestMicrophonePermission() },
                 onOpenMicrophoneSettings: { appDelegate.openPrivacySettings(anchor: "Privacy_Microphone") },
                 onStartHotkeyRecording: { target in
@@ -117,6 +119,7 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
     private var wakeObserver: NSObjectProtocol?
     private let updateManager = SkydiveUpdateManager()
     private let modelManager = SkydiveModelManager()
+    private let accessibilityRepairManager = AccessibilityPermissionRepairManager()
     private var activeUpdateTask: Task<Void, Never>?
     private var activeModelDownloadTask: Task<Void, Never>?
 
@@ -217,14 +220,31 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         viewModel.refresh()
+        refreshAccessibilityDiagnostics()
+        if viewModel.accessibilityTrusted {
+            let bundlePath = updateManager.buildInfo.runningAppBundlePath
+            Task { [weak self] in
+                await self?.accessibilityRepairManager.recordTrustedSignatureIfNeeded(appBundlePath: bundlePath)
+            }
+        } else if accessibilityRepairManager.consumePendingPostRepairPromptFlag() {
+            promptAccessibilityPermission()
+            openPrivacySettings(anchor: "Privacy_Accessibility")
+            viewModel.accessibilityRepairFeedback =
+                "Signature repaired & stale entry cleared — toggle Skydive ON in System Settings."
+        }
         let activeMemoryMode: SkydiveMemoryBudgetMode = viewModel.state.lowMemoryModeEnabled
             ? .lowMemory4GB
             : .fullPerformance
         viewModel.modelStatuses = modelManager.statusSnapshot(for: activeMemoryMode)
+        let missingRequired = viewModel.modelStatuses.filter { !$0.isInstalled }
         let suppressModelPrompt = UserDefaults.standard.bool(
             forKey: StartupModelPromptPolicy.suppressPromptDefaultsKey
         )
-        if StartupModelPromptPolicy.shouldPresentPrompt(
+        if missingRequired.count == 1, missingRequired[0].id == .sileroVAD {
+            // Silently fetch the lightweight (~640 KB) Silero VAD upgrade in the background
+            // for existing users who already have Whisper / Qwen3 installed.
+            downloadModels([.sileroVAD], force: false)
+        } else if StartupModelPromptPolicy.shouldPresentPrompt(
             statuses: viewModel.modelStatuses,
             userSuppressed: suppressModelPrompt,
             memoryMode: activeMemoryMode
@@ -505,9 +525,105 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func promptAccessibilityPermission() {
+        viewModel.hasPromptedAccessibilityInSession = true
         let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(options)
         syncPermissionAndTapState()
+    }
+
+    func refreshAccessibilityDiagnostics() {
+        let trusted = AXCursorInspector().isAccessibilityTrusted()
+        let bundlePath = updateManager.buildInfo.runningAppBundlePath
+        let repoRoot = updateManager.buildInfo.repoRootPath
+        Task { [weak self] in
+            guard let self else { return }
+            let diagnostics = await self.accessibilityRepairManager.diagnose(
+                isTrusted: trusted,
+                runningAppBundlePath: bundlePath,
+                repoRootPath: repoRoot
+            )
+            await MainActor.run {
+                self.viewModel.accessibilityDiagnostics = diagnostics
+            }
+        }
+    }
+
+    func repairAccessibilityPermission() {
+        guard !viewModel.isRepairingAccessibility else { return }
+        viewModel.isRepairingAccessibility = true
+        viewModel.accessibilityRepairFeedback = nil
+
+        let trusted = AXCursorInspector().isAccessibilityTrusted()
+        let bundlePath = updateManager.buildInfo.runningAppBundlePath
+        let repoRoot = updateManager.buildInfo.repoRootPath
+        let currentPID = ProcessInfo.processInfo.processIdentifier
+
+        Task { [weak self] in
+            guard let self else { return }
+            let diagnostics = await self.accessibilityRepairManager.diagnose(
+                isTrusted: trusted,
+                runningAppBundlePath: bundlePath,
+                repoRootPath: repoRoot
+            )
+            await MainActor.run {
+                self.viewModel.accessibilityDiagnostics = diagnostics
+            }
+
+            do {
+                let outcome = try await self.accessibilityRepairManager.repairAccessibilityPermission(
+                    diagnostics: diagnostics,
+                    resetTCC: true,
+                    currentPID: currentPID,
+                    repoRootPath: repoRoot,
+                    launchDetachedScript: true
+                )
+                switch outcome {
+                case .alreadyTrusted:
+                    await MainActor.run {
+                        self.viewModel.isRepairingAccessibility = false
+                        self.viewModel.accessibilityRepairFeedback = nil
+                        self.syncPermissionAndTapState()
+                    }
+                case .relaunchScheduledForResignAndReset:
+                    await MainActor.run {
+                        self.viewModel.accessibilityRepairFeedback =
+                            "Applying persistent signature & resetting Accessibility — restarting Skydive..."
+                        SkydiveRuntimeLogger.shared.info(
+                            "permissions",
+                            "resign and TCC reset scheduled; terminating for relaunch"
+                        )
+                        NSApplication.shared.terminate(nil)
+                    }
+                case .tccResetCompletedPromptReady:
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                    await MainActor.run {
+                        self.viewModel.isRepairingAccessibility = false
+                        self.viewModel.accessibilityRepairFeedback =
+                            "Cleared stale Accessibility entry — toggle Skydive ON in System Settings."
+                        self.promptAccessibilityPermission()
+                        self.openPrivacySettings(anchor: "Privacy_Accessibility")
+                        self.refreshAccessibilityDiagnostics()
+                    }
+                case .blockedRequiresMoveToApplications(let detail):
+                    await MainActor.run {
+                        self.viewModel.isRepairingAccessibility = false
+                        self.viewModel.accessibilityRepairFeedback = detail
+                    }
+                case .failed(let detail, let manualCmd):
+                    await MainActor.run {
+                        self.viewModel.isRepairingAccessibility = false
+                        self.viewModel.accessibilityRepairFeedback =
+                            "\(detail) — remove Skydive with '−' in System Settings or run: \(manualCmd)"
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    self.viewModel.isRepairingAccessibility = false
+                    self.viewModel.accessibilityRepairFeedback =
+                        "\(error.localizedDescription) — remove Skydive with '−' in System Settings or run: tccutil reset Accessibility \(self.accessibilityRepairManager.bundleIdentifier)"
+                }
+            }
+        }
     }
 
     func requestMicrophonePermission() {
@@ -656,8 +772,18 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
 
     private func syncPermissionAndTapState() {
         let trusted = AXCursorInspector().isAccessibilityTrusted()
-        if viewModel.accessibilityTrusted != trusted {
+        let trustChanged = (viewModel.accessibilityTrusted != trusted)
+        if trustChanged {
             viewModel.accessibilityTrusted = trusted
+            if trusted {
+                viewModel.accessibilityRepairFeedback = nil
+                viewModel.hasPromptedAccessibilityInSession = false
+                let bundlePath = updateManager.buildInfo.runningAppBundlePath
+                Task { [weak self] in
+                    await self?.accessibilityRepairManager.recordTrustedSignatureIfNeeded(appBundlePath: bundlePath)
+                }
+            }
+            refreshAccessibilityDiagnostics()
         }
         let micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
         let micJustAuthorized = (viewModel.microphoneStatus != .authorized && micStatus == .authorized)

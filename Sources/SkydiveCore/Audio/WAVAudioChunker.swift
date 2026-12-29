@@ -35,6 +35,11 @@ public struct HysteresisVAD: Sendable {
     public let adaptiveNoiseFloor: Bool
     public let maxAdaptiveOnsetThreshold: Float
     public let maxAdaptiveReleaseThreshold: Float
+    public let neuralScorer: (any SpeechProbabilityScorer)?
+    public let neuralOnsetThreshold: Float
+    public let neuralReleaseThreshold: Float
+
+    public var usesNeuralVAD: Bool { neuralScorer != nil }
 
     private var consecutiveOnsetFrames: Int = 0
     private var onsetAccumulatedSeconds: Double = 0
@@ -53,7 +58,15 @@ public struct HysteresisVAD: Sendable {
     private var consecutiveSubOnsetResumeFrames: Int = 0
     private var recentFrameRMS: [Float] = []
     private var recentFrameCrestFactors: [Float] = []
+    private var recentFrameSpectralShapes: [[Float]] = []
+    private var recentFrameSpectralFlatness: [Float] = []
     private var preEncodeEmittedForCurrentSilence: Bool = false
+    private var hasActivePreEncodeSnapshot: Bool = false
+    private var maxTrailingSpeechProbSincePreEncode: Float = 0
+    private var preEncodeNoiseFloorCeiling: Float = 0.004
+    public private(set) var lastPreEncodeMaxTrailingRMS: Float = 0.004
+    public private(set) var lastUtteranceTrailingSafeForPreEncode: Bool = true
+    public private(set) var lastSpeechProbability: Float = 0
     public private(set) var lastCompletionReason: CompletionReason = .none
 
     public init(
@@ -67,7 +80,10 @@ public struct HysteresisVAD: Sendable {
         preRollSeconds: Double? = nil,
         adaptiveNoiseFloor: Bool = false,
         maxAdaptiveOnsetThreshold: Float = 0.025,
-        maxAdaptiveReleaseThreshold: Float = 0.015
+        maxAdaptiveReleaseThreshold: Float = 0.015,
+        neuralScorer: (any SpeechProbabilityScorer)? = nil,
+        neuralOnsetThreshold: Float = 0.50,
+        neuralReleaseThreshold: Float = 0.35
     ) {
         self.onsetThreshold = max(0, onsetThreshold)
         self.releaseThreshold = max(0, min(releaseThreshold, onsetThreshold))
@@ -80,6 +96,9 @@ public struct HysteresisVAD: Sendable {
         self.adaptiveNoiseFloor = adaptiveNoiseFloor
         self.maxAdaptiveOnsetThreshold = max(self.onsetThreshold, maxAdaptiveOnsetThreshold)
         self.maxAdaptiveReleaseThreshold = max(self.releaseThreshold, maxAdaptiveReleaseThreshold)
+        self.neuralScorer = neuralScorer
+        self.neuralOnsetThreshold = max(0.05, min(0.99, neuralOnsetThreshold))
+        self.neuralReleaseThreshold = max(0.01, min(self.neuralOnsetThreshold, neuralReleaseThreshold))
     }
 
     public var isCurrentlySpeaking: Bool { isSpeaking }
@@ -164,6 +183,39 @@ public struct HysteresisVAD: Sendable {
         )
     }
 
+    /// Canonical live dictation VAD factory shared by all STT backends.
+    /// Prefers Silero Neural VAD v6.2 (CPU-only, 0% ANE/GPU) when available and not disabled via
+    /// `SKYDIVE_VAD_MODE=energy`; otherwise falls back cleanly to the spectrally-hardened energy VAD.
+    public static func makeLiveDictationVAD(
+        maxUtteranceSeconds: Double = 28.0,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        bundle: Bundle = .main,
+        neuralScorer: (any SpeechProbabilityScorer)? = nil
+    ) -> HysteresisVAD {
+        let resolvedScorer = neuralScorer
+            ?? SileroCoreMLSpeechScorer.loadDefault(environment: environment, bundle: bundle)
+        guard let scorer = resolvedScorer else {
+            return makeContinuousDictationVAD(maxUtteranceSeconds: maxUtteranceSeconds)
+        }
+        let chunkDuration = Double(max(1, scorer.chunkSampleCount)) / SileroCoreMLSpeechScorer.expectedSampleRate
+        return HysteresisVAD(
+            onsetThreshold: 0.0035,
+            releaseThreshold: 0.0018,
+            onsetFramesRequired: 2,
+            hangoverSeconds: 0.75,
+            maxUtteranceSeconds: maxUtteranceSeconds,
+            analysisFrameSeconds: chunkDuration,
+            onsetDurationSeconds: chunkDuration * 2.0,
+            preRollSeconds: 0.40,
+            adaptiveNoiseFloor: false,
+            maxAdaptiveOnsetThreshold: 0.35,
+            maxAdaptiveReleaseThreshold: 0.25,
+            neuralScorer: scorer,
+            neuralOnsetThreshold: 0.50,
+            neuralReleaseThreshold: 0.35
+        )
+    }
+
     public var currentSilenceDuration: Double {
         silenceDuration
     }
@@ -241,11 +293,109 @@ public struct HysteresisVAD: Sendable {
     private mutating func processSingleUnit(monoSamples: [Float], sampleRate: Double) -> VADAction {
         let frameDuration = Double(monoSamples.count) / sampleRate
         let rms = Self.computeRMS(monoSamples)
-        let effOnset = currentEffectiveOnsetThreshold
         let useTimePreRoll = (preRollSeconds != nil)
         let maxPreRollFrames = max(2, onsetFramesRequired + 2)
         let maxPreRollSampleCount = preRollSeconds.map { max(0, Int(($0 * sampleRate).rounded())) } ?? 0
         let maxOnsetCarrySamples = onsetDurationSeconds.map { max(0, Int(($0 * sampleRate).rounded())) } ?? 0
+
+        if let scorer = neuralScorer {
+            let chunk16k = SileroCoreMLSpeechScorer.resampleTo16kHz(monoSamples, from: sampleRate)
+            let prob = scorer.predictSpeechProbability(chunk16k: chunk16k)
+            lastSpeechProbability = prob
+
+            if !isSpeaking {
+                if prob >= neuralOnsetThreshold {
+                    consecutiveOnsetFrames += 1
+                    onsetAccumulatedSeconds += frameDuration
+                    let triggered: Bool
+                    if let requiredDuration = onsetDurationSeconds {
+                        triggered = (onsetAccumulatedSeconds + 1e-6) >= requiredDuration
+                    } else {
+                        triggered = consecutiveOnsetFrames >= onsetFramesRequired
+                    }
+                    if triggered {
+                        isSpeaking = true
+                        silenceDuration = 0
+                        activeSpeechPeakRMS = rms
+                        utterancePeakRMS = rms
+                        hasActivePreEncodeSnapshot = false
+                        maxTrailingSpeechProbSincePreEncode = 0
+                        preEncodeEmittedForCurrentSilence = false
+                        speechBuffer.removeAll(keepingCapacity: true)
+                        if useTimePreRoll {
+                            speechBuffer.append(contentsOf: preRollSamples)
+                            preRollSamples.removeAll(keepingCapacity: true)
+                        } else {
+                            for frame in preRollFrames {
+                                speechBuffer.append(contentsOf: frame)
+                            }
+                            preRollFrames.removeAll(keepingCapacity: true)
+                        }
+                        speechBuffer.append(contentsOf: monoSamples)
+                        accumulatedDuration = Double(speechBuffer.count) / sampleRate
+                        activeSpeechDuration = frameDuration
+                        return .speechStarted
+                    } else {
+                        appendPreRoll(
+                            monoSamples: monoSamples,
+                            useTimePreRoll: useTimePreRoll,
+                            maxPreRollSampleCount: maxPreRollSampleCount + maxOnsetCarrySamples + monoSamples.count,
+                            maxPreRollFrames: maxPreRollFrames
+                        )
+                        return .none
+                    }
+                } else {
+                    consecutiveOnsetFrames = 0
+                    onsetAccumulatedSeconds = 0
+                    if rms.isFinite {
+                        let clamped = min(rms, maxAdaptiveNoiseFloor)
+                        let alpha: Float = noiseFloorWarmupFrames < 15 ? 0.25 : 0.05
+                        estimatedNoiseFloor = estimatedNoiseFloor * (1.0 - alpha) + clamped * alpha
+                        noiseFloorWarmupFrames += 1
+                    }
+                    appendPreRoll(
+                        monoSamples: monoSamples,
+                        useTimePreRoll: useTimePreRoll,
+                        maxPreRollSampleCount: maxPreRollSampleCount,
+                        maxPreRollFrames: maxPreRollFrames
+                    )
+                    return .none
+                }
+            }
+
+            // Currently in active neural-confirmed speech (zero Path A/B ratcheting).
+            speechBuffer.append(contentsOf: monoSamples)
+            accumulatedDuration += frameDuration
+            activeSpeechDuration += frameDuration
+            activeSpeechPeakRMS = max(rms, activeSpeechPeakRMS * 0.985)
+            utterancePeakRMS = max(utterancePeakRMS, rms)
+
+            if hasActivePreEncodeSnapshot {
+                maxTrailingSpeechProbSincePreEncode = max(maxTrailingSpeechProbSincePreEncode, prob)
+            }
+
+            if prob >= neuralReleaseThreshold {
+                silenceDuration = 0
+                preEncodeEmittedForCurrentSilence = false
+                hasActivePreEncodeSnapshot = false
+                maxTrailingSpeechProbSincePreEncode = 0
+            } else {
+                silenceDuration += frameDuration
+            }
+
+            if silenceDuration >= hangoverSeconds || accumulatedDuration >= maxUtteranceSeconds {
+                lastCompletionReason = (silenceDuration >= hangoverSeconds) ? .hangover : .maxDuration
+                lastUtteranceTrailingSafeForPreEncode = !hasActivePreEncodeSnapshot
+                    || maxTrailingSpeechProbSincePreEncode < neuralReleaseThreshold
+                let completed = speechBuffer
+                resetSpeechSegmentOnly()
+                return .utteranceComplete(completed)
+            }
+
+            return .speechContinuing
+        }
+
+        let effOnset = currentEffectiveOnsetThreshold
 
         if adaptiveNoiseFloor {
             var framePeak: Float = 0
@@ -255,12 +405,21 @@ public struct HysteresisVAD: Sendable {
             }
             recentFrameRMS.append(min(rms, 1.0))
             recentFrameCrestFactors.append(rms > 1e-6 ? (framePeak / rms) : 1.0)
+            let spectral = Self.computeSpectralSummary(monoSamples: monoSamples, sampleRate: sampleRate)
+            recentFrameSpectralShapes.append(spectral.shape)
+            recentFrameSpectralFlatness.append(spectral.flatness)
             let windowCapacity = max(25, Int((2.5 / max(frameDuration, 0.01)).rounded()))
             if recentFrameRMS.count > windowCapacity {
                 recentFrameRMS.removeFirst(recentFrameRMS.count - windowCapacity)
             }
             if recentFrameCrestFactors.count > windowCapacity {
                 recentFrameCrestFactors.removeFirst(recentFrameCrestFactors.count - windowCapacity)
+            }
+            if recentFrameSpectralShapes.count > windowCapacity {
+                recentFrameSpectralShapes.removeFirst(recentFrameSpectralShapes.count - windowCapacity)
+            }
+            if recentFrameSpectralFlatness.count > windowCapacity {
+                recentFrameSpectralFlatness.removeFirst(recentFrameSpectralFlatness.count - windowCapacity)
             }
         }
 
@@ -354,7 +513,7 @@ public struct HysteresisVAD: Sendable {
 
         if adaptiveNoiseFloor {
             let maxFloor = maxAdaptiveNoiseFloor
-            let trailCount = max(16, Int((0.80 / max(frameDuration, 0.01)).rounded()))
+            let trailCount = max(16, Int((0.64 / max(frameDuration, 0.01)).rounded()))
             let minActiveTrailDuration = Double(trailCount) * frameDuration
             if activeSpeechDuration + 1e-6 >= minActiveTrailDuration,
                recentFrameRMS.count >= trailCount,
@@ -370,8 +529,9 @@ public struct HysteresisVAD: Sendable {
                 let trailCrestSlice = recentFrameCrestFactors.suffix(trailCount)
                 let trailMeanCrest = trailCrestSlice.reduce(Float(0), +) / Float(trailCrestSlice.count)
                 // Path A: Stationary broadband post-speech noise plateau holding VAD above release.
-                // Requires elevated lower envelope (not quiet pause), tight quantile spread (not speech-to-silence
-                // transition or dynamic speech), broadband crest factor (not sustained vowel/tone), and drop from peak.
+                // Requires elevated lower envelope, tight quantile spread, broadband crest factor,
+                // drop from peak, AND gain-invariant spectral stationarity + non-tonality so fluent
+                // connected speech tails never poison the floor. Never synthetically jumps silenceDuration.
                 if trailP10 >= max(releaseThreshold, estimatedNoiseFloor * 0.50),
                    trailP80 >= currentEffectiveReleaseThreshold,
                    utterancePeakRMS >= max(onsetThreshold * 2.5, trailP50 * 2.0),
@@ -379,7 +539,8 @@ public struct HysteresisVAD: Sendable {
                    trailP80 <= max(trailP10 * 3.0, 0.001),
                    trailP90 <= max(trailP10 * 3.5, 0.0015),
                    trailMeanCrest >= 1.75,
-                   trailP70 <= maxFloor
+                   trailP70 <= maxFloor,
+                   isSpectrallyStationaryNoise(windowLength: trailCount)
                 {
                     let targetFloor = min(maxFloor, min(trailP70 * 0.95, trailP10 * 2.2))
                     if targetFloor > estimatedNoiseFloor {
@@ -387,12 +548,6 @@ public struct HysteresisVAD: Sendable {
                             estimatedNoiseFloor,
                             estimatedNoiseFloor * 0.70 + targetFloor * 0.30
                         )
-                        if silenceDuration == 0 && rms < currentEffectiveReleaseThreshold {
-                            silenceDuration = min(
-                                hangoverSeconds * 0.50,
-                                Double(trailCount) * frameDuration * 0.5
-                            )
-                        }
                     }
                 }
             }
@@ -414,7 +569,8 @@ public struct HysteresisVAD: Sendable {
                    p75 <= maxFloor,
                    p90 <= max(p10 * 2.6, 0.0008),
                    p75 > estimatedNoiseFloor * 1.25,
-                   meanCrest >= 1.75
+                   meanCrest >= 1.75,
+                   isSpectrallyStationaryNoise(windowLength: humCount)
                 {
                     let targetFloor = min(maxFloor, min(p75 * 0.90, p10 * 1.8))
                     if targetFloor > estimatedNoiseFloor {
@@ -430,12 +586,16 @@ public struct HysteresisVAD: Sendable {
             if silenceDuration == 0 || rms >= dynamicEffOnset || analysisFrameSeconds == nil {
                 silenceDuration = 0
                 preEncodeEmittedForCurrentSilence = false
+                hasActivePreEncodeSnapshot = false
+                maxTrailingSpeechProbSincePreEncode = 0
                 consecutiveSubOnsetResumeFrames = 0
             } else {
                 consecutiveSubOnsetResumeFrames += 1
                 if consecutiveSubOnsetResumeFrames >= 2 {
                     silenceDuration = 0
                     preEncodeEmittedForCurrentSilence = false
+                    hasActivePreEncodeSnapshot = false
+                    maxTrailingSpeechProbSincePreEncode = 0
                     consecutiveSubOnsetResumeFrames = 0
                 }
             }
@@ -446,6 +606,11 @@ public struct HysteresisVAD: Sendable {
 
         if silenceDuration >= hangoverSeconds || accumulatedDuration >= maxUtteranceSeconds {
             lastCompletionReason = (silenceDuration >= hangoverSeconds) ? .hangover : .maxDuration
+            let completionNoiseCeiling = max(0.004, max(releaseThreshold, estimatedNoiseFloor * 1.5) * 1.15)
+            lastPreEncodeMaxTrailingRMS = hasActivePreEncodeSnapshot
+                ? min(preEncodeNoiseFloorCeiling, completionNoiseCeiling)
+                : completionNoiseCeiling
+            lastUtteranceTrailingSafeForPreEncode = true
             let completed = speechBuffer
             resetSpeechSegmentOnly()
             return .utteranceComplete(completed)
@@ -470,6 +635,10 @@ public struct HysteresisVAD: Sendable {
             return nil
         }
         preEncodeEmittedForCurrentSilence = true
+        hasActivePreEncodeSnapshot = true
+        maxTrailingSpeechProbSincePreEncode = 0
+        preEncodeNoiseFloorCeiling = max(0.004, max(releaseThreshold, estimatedNoiseFloor * 1.5) * 1.15)
+        lastPreEncodeMaxTrailingRMS = preEncodeNoiseFloorCeiling
         return speechBuffer
     }
 
@@ -486,6 +655,7 @@ public struct HysteresisVAD: Sendable {
         let completed = speechBuffer
         reset()
         lastCompletionReason = .flushed
+        lastUtteranceTrailingSafeForPreEncode = false
         return completed
     }
 
@@ -502,6 +672,8 @@ public struct HysteresisVAD: Sendable {
         utterancePeakRMS = 0
         consecutiveSubOnsetResumeFrames = 0
         preEncodeEmittedForCurrentSilence = false
+        hasActivePreEncodeSnapshot = false
+        maxTrailingSpeechProbSincePreEncode = 0
         preRollFrames.removeAll(keepingCapacity: false)
         preRollSamples.removeAll(keepingCapacity: false)
         speechBuffer.removeAll(keepingCapacity: false)
@@ -520,19 +692,196 @@ public struct HysteresisVAD: Sendable {
         utterancePeakRMS = 0
         consecutiveSubOnsetResumeFrames = 0
         preEncodeEmittedForCurrentSilence = false
+        hasActivePreEncodeSnapshot = false
+        maxTrailingSpeechProbSincePreEncode = 0
+        lastSpeechProbability = 0
+        lastUtteranceTrailingSafeForPreEncode = true
         preRollFrames.removeAll(keepingCapacity: false)
         preRollSamples.removeAll(keepingCapacity: false)
         pendingSubFrameSamples.removeAll(keepingCapacity: false)
         speechBuffer.removeAll(keepingCapacity: false)
         lastCompletionReason = .none
+        neuralScorer?.resetState()
     }
 
     public mutating func reset() {
         resetUtterancePreservingNoiseFloor()
         recentFrameRMS.removeAll(keepingCapacity: false)
         recentFrameCrestFactors.removeAll(keepingCapacity: false)
+        recentFrameSpectralShapes.removeAll(keepingCapacity: false)
+        recentFrameSpectralFlatness.removeAll(keepingCapacity: false)
         estimatedNoiseFloor = 0.0005
         noiseFloorWarmupFrames = 0
+    }
+
+    private mutating func appendPreRoll(
+        monoSamples: [Float],
+        useTimePreRoll: Bool,
+        maxPreRollSampleCount: Int,
+        maxPreRollFrames: Int
+    ) {
+        if useTimePreRoll {
+            if maxPreRollSampleCount > 0 {
+                preRollSamples.append(contentsOf: monoSamples)
+                if preRollSamples.count > maxPreRollSampleCount {
+                    preRollSamples.removeFirst(preRollSamples.count - maxPreRollSampleCount)
+                }
+            }
+        } else {
+            preRollFrames.append(monoSamples)
+            if preRollFrames.count > maxPreRollFrames {
+                preRollFrames.removeFirst(preRollFrames.count - maxPreRollFrames)
+            }
+        }
+    }
+
+    private func isSpectrallyStationaryNoise(windowLength: Int) -> Bool {
+        guard windowLength > 0,
+              recentFrameSpectralShapes.count >= windowLength,
+              recentFrameSpectralFlatness.count >= windowLength
+        else {
+            return false
+        }
+        let shapes = recentFrameSpectralShapes.suffix(windowLength)
+        let flatnesses = recentFrameSpectralFlatness.suffix(windowLength)
+        let bandCount = 6
+        var meanVec = [Float](repeating: 0, count: bandCount)
+        for vec in shapes {
+            for b in 0..<bandCount {
+                meanVec[b] += vec[b]
+            }
+        }
+        let invN = 1.0 / Float(windowLength)
+        for b in 0..<bandCount { meanVec[b] *= invN }
+
+        var sumDev: Float = 0
+        for vec in shapes {
+            var sq: Float = 0
+            for b in 0..<bandCount {
+                let d = vec[b] - meanVec[b]
+                sq += d * d
+            }
+            sumDev += sqrt(sq / Float(bandCount))
+        }
+        let meanDev = sumDev * invN
+        let meanFlatness = flatnesses.reduce(Float(0), +) * invN
+        return meanDev <= 0.72 && meanFlatness >= 0.12
+    }
+
+    private static let fftWindowSize = 256
+    private static let hannWindow: [Double] = {
+        let n = fftWindowSize
+        return (0..<n).map { i in 0.5 * (1.0 - cos(2.0 * Double.pi * Double(i) / Double(n - 1))) }
+    }()
+
+    /// Gain-invariant 6-band log-spectral shape vector + speech-band spectral flatness (Wiener entropy).
+    private static func computeSpectralSummary(
+        monoSamples: [Float],
+        sampleRate: Double
+    ) -> (shape: [Float], flatness: Float) {
+        let n = fftWindowSize
+        guard monoSamples.count >= 16, sampleRate.isFinite, sampleRate > 0 else {
+            return ([Float](repeating: 0, count: 6), 0.0)
+        }
+        let usable = min(n, monoSamples.count)
+        var mean: Double = 0
+        for i in 0..<usable {
+            let s = monoSamples[i]
+            if s.isFinite { mean += Double(s) }
+        }
+        mean /= Double(usable)
+
+        var real = [Double](repeating: 0, count: n)
+        var imag = [Double](repeating: 0, count: n)
+        for i in 0..<usable {
+            let s = monoSamples[i]
+            let centered = (s.isFinite ? Double(s) : 0.0) - mean
+            real[i] = centered * hannWindow[i]
+        }
+
+        // In-place radix-2 Cooley-Tukey FFT (256-pt)
+        var j = 0
+        for i in 1..<n {
+            var bit = n >> 1
+            while (j & bit) != 0 {
+                j ^= bit
+                bit >>= 1
+            }
+            j ^= bit
+            if i < j {
+                real.swapAt(i, j)
+                imag.swapAt(i, j)
+            }
+        }
+        var length = 2
+        while length <= n {
+            let half = length >> 1
+            let angle = -2.0 * Double.pi / Double(length)
+            let wLenR = cos(angle)
+            let wLenI = sin(angle)
+            var i = 0
+            while i < n {
+                var wR = 1.0
+                var wI = 0.0
+                for k in 0..<half {
+                    let uIdx = i + k
+                    let vIdx = uIdx + half
+                    let vR = real[vIdx] * wR - imag[vIdx] * wI
+                    let vI = real[vIdx] * wI + imag[vIdx] * wR
+                    real[vIdx] = real[uIdx] - vR
+                    imag[vIdx] = imag[uIdx] - vI
+                    real[uIdx] += vR
+                    imag[uIdx] += vI
+                    let nextWR = wR * wLenR - wI * wLenI
+                    wI = wR * wLenI + wI * wLenR
+                    wR = nextWR
+                }
+                i += length
+            }
+            length <<= 1
+        }
+
+        let numBins = n / 2 + 1
+        var power = [Double](repeating: 0, count: numBins)
+        var totalPower = 1e-18
+        for k in 0..<numBins {
+            let p = real[k] * real[k] + imag[k] * imag[k]
+            power[k] = p
+            totalPower += p
+        }
+
+        // 6 bands mapped proportionally to Nyquist (matches 0-250, 250-500, 500-1k, 1k-2k, 2k-4k, 4k-8k at 16 kHz)
+        let bandEdges: [(Int, Int)] = [(0, 4), (4, 8), (8, 16), (16, 32), (32, 64), (64, numBins)]
+        var logBands = [Double](repeating: 0, count: 6)
+        var logMean = 0.0
+        for b in 0..<6 {
+            var bandSum = 0.0
+            let (lo, hi) = bandEdges[b]
+            for k in lo..<hi { bandSum += power[k] }
+            let val = log((bandSum / totalPower) + 1e-8)
+            logBands[b] = val
+            logMean += val
+        }
+        logMean /= 6.0
+        let shape = logBands.map { Float($0 - logMean) }
+
+        // Speech-band spectral flatness (250 Hz .. min(4000 Hz, 0.9 * Nyquist))
+        let binHz = sampleRate / Double(n)
+        let loBin = max(1, min(numBins - 2, Int((250.0 / binHz).rounded())))
+        let hiHz = min(4000.0, sampleRate * 0.45)
+        let hiBin = max(loBin + 1, min(numBins, Int((hiHz / binHz).rounded())))
+        var logSum = 0.0
+        var linSum = 0.0
+        let count = hiBin - loBin
+        for k in loBin..<hiBin {
+            let p = max(power[k], 1e-18)
+            logSum += log(p)
+            linSum += p
+        }
+        let flatness = (linSum > 0 && count > 0)
+            ? Float(exp(logSum / Double(count)) / (linSum / Double(count)))
+            : 0.0
+        return (shape, flatness.isFinite ? max(0.0, min(1.0, flatness)) : 0.0)
     }
 
     public static func computeRMS(_ samples: [Float]) -> Float {
