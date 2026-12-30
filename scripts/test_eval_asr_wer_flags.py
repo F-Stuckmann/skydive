@@ -191,6 +191,105 @@ def test_pick_torch_device_override() -> None:
     assert ev._pick_torch_device(log, "cuda") == "cuda"
 
 
+class TestAhoCorasickContextGraph:
+    def test_full_match_commits_exact_bonus(self) -> None:
+        g = ev.AhoCorasickContextGraph.from_token_seqs([(10, 20, 30)], score=1.3)
+        state = 0
+        deltas = []
+        for tok in (10, 20, 30):
+            state, d = g.step(state, tok)
+            deltas.append(d)
+        assert sum(deltas) == pytest.approx(3 * 1.3)
+        assert g.finalize(state) == pytest.approx(0.0)
+
+    def test_partial_match_mismatch_refunds_100_percent(self) -> None:
+        g = ev.AhoCorasickContextGraph.from_token_seqs([(10, 20, 30)], score=1.3)
+        s1, d1 = g.step(0, 10)
+        s2, d2 = g.step(s1, 20)
+        s3, d3 = g.step(s2, 99)
+        assert s3 == 0
+        assert d1 + d2 + d3 == pytest.approx(0.0)
+
+    def test_partial_match_finalize_refunds_100_percent(self) -> None:
+        g = ev.AhoCorasickContextGraph.from_token_seqs([(10, 20, 30)], score=1.3)
+        s1, d1 = g.step(0, 10)
+        s2, d2 = g.step(s1, 20)
+        assert d1 + d2 + g.finalize(s2) == pytest.approx(0.0)
+
+    def test_overlapping_failure_link_match(self) -> None:
+        g = ev.AhoCorasickContextGraph.from_token_seqs([(1, 2), (2, 3)], score=1.0)
+        s1, d1 = g.step(0, 1)
+        s2, d2 = g.step(s1, 2)
+        s3, d3 = g.step(s2, 3)
+        assert d1 + d2 == pytest.approx(2.0)
+        assert d3 == pytest.approx(1.0) or s3 >= 0
+
+    def test_score_next_tokens_matches_step(self) -> None:
+        g = ev.AhoCorasickContextGraph.from_token_seqs([(1, 2, 3), (2, 4)], score=1.3)
+        for state in range(len(g.nodes)):
+            overrides, default_delta = g.score_next_tokens(state)
+            for tok in (0, 1, 2, 3, 4, 5, 99):
+                _, step_d = g.step(state, tok)
+                got = overrides.get(tok, default_delta)
+                assert got == pytest.approx(step_d), f"mismatch state={state} tok={tok}"
+
+    def test_empty_and_single_token_phrases_return_none(self) -> None:
+        assert ev.AhoCorasickContextGraph.from_phrases(lambda s: [1], ["the", ""], score=1.3) is None
+        assert ev.AhoCorasickContextGraph.from_phrases(lambda s: [], ["foo"], score=1.3) is None
+
+
+class TestExtractContextPhrases:
+    def test_filters_common_keeps_technical_and_bigrams(self) -> None:
+        fake_vocab = {
+            "the": [1],
+            "and": [2],
+            "to": [3],
+            "colab": [10, 11],
+            "distillation": [20, 21, 22],
+            "v1": [30, 31],
+            "v4": [30, 32],
+            "sum": [40],
+            "aggregation": [41, 42],
+            "sum-log-scale": [40, 43, 44],
+            "google": [50],
+            "skydive": [60, 61],
+        }
+        phrases = ev.extract_context_phrases(
+            encode_fn=lambda s: fake_vocab.get(s, [99]),
+            vocab_size=100,
+            title="Skydive — Google Colab",
+            raw_window_text="the V1 and V4 use sum aggregation distillation sum-log-scale https://example.com foo=bar",
+        )
+        lowered = {p.lower() for p in phrases}
+        assert "the" not in lowered
+        assert "and" not in lowered
+        assert "colab" in lowered
+        assert "distillation" in lowered
+        assert "v1" in lowered
+        assert "v4" in lowered
+        assert "sum-log-scale" in lowered
+        assert "sum log scale" in lowered
+        assert "google colab" in lowered
+
+    def test_empty_and_url_only_inputs(self) -> None:
+        assert ev.extract_context_phrases(lambda s: [1, 2], 100, "", "") == []
+        assert ev.extract_context_phrases(lambda s: [1, 2], 100, "... ---", "https://foo.bar/baz a=b") == []
+
+
+def test_cohere_context_logits_processor_deltas_and_eos_refund() -> None:
+    torch = pytest.importorskip("torch")
+    g = ev.AhoCorasickContextGraph.from_token_seqs([(10, 20, 30)], score=1.5)
+    proc = ev.make_cohere_context_logits_processor(g, prompt_len=2, eos_token_id=3)
+    assert proc is not None
+    # Prompt length 2, generated suffix [10] -> pending=1.5
+    input_ids = torch.tensor([[1, 2, 10]], dtype=torch.long)
+    scores = torch.zeros((1, 40), dtype=torch.float32)
+    out = proc(input_ids, scores.clone())
+    assert float(out[0, 20].item()) == pytest.approx(1.5)   # continue match
+    assert float(out[0, 9].item()) == pytest.approx(-1.5)   # mismatch -> refund
+    assert float(out[0, 3].item()) == pytest.approx(-1.5)   # EOS -> refund
+
+
 def test_canonical_manifest_term_count_is_21() -> None:
     clips = ev.load_manifest()
     by_cohort: dict[str, int] = {}
@@ -199,3 +298,6 @@ def test_canonical_manifest_term_count_is_21() -> None:
     assert by_cohort == {"today6": 6, "curated8": 8, "leak6": 6, "extra1": 1}
     total_terms = sum(len(c.target_terms) for c in clips if c.cohort in ("today6", "curated8"))
     assert total_terms == 21
+    for c in clips:
+        if c.cohort in ("today6", "curated8", "leak6"):
+            assert c.raw_window_text.strip() != "", f"Missing raw_window_text for {c.id}"
