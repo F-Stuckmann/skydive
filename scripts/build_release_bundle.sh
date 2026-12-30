@@ -195,7 +195,7 @@ mkdir -p "${HOME}/.local/bin"
 ln -sf "${TARGET_APP}/Contents/MacOS/skydive" "${HOME}/.local/bin/skydive"
 
 echo ""
-echo "=== Downloading default local models (Whisper ANE + Qwen3-1.7B-4bit) ==="
+echo "=== Downloading default local models (Cohere 2 Nano Pure-ANE + Qwen3-1.7B-4bit + Silero VAD) ==="
 "${TARGET_APP}/Contents/MacOS/skydive" models download --default
 
 echo ""

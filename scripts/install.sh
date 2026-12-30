@@ -5,7 +5,7 @@ set -euo pipefail
 # Downloads the latest release bundle (or installs from --from-local-zip),
 # verifies SHA-256, installs Skydive.app atomically, applies persistent local
 # code signing if ad-hoc signed, links the `skydive` CLI, downloads default
-# local models (Whisper Large v3 Turbo ANE + Qwen3-1.7B-4bit Metal+ANE),
+# local models (Cohere Transcribe 2 Nano Pure-ANE + Qwen3-1.7B-4bit Metal+ANE + Silero VAD v6.2),
 # installs the LaunchAgent, and launches Skydive.
 
 VERSION="latest"

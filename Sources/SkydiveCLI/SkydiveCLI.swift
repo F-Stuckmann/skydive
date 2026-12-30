@@ -3510,9 +3510,9 @@ struct SkydiveCLI {
             print("=== Skydive Live ≤ 4 GB Dynamic Matrix Verification ===")
 
             // Check A: Case 2 (Direct Dictation, Cleanup OFF, Context LLM ON)
-            // Speculative Pair (Large-v3 + Turbo) with strict Turbo <-> Context-LLM mutex
+            // Cohere 2 Nano Pure-ANE + Context LLM (no drafter mutex needed)
             do {
-                print("\n[Check A] Case 2 — Speculative Pair + Non-Overlapping Context LLM (mutex)")
+                print("\n[Check A] Case 2 — Cohere 2 Nano Pure-ANE + Context LLM")
                 let planA = LowMemoryAllocationPlan.resolve(
                     for: LowMemoryWorkloadFeatures(
                         deliveryMode: .directCursorDictation,
@@ -4232,7 +4232,7 @@ struct SkydiveCLI {
                                               Synthesize and speak (or print) a natural briefing
           focus <windowID> [tabIndex]         Raise & select a Terminal/IDE window
           dictate [--submit] "<raw speech>"   Refine speech and inject at the active macOS cursor
-          transcribe <wav> [--context "..."]  Transcribe a WAV file via the active local ANE STT engine (Whisper / Qwen3-ASR)
+          transcribe <wav> [--context "..."]  Transcribe a WAV file via the active local ANE STT engine (Cohere 2 Nano / Whisper / Qwen3-ASR)
           curate <list|preprocess|approve|approve-preliminary|delete>
                                               Pre-process flagged clips with active + runner-up local ASR models, classify consensus, edit & delete
           eval [--suite all|speech|control|use-cases] [--benchmarks-dir Benchmarks] [--json]
@@ -4249,10 +4249,10 @@ struct SkydiveCLI {
           version                             Print version, git commit, bundle path, and models directory
           update [--check] [--channel releases|head|nightly] [--force]
                                               Check or install latest Skydive version over public HTTPS (no auth/git required)
-          models <status|download>            Inspect or download default models (`--low-memory` skips 1.6 GB Large-v3 verifier)
+          models <status|download>            Inspect or download default models (Cohere 2 Nano Pure-ANE, Qwen3-1.7B-4bit, Silero VAD; `--low-memory` skips LLM when unused)
 
         ENV:
-          SKYDIVE_LOW_MEMORY=1                Enable ≤ 4 GB Low-Memory Mode (single Whisper Turbo + shared Q4 LLM w/ idle unload)
+          SKYDIVE_LOW_MEMORY=1                Enable ≤ 4 GB Low-Memory Mode (Cohere 2 Nano Pure-ANE + Silero VAD + shared Q4 LLM w/ idle unload)
         """)
     }
 }
