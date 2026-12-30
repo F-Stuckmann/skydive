@@ -98,34 +98,34 @@ final class LowMemoryModeTests: XCTestCase {
     // MARK: - 2. Dynamic 4 GB Allocation Matrix & Budget Breakdown
 
     func testDynamic4GBAllocationPlanCoversAllSixFeatureCombinations() {
-        // Case 1: Direct Dictation, Cleanup OFF, Context OFF -> full 3.8 GB to Speculative Pair, 0 MB LLM
+        // Case 1: Direct Dictation, Cleanup OFF, Context OFF -> Cohere 2 Nano Pure-ANE, 0 MB LLM
         let c1 = LowMemoryAllocationPlan.resolve(
             for: .init(deliveryMode: .directCursorDictation, speechRefinementEnabled: false, windowContextLLMEnabled: false)
         )
-        XCTAssertEqual(c1.sttSelection, .speculativePair)
+        XCTAssertEqual(c1.sttSelection, .cohere2NanoANE)
         XCTAssertEqual(c1.llmBudgetMB, 0)
         XCTAssertFalse(c1.useDrafterContextMutex)
         XCTAssertTrue(c1.fitsWithinHardBudget)
         XCTAssertLessThan(c1.estimatedPeakMB, 4096)
 
-        // Case 2: Direct Dictation, Cleanup OFF, Context ON -> Speculative Pair + strict Turbo <-> Context-LLM mutex
+        // Case 2: Direct Dictation, Cleanup OFF, Context ON -> Cohere 2 Nano Pure-ANE + Context LLM (no mutex needed!)
         let c2 = LowMemoryAllocationPlan.resolve(
             for: .init(deliveryMode: .directCursorDictation, speechRefinementEnabled: false, windowContextLLMEnabled: true)
         )
-        XCTAssertEqual(c2.sttSelection, .speculativePair)
-        XCTAssertTrue(c2.useDrafterContextMutex)
+        XCTAssertEqual(c2.sttSelection, .cohere2NanoANE)
+        XCTAssertFalse(c2.useDrafterContextMutex)
         XCTAssertTrue(c2.pauseContextLLMWhileListening)
         XCTAssertTrue(c2.contextLLMUnloadImmediatelyAfterSummary)
         XCTAssertGreaterThan(c2.llmBudgetMB, 0)
         XCTAssertTrue(c2.fitsWithinHardBudget)
         XCTAssertLessThan(c2.estimatedPeakMB, 4096)
 
-        // Case 3a & 3b: Direct Dictation, Cleanup ON (Context OFF/ON) -> Standalone Large-v3 (no verifyModel)
+        // Case 3a & 3b: Direct Dictation, Cleanup ON (Context OFF/ON) -> Cohere 2 Nano Pure-ANE + shared Q4 LLM
         for ctxOn in [false, true] {
             let c3 = LowMemoryAllocationPlan.resolve(
                 for: .init(deliveryMode: .directCursorDictation, speechRefinementEnabled: true, windowContextLLMEnabled: ctxOn)
             )
-            XCTAssertEqual(c3.sttSelection, .standaloneLargeV3)
+            XCTAssertEqual(c3.sttSelection, .cohere2NanoANE)
             XCTAssertFalse(c3.loadWhisperVerifyModel)
             XCTAssertFalse(c3.useDrafterContextMutex)
             XCTAssertTrue(c3.pauseContextLLMWhileListening)
@@ -133,12 +133,12 @@ final class LowMemoryModeTests: XCTestCase {
             XCTAssertLessThan(c3.estimatedPeakMB, 4096)
         }
 
-        // Case 4a & 4b: Agent + Dictation (Context OFF/ON) -> Standalone Large-v3 (no verifyModel)
+        // Case 4a & 4b: Agent + Dictation (Context OFF/ON) -> Cohere 2 Nano Pure-ANE + shared Q4 LLM
         for ctxOn in [false, true] {
             let c4 = LowMemoryAllocationPlan.resolve(
                 for: .init(deliveryMode: .agentAndDictation, speechRefinementEnabled: false, windowContextLLMEnabled: ctxOn)
             )
-            XCTAssertEqual(c4.sttSelection, .standaloneLargeV3)
+            XCTAssertEqual(c4.sttSelection, .cohere2NanoANE)
             XCTAssertFalse(c4.loadWhisperVerifyModel)
             XCTAssertTrue(c4.fitsWithinHardBudget)
             XCTAssertLessThan(c4.estimatedPeakMB, 4096)
@@ -181,23 +181,21 @@ final class LowMemoryModeTests: XCTestCase {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
 
+        let cohereDir = dir.appendingPathComponent("cohere-transcribe-2.0-nano-ane", isDirectory: true)
+        try createSyntheticCohereBundle(at: cohereDir)
         let turboDir = dir.appendingPathComponent("whisper-large-v3-turbo-ane", isDirectory: true)
-        let largeDir = dir.appendingPathComponent("whisper-large-v3-ane", isDirectory: true)
-        try createSyntheticWhisperV2Bundle(at: turboDir, descriptor: .whisperLargeV3TurboANE, includeSplitEncoder: true)
-        try createSyntheticWhisperV2Bundle(at: largeDir, descriptor: .whisperLargeV3ANE, includeSplitEncoder: false)
+        try createSyntheticWhisperV2Bundle(at: turboDir, includeSplitEncoder: true)
 
         let env = [
             "SKYDIVE_MODELS_DIR": dir.path,
             "SKYDIVE_REPO_ROOT": dir.appendingPathComponent("no-repo").path,
         ]
 
-        // Full performance selects the speculative pair
+        // Default selects Cohere 2 Nano Pure-ANE across both full and low-memory modes!
         XCTAssertTrue(
             SpeechInputBackendFactory.makeDefault(environment: env, memoryMode: .fullPerformance)
-                is WhisperSpeculativePairBackend
+                is Cohere2NanoANEBackend
         )
-
-        // Low-memory Case 1/2 (LLM Cleanup OFF, Context OFF/ON) keeps the FULL Speculative Pair!
         let planCase2 = LowMemoryAllocationPlan.resolve(
             for: .init(deliveryMode: .directCursorDictation, speechRefinementEnabled: false, windowContextLLMEnabled: true)
         )
@@ -206,30 +204,16 @@ final class LowMemoryModeTests: XCTestCase {
             memoryMode: .lowMemory4GB,
             lowMemoryPlan: planCase2
         )
-        XCTAssertTrue(case2Backend is WhisperSpeculativePairBackend)
-
-        // Low-memory Case 3/4 (LLM Cleanup ON or Agent mode) selects standalone Large-v3 Full WITHOUT verifyModel!
-        let planCase3 = LowMemoryAllocationPlan.resolve(
-            for: .init(deliveryMode: .directCursorDictation, speechRefinementEnabled: true, windowContextLLMEnabled: false)
-        )
-        let case3Backend = SpeechInputBackendFactory.makeDefault(
-            environment: env,
-            memoryMode: .lowMemory4GB,
-            lowMemoryPlan: planCase3
-        )
-        let singleLarge = try XCTUnwrap(case3Backend as? WhisperCoreMLANEBackend)
-        let cfgLarge = await singleLarge.configuration
-        XCTAssertEqual(cfgLarge.variant, .largeV3)
-        XCTAssertFalse(cfgLarge.loadVerifyModel, "Standalone Large-v3 in 4 GB mode must skip unused verifyModel")
+        XCTAssertTrue(case2Backend is Cohere2NanoANEBackend)
 
         // Low-memory ranked offline backends return at most 1 model
         let rankedLow = SpeechInputBackendFactory.makeRankedOfflineBackends(
-            activeBackend: case3Backend,
+            activeBackend: case2Backend,
             environment: env,
             memoryMode: .lowMemory4GB
         )
         XCTAssertEqual(rankedLow.count, 1)
-        XCTAssertEqual(rankedLow[0].offlineModelID, WhisperCoreMLANEVariant.largeV3.rawValue)
+        XCTAssertEqual(rankedLow[0].offlineModelID, "cohere_2_nano_ane")
 
         // Explicit Apple override still wins
         var appleEnv = env
@@ -239,16 +223,14 @@ final class LowMemoryModeTests: XCTestCase {
                 is AppleSpeechAnalyzerBackend
         )
 
-        // When Large-v3 is missing, falls back gracefully to Turbo V2
-        try FileManager.default.removeItem(at: largeDir)
+        // When Cohere is missing, falls back gracefully to legacy Whisper V2 backend
+        try FileManager.default.removeItem(at: cohereDir)
         let fallbackBackend = SpeechInputBackendFactory.makeDefault(
             environment: env,
             memoryMode: .lowMemory4GB,
-            lowMemoryPlan: planCase3
+            lowMemoryPlan: planCase2
         )
-        let singleFallback = try XCTUnwrap(fallbackBackend as? WhisperCoreMLANEBackend)
-        let fallbackVariant = await singleFallback.configuration.variant
-        XCTAssertEqual(fallbackVariant, .largeV3Turbo)
+        XCTAssertTrue(fallbackBackend is WhisperCoreMLANEBackend)
     }
 
     // MARK: - 4. Metal Configuration Force-Q4, --low-memory Flag & Idle Auto-Unload
@@ -415,11 +397,9 @@ final class LowMemoryModeTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let modelsDir = dir.appendingPathComponent("models", isDirectory: true)
-        let turboDir = modelsDir.appendingPathComponent("whisper-large-v3-turbo-ane", isDirectory: true)
-        let largeDir = modelsDir.appendingPathComponent("whisper-large-v3-ane", isDirectory: true)
+        let cohereDir = modelsDir.appendingPathComponent("cohere-transcribe-2.0-nano-ane", isDirectory: true)
         let vadDir = modelsDir.appendingPathComponent("silero-vad-coreml", isDirectory: true)
-        try createSyntheticWhisperV2Bundle(at: turboDir, descriptor: .whisperLargeV3TurboANE, includeSplitEncoder: true)
-        try createSyntheticWhisperV2Bundle(at: largeDir, descriptor: .whisperLargeV3ANE, includeSplitEncoder: false)
+        try createSyntheticCohereBundle(at: cohereDir)
         for rel in DefaultModelDescriptor.sileroVAD.requiredRelativeFiles {
             let fileURL = vadDir.appendingPathComponent(rel)
             try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -431,28 +411,28 @@ final class LowMemoryModeTests: XCTestCase {
             "SKYDIVE_REPO_ROOT": dir.appendingPathComponent("no-repo").path,
         ])
 
-        // Case 1 (no LLM at all) needs Large-v3 + Turbo + Silero VAD (already installed!)
+        // Case 1 (no LLM at all) needs Cohere 2 Nano + Silero VAD (already installed!)
         let planNoLLM = LowMemoryAllocationPlan.resolve(
             for: .init(deliveryMode: .directCursorDictation, speechRefinementEnabled: false, windowContextLLMEnabled: false)
         )
         XCTAssertEqual(
             DefaultModelDescriptor.defaults(for: .lowMemory4GB, allocation: planNoLLM).map(\.id),
-            [.whisperLargeV3ANE, .whisperLargeV3TurboANE, .sileroVAD]
+            [.cohere2NanoANE, .sileroVAD]
         )
         XCTAssertTrue(manager.areAllDefaultModelsInstalled(for: .lowMemory4GB, allocation: planNoLLM))
 
-        // Case 3 (LLM Cleanup ON, standalone Large-v3) needs Large-v3 + Qwen3 + Silero VAD (Qwen3 missing!)
+        // Case 3 (LLM Cleanup ON) needs Cohere 2 Nano + Qwen3 + Silero VAD (Qwen3 missing!)
         let planStandalone = LowMemoryAllocationPlan.resolve(
             for: .init(deliveryMode: .directCursorDictation, speechRefinementEnabled: true, windowContextLLMEnabled: false)
         )
         XCTAssertEqual(
             DefaultModelDescriptor.defaults(for: .lowMemory4GB, allocation: planStandalone).map(\.id),
-            [.whisperLargeV3ANE, .qwen3Instruct1_7BQ4, .sileroVAD]
+            [.cohere2NanoANE, .qwen3Instruct1_7BQ4, .sileroVAD]
         )
         XCTAssertFalse(manager.areAllDefaultModelsInstalled(for: .lowMemory4GB, allocation: planStandalone))
 
-        // Default low-memory download includes all 4 so best model + neural VAD are always available
-        XCTAssertEqual(DefaultModelDescriptor.defaults(for: .lowMemory4GB).count, 4)
+        // Default low-memory download includes all 3 default models
+        XCTAssertEqual(DefaultModelDescriptor.defaults(for: .lowMemory4GB).count, 3)
     }
 
     // MARK: - 7. Orchestrator Toggles, Non-Overlap Guard & Backend Teardown
@@ -485,9 +465,9 @@ final class LowMemoryModeTests: XCTestCase {
             initialWindowContextLLMEnabled: true
         )
 
-        // Starts in Case 2 (Spec Pair + mutex)
-        XCTAssertEqual(orch.state.lowMemoryAllocationPlan?.sttSelection, .speculativePair)
-        XCTAssertEqual(orch.state.lowMemoryAllocationPlan?.useDrafterContextMutex, true)
+        // Starts in Case 2 (Cohere 2 Nano Pure-ANE + Context LLM, no drafter mutex needed)
+        XCTAssertEqual(orch.state.lowMemoryAllocationPlan?.sttSelection, .cohere2NanoANE)
+        XCTAssertEqual(orch.state.lowMemoryAllocationPlan?.useDrafterContextMutex, false)
 
         // While actively listening in Low-Memory Mode, scheduleWindowContextSummaryRefresh MUST NOT invoke Context LLM!
         await orch.dispatch(.primaryHotkeyPressed)
@@ -528,15 +508,28 @@ final class LowMemoryModeTests: XCTestCase {
         return dir
     }
 
+    private func createSyntheticCohereBundle(at dir: URL) throws {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        for rel in DefaultModelDescriptor.cohere2NanoANE.requiredRelativeFiles {
+            let itemURL = dir.appendingPathComponent(rel)
+            if rel.hasSuffix(".mlmodelc") {
+                try FileManager.default.createDirectory(at: itemURL, withIntermediateDirectories: true)
+            } else {
+                try Data("{}".utf8).write(to: itemURL)
+            }
+        }
+    }
+
     private func createSyntheticWhisperV2Bundle(
         at dir: URL,
-        descriptor: DefaultModelDescriptor,
         includeSplitEncoder: Bool
     ) throws {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        var items = descriptor.requiredRelativeFiles
+        var items = ["MelSpectrogram.mlmodelc", "TextDecoder_v2.mlmodelc", "decoder_token_embeddings.bin", "decoder_pos_embeddings.bin", "v2_config.json", "tokenizer.json"]
         if includeSplitEncoder {
             items.append(contentsOf: ["AudioEncoder.mlmodelc", "CrossKVProjector_v2.mlmodelc"])
+        } else {
+            items.append("AudioEncoder_v2.mlmodelc")
         }
         for rel in items {
             let itemURL = dir.appendingPathComponent(rel)
@@ -581,23 +574,9 @@ final class LowMemoryModeTests: XCTestCase {
         )
         XCTAssertFalse(energyFallback.usesNeuralVAD)
 
-        // 4. When Silero VAD is installed locally, both Low-Memory STT backends keep it enabled
-        //    across suspendDrafterForLowMemoryLLM() and unloadModels().
+        // 4. When Silero VAD is installed locally, legacy Whisper + Qwen3 backends keep it enabled.
         if SileroCoreMLSpeechScorer.loadDefault() != nil {
-            let turboCfg = WhisperCoreMLANEConfiguration(variant: .largeV3Turbo, modelDirectory: "/nonexistent/turbo")
             let largeCfg = WhisperCoreMLANEConfiguration(variant: .largeV3, modelDirectory: "/nonexistent/large")
-            let pairBackend = WhisperSpeculativePairBackend(
-                configuration: WhisperSpeculativePairConfiguration(drafter: turboCfg, verifier: largeCfg)
-            )
-            let pairBefore = await pairBackend.debugUsesNeuralVAD()
-            XCTAssertTrue(pairBefore)
-            await pairBackend.suspendDrafterForLowMemoryLLM()
-            let pairAfterSuspend = await pairBackend.debugUsesNeuralVAD()
-            XCTAssertTrue(pairAfterSuspend, "Suspending Turbo drafter for Context LLM must keep Silero VAD active")
-            await pairBackend.unloadModels()
-            let pairAfterUnload = await pairBackend.debugUsesNeuralVAD()
-            XCTAssertTrue(pairAfterUnload)
-
             let standalone = WhisperCoreMLANEBackend(configuration: largeCfg, memoryMode: .lowMemory4GB)
             let standaloneBefore = await standalone.debugUsesNeuralVAD()
             XCTAssertTrue(standaloneBefore)

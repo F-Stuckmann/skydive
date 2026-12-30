@@ -93,7 +93,7 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
         try FileManager.default.createDirectory(at: whisperDir, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: llmDir, withIntermediateDirectories: true)
 
-        for rel in DefaultModelDescriptor.whisperLargeV3TurboANE.requiredRelativeFiles + ["AudioEncoder.mlmodelc", "CrossKVProjector_v2.mlmodelc"] {
+        for rel in ["MelSpectrogram.mlmodelc", "TextDecoder_v2.mlmodelc", "decoder_token_embeddings.bin", "decoder_pos_embeddings.bin", "v2_config.json", "tokenizer.json", "AudioEncoder.mlmodelc", "CrossKVProjector_v2.mlmodelc"] {
             let itemURL = whisperDir.appendingPathComponent(rel)
             if rel.hasSuffix(".mlmodelc") {
                 try FileManager.default.createDirectory(at: itemURL, withIntermediateDirectories: true)
@@ -260,27 +260,15 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
         let sfData = try Data(contentsOf: sfURL)
         let sfHash = SHA256.hash(data: sfData).map { String(format: "%02x", $0) }.joined()
 
-        let fileA = Data("mel".utf8)
+        let fileA = Data("enc".utf8)
         let fileAHash = SHA256.hash(data: fileA).map { String(format: "%02x", $0) }.joined()
-        let whisperTurboTreeJSON = """
+        let cohereTreeJSON = """
         [
-          {"type":"file","path":"whisper-large-v3-turbo-ane/MelSpectrogram.mlmodelc/model.mil","size":3,"lfs":{"oid":"\(fileAHash)"}},
-          {"type":"file","path":"whisper-large-v3-turbo-ane/AudioEncoder.mlmodelc/model.mil","size":3},
-          {"type":"file","path":"whisper-large-v3-turbo-ane/CrossKVProjector_v2.mlmodelc/model.mil","size":3},
-          {"type":"file","path":"whisper-large-v3-turbo-ane/TextDecoder_v2.mlmodelc/model.mil","size":3},
-          {"type":"file","path":"whisper-large-v3-turbo-ane/decoder_token_embeddings.bin","size":4},
-          {"type":"file","path":"whisper-large-v3-turbo-ane/decoder_pos_embeddings.bin","size":4},
-          {"type":"file","path":"whisper-large-v3-turbo-ane/v2_config.json","size":2}
-        ]
-        """
-        let whisperLargeTreeJSON = """
-        [
-          {"type":"file","path":"whisper-large-v3-ane/MelSpectrogram.mlmodelc/model.mil","size":3,"lfs":{"oid":"\(fileAHash)"}},
-          {"type":"file","path":"whisper-large-v3-ane/AudioEncoder_v2.mlmodelc/model.mil","size":3},
-          {"type":"file","path":"whisper-large-v3-ane/TextDecoder_v2.mlmodelc/model.mil","size":3},
-          {"type":"file","path":"whisper-large-v3-ane/decoder_token_embeddings.bin","size":4},
-          {"type":"file","path":"whisper-large-v3-ane/decoder_pos_embeddings.bin","size":4},
-          {"type":"file","path":"whisper-large-v3-ane/v2_config.json","size":2}
+          {"type":"file","path":"cohere-transcribe-2.0-nano-ane/CohereEncoder_v2.mlmodelc/model.mil","size":3,"lfs":{"oid":"\(fileAHash)"}},
+          {"type":"file","path":"cohere-transcribe-2.0-nano-ane/CohereDecoder_v2.mlmodelc/model.mil","size":3},
+          {"type":"file","path":"cohere-transcribe-2.0-nano-ane/decoder_token_embeddings.bin","size":4},
+          {"type":"file","path":"cohere-transcribe-2.0-nano-ane/cohere_ane_config.json","size":2},
+          {"type":"file","path":"cohere-transcribe-2.0-nano-ane/tokenizer.json","size":2}
         ]
         """
         let qwenTreeJSON = """
@@ -292,25 +280,20 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
         let envWithHF = [
             "SKYDIVE_MODELS_DIR": modelsDir.path,
             "SKYDIVE_REPO_ROOT": fakeRepoRoot.path,
-            "SKYDIVE_WHISPER_V2_HF_REPO": "example/skydive-whisper-v2",
+            "SKYDIVE_COHERE2_NANO_V2_HF_REPO": "example/skydive-cohere-v2",
         ]
 
         let transport = MockModelDownloadTransport(
             jsonResponses: [
-                "skydive-whisper-v2/tree/main/whisper-large-v3-turbo-ane": (Data(whisperTurboTreeJSON.utf8), 200),
-                "skydive-whisper-v2/tree/main/whisper-large-v3-ane": (Data(whisperLargeTreeJSON.utf8), 200),
+                "skydive-cohere-v2/tree/main/cohere-transcribe-2.0-nano-ane": (Data(cohereTreeJSON.utf8), 200),
                 "Qwen3-1.7B-4bit/tree": (Data(qwenTreeJSON.utf8), 200),
             ],
             fileResponses: [
-                "MelSpectrogram.mlmodelc/model.mil": fileA,
-                "AudioEncoder.mlmodelc/model.mil": Data("enc".utf8),
-                "AudioEncoder_v2.mlmodelc/model.mil": Data("enc2".utf8),
-                "CrossKVProjector_v2.mlmodelc/model.mil": Data("ckv".utf8),
-                "TextDecoder_v2.mlmodelc/model.mil": Data("dec2".utf8),
+                "CohereEncoder_v2.mlmodelc/model.mil": fileA,
+                "CohereDecoder_v2.mlmodelc/model.mil": Data("dec".utf8),
                 "decoder_token_embeddings.bin": Data([1, 2, 3, 4]),
-                "decoder_pos_embeddings.bin": Data([1, 2, 3, 4]),
-                "v2_config.json": Data("{}".utf8),
-                "whisper-large-v3-turbo/resolve/main/tokenizer.json": Data("{}".utf8),
+                "cohere_ane_config.json": Data("{}".utf8),
+                "cohere-transcribe-2.0-nano-ane/tokenizer.json": Data("{}".utf8),
                 "Qwen3-1.7B-4bit/resolve/main/tokenizer.json": Data("{}".utf8),
                 "Qwen3-1.7B-4bit/resolve/main/model.safetensors": sfData,
                 "Qwen3-1.7B-4bit/resolve/main/config.json": Data("{}".utf8),
@@ -318,17 +301,13 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
         )
 
         let manager = SkydiveModelManager(transport: transport, environment: envWithHF, llmLayout: layout)
-        let whisperProgress = ProgressRecorder()
-        let whisperStatus = try await manager.downloadModel(.whisperLargeV3TurboANE, force: true) { p in
-            whisperProgress.record(p.fractionCompleted)
+        let cohereProgress = ProgressRecorder()
+        let cohereStatus = try await manager.downloadModel(.cohere2NanoANE, force: true) { p in
+            cohereProgress.record(p.fractionCompleted)
         }
-        XCTAssertTrue(whisperStatus.isInstalled)
-        XCTAssertEqual(whisperStatus.resolvedSource, .userModelsStore)
-        XCTAssertEqual(whisperProgress.last, 1.0)
-
-        let largeStatus = try await manager.downloadModel(.whisperLargeV3ANE, force: true)
-        XCTAssertTrue(largeStatus.isInstalled)
-        XCTAssertEqual(largeStatus.resolvedSource, .userModelsStore)
+        XCTAssertTrue(cohereStatus.isInstalled)
+        XCTAssertEqual(cohereStatus.resolvedSource, .userModelsStore)
+        XCTAssertEqual(cohereProgress.last, 1.0)
 
         let llmStatus = try await manager.downloadModel(.qwen3Instruct1_7BQ4, force: true)
         XCTAssertTrue(llmStatus.isInstalled)
@@ -340,7 +319,7 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
 
         // Already installed skip when force == false
         let callsBefore = transport.downloadCallCount
-        _ = try await manager.downloadModel(.whisperLargeV3TurboANE, force: false)
+        _ = try await manager.downloadModel(.cohere2NanoANE, force: false)
         XCTAssertEqual(transport.downloadCallCount, callsBefore)
 
         // Path traversal rejected
@@ -350,17 +329,17 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
         // Checksum mismatch aborts & leaves no staging dirs behind
         let badTransport = MockModelDownloadTransport(
             jsonResponses: [
-                "skydive-whisper-v2/tree/main/whisper-large-v3-turbo-ane": (Data("""
-                [{"type":"file","path":"whisper-large-v3-turbo-ane/MelSpectrogram.mlmodelc/model.mil","size":3,"lfs":{"oid":"0000000000000000000000000000000000000000000000000000000000000000"}}]
+                "skydive-cohere-v2/tree/main/cohere-transcribe-2.0-nano-ane": (Data("""
+                [{"type":"file","path":"cohere-transcribe-2.0-nano-ane/CohereEncoder_v2.mlmodelc/model.mil","size":3,"lfs":{"oid":"0000000000000000000000000000000000000000000000000000000000000000"}}]
                 """.utf8), 200),
             ],
             fileResponses: [
-                "MelSpectrogram.mlmodelc/model.mil": Data("abc".utf8),
+                "CohereEncoder_v2.mlmodelc/model.mil": Data("abc".utf8),
             ]
         )
         let badManager = SkydiveModelManager(transport: badTransport, environment: envWithHF, llmLayout: layout)
         do {
-            _ = try await badManager.downloadModel(.whisperLargeV3TurboANE, force: true)
+            _ = try await badManager.downloadModel(.cohere2NanoANE, force: true)
             XCTFail("Expected checksum mismatch")
         } catch let err as ModelDownloadError {
             if case .checksumMismatch = err {} else { XCTFail("Wrong error: \(err)") }
@@ -371,31 +350,17 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
     }
 
     func testStartupModelPromptPolicyAndSelectiveDownloadEdgeCases() async throws {
-        let missingWhisper = ModelArtifactStatus(
-            descriptor: .whisperLargeV3TurboANE,
+        let missingCohere = ModelArtifactStatus(
+            descriptor: .cohere2NanoANE,
             isInstalled: false,
             installedDirectoryPath: nil,
             resolvedSource: .missing,
             missingFiles: ["tokenizer.json"]
         )
-        let installedWhisper = ModelArtifactStatus(
-            descriptor: .whisperLargeV3TurboANE,
+        let installedCohere = ModelArtifactStatus(
+            descriptor: .cohere2NanoANE,
             isInstalled: true,
-            installedDirectoryPath: "/models/whisper",
-            resolvedSource: .userModelsStore,
-            missingFiles: []
-        )
-        let missingLarge = ModelArtifactStatus(
-            descriptor: .whisperLargeV3ANE,
-            isInstalled: false,
-            installedDirectoryPath: nil,
-            resolvedSource: .missing,
-            missingFiles: ["TextDecoder_v2.mlmodelc"]
-        )
-        let installedLarge = ModelArtifactStatus(
-            descriptor: .whisperLargeV3ANE,
-            isInstalled: true,
-            installedDirectoryPath: "/models/whisper-large",
+            installedDirectoryPath: "/models/cohere",
             resolvedSource: .userModelsStore,
             missingFiles: []
         )
@@ -430,29 +395,29 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
         )
 
         // All missing, not suppressed
-        XCTAssertTrue(StartupModelPromptPolicy.shouldPresentPrompt(statuses: [missingWhisper, missingLarge, missingLLM, missingVAD], userSuppressed: false))
+        XCTAssertTrue(StartupModelPromptPolicy.shouldPresentPrompt(statuses: [missingCohere, missingLLM, missingVAD], userSuppressed: false))
         XCTAssertEqual(
-            StartupModelPromptPolicy.defaultSelectedModelIDs(from: [missingWhisper, missingLarge, missingLLM, missingVAD]),
-            [.whisperLargeV3TurboANE, .whisperLargeV3ANE, .qwen3Instruct1_7BQ4, .sileroVAD]
+            StartupModelPromptPolicy.defaultSelectedModelIDs(from: [missingCohere, missingLLM, missingVAD]),
+            [.cohere2NanoANE, .qwen3Instruct1_7BQ4, .sileroVAD]
         )
         XCTAssertEqual(
-            StartupModelPromptPolicy.estimatedDownloadMB(for: [.whisperLargeV3TurboANE, .whisperLargeV3ANE, .qwen3Instruct1_7BQ4, .sileroVAD, .whisperLargeV3TurboANE]),
-            1550 + 2950 + 950 + 1
+            StartupModelPromptPolicy.estimatedDownloadMB(for: [.cohere2NanoANE, .qwen3Instruct1_7BQ4, .sileroVAD, .cohere2NanoANE]),
+            870 + 950 + 1
         )
 
         // Partially missing
-        XCTAssertTrue(StartupModelPromptPolicy.shouldPresentPrompt(statuses: [installedWhisper, installedLarge, missingLLM, installedVAD], userSuppressed: false))
+        XCTAssertTrue(StartupModelPromptPolicy.shouldPresentPrompt(statuses: [installedCohere, missingLLM, installedVAD], userSuppressed: false))
         XCTAssertEqual(
-            StartupModelPromptPolicy.defaultSelectedModelIDs(from: [installedWhisper, installedLarge, missingLLM, installedVAD]),
+            StartupModelPromptPolicy.defaultSelectedModelIDs(from: [installedCohere, missingLLM, installedVAD]),
             [.qwen3Instruct1_7BQ4]
         )
 
         // All installed
-        XCTAssertFalse(StartupModelPromptPolicy.shouldPresentPrompt(statuses: [installedWhisper, installedLarge, installedLLM, installedVAD], userSuppressed: false))
-        XCTAssertEqual(StartupModelPromptPolicy.defaultSelectedModelIDs(from: [installedWhisper, installedLarge, installedLLM, installedVAD]), [])
+        XCTAssertFalse(StartupModelPromptPolicy.shouldPresentPrompt(statuses: [installedCohere, installedLLM, installedVAD], userSuppressed: false))
+        XCTAssertEqual(StartupModelPromptPolicy.defaultSelectedModelIDs(from: [installedCohere, installedLLM, installedVAD]), [])
 
         // Suppressed or empty
-        XCTAssertFalse(StartupModelPromptPolicy.shouldPresentPrompt(statuses: [missingWhisper, missingLarge, missingLLM], userSuppressed: true))
+        XCTAssertFalse(StartupModelPromptPolicy.shouldPresentPrompt(statuses: [missingCohere, missingLLM], userSuppressed: true))
         XCTAssertFalse(StartupModelPromptPolicy.shouldPresentPrompt(statuses: [], userSuppressed: false))
         XCTAssertEqual(StartupModelPromptPolicy.estimatedDownloadMB(for: []), 0)
 
@@ -463,30 +428,25 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
         let env = [
             "SKYDIVE_MODELS_DIR": modelsDir.path,
             "SKYDIVE_REPO_ROOT": dir.appendingPathComponent("no-repo").path,
-            "SKYDIVE_WHISPER_V2_HF_REPO": "example/skydive-whisper-v2",
+            "SKYDIVE_COHERE2_NANO_V2_HF_REPO": "example/skydive-cohere-v2",
         ]
-        let whisperTreeJSON = """
+        let cohereTreeJSON = """
         [
-          {"type":"file","path":"whisper-large-v3-turbo-ane/MelSpectrogram.mlmodelc/model.mil","size":3},
-          {"type":"file","path":"whisper-large-v3-turbo-ane/AudioEncoder.mlmodelc/model.mil","size":3},
-          {"type":"file","path":"whisper-large-v3-turbo-ane/CrossKVProjector_v2.mlmodelc/model.mil","size":3},
-          {"type":"file","path":"whisper-large-v3-turbo-ane/TextDecoder_v2.mlmodelc/model.mil","size":3},
-          {"type":"file","path":"whisper-large-v3-turbo-ane/decoder_token_embeddings.bin","size":4},
-          {"type":"file","path":"whisper-large-v3-turbo-ane/decoder_pos_embeddings.bin","size":4},
-          {"type":"file","path":"whisper-large-v3-turbo-ane/v2_config.json","size":2}
+          {"type":"file","path":"cohere-transcribe-2.0-nano-ane/CohereEncoder_v2.mlmodelc/model.mil","size":3},
+          {"type":"file","path":"cohere-transcribe-2.0-nano-ane/CohereDecoder_v2.mlmodelc/model.mil","size":3},
+          {"type":"file","path":"cohere-transcribe-2.0-nano-ane/decoder_token_embeddings.bin","size":4},
+          {"type":"file","path":"cohere-transcribe-2.0-nano-ane/cohere_ane_config.json","size":2},
+          {"type":"file","path":"cohere-transcribe-2.0-nano-ane/tokenizer.json","size":2}
         ]
         """
         let transport = MockModelDownloadTransport(
-            jsonResponses: ["skydive-whisper-v2/tree/main/whisper-large-v3-turbo-ane": (Data(whisperTreeJSON.utf8), 200)],
+            jsonResponses: ["skydive-cohere-v2/tree/main/cohere-transcribe-2.0-nano-ane": (Data(cohereTreeJSON.utf8), 200)],
             fileResponses: [
-                "MelSpectrogram.mlmodelc/model.mil": Data("mel".utf8),
-                "AudioEncoder.mlmodelc/model.mil": Data("enc".utf8),
-                "CrossKVProjector_v2.mlmodelc/model.mil": Data("ckv".utf8),
-                "TextDecoder_v2.mlmodelc/model.mil": Data("dec2".utf8),
+                "CohereEncoder_v2.mlmodelc/model.mil": Data("enc".utf8),
+                "CohereDecoder_v2.mlmodelc/model.mil": Data("dec".utf8),
                 "decoder_token_embeddings.bin": Data([1, 2, 3, 4]),
-                "decoder_pos_embeddings.bin": Data([1, 2, 3, 4]),
-                "v2_config.json": Data("{}".utf8),
-                "whisper-large-v3-turbo/resolve/main/tokenizer.json": Data("{}".utf8),
+                "cohere_ane_config.json": Data("{}".utf8),
+                "cohere-transcribe-2.0-nano-ane/tokenizer.json": Data("{}".utf8),
             ]
         )
         let manager = SkydiveModelManager(transport: transport, environment: env)
@@ -494,81 +454,42 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
         _ = try await manager.downloadModels([], force: true)
         XCTAssertEqual(transport.downloadCallCount, 0)
 
-        let statuses = try await manager.downloadModels([.whisperLargeV3TurboANE, .whisperLargeV3TurboANE], force: true)
-        XCTAssertEqual(transport.downloadCallCount, 8) // 7 V2 files + 1 tokenizer.json (deduplicated!)
-        XCTAssertEqual(statuses.first(where: { $0.id == .whisperLargeV3TurboANE })?.resolvedSource, .userModelsStore)
-        XCTAssertTrue(statuses.first(where: { $0.id == .whisperLargeV3TurboANE })?.isInstalled == true)
-        // Unselected LLM & Large-v3 must NOT have been downloaded into modelsDir.
+        let statuses = try await manager.downloadModels([.cohere2NanoANE, .cohere2NanoANE], force: true)
+        XCTAssertEqual(transport.downloadCallCount, 5)
+        XCTAssertEqual(statuses.first(where: { $0.id == .cohere2NanoANE })?.resolvedSource, .userModelsStore)
+        XCTAssertTrue(statuses.first(where: { $0.id == .cohere2NanoANE })?.isInstalled == true)
         XCTAssertFalse(FileManager.default.fileExists(atPath: modelsDir.appendingPathComponent("qwen3-1.7b-4bit").path))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: modelsDir.appendingPathComponent("whisper-large-v3-ane").path))
     }
 
-    func testDefaultWhisperDownloadUsesOfficialHuggingFaceReposAndDeletesSafetensors() async throws {
+    func testDefaultCohereDownloadUsesOfficialHuggingFaceRepoAndDeletesSafetensors() async throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let modelsDir = dir.appendingPathComponent("models", isDirectory: true)
-        let turboLayout = WhisperV2ModelLayout(
-            variantName: "large-v3-turbo",
-            nMels: 4, dModel: 8, dFF: 16, nHeads: 2,
-            encLayers: 1, decLayers: 1, audioFrames: 4,
-            vocabSize: 8, maxDecSeq: 6, maxSourcePositions: 8,
-            prefillT: 4, verifyT: 0, stackedState: false
-        )
-        let largeLayout = WhisperV2ModelLayout(
-            variantName: "large-v3",
-            nMels: 4, dModel: 8, dFF: 16, nHeads: 2,
-            encLayers: 1, decLayers: 2, audioFrames: 4,
-            vocabSize: 8, maxDecSeq: 6, maxSourcePositions: 8,
-            prefillT: 4, verifyT: 2, stackedState: true
-        )
+        let tinyLayout = Cohere2NanoANEBackendTests.makeTinyCohereLayout()
+        let sfURL = dir.appendingPathComponent("cohere.safetensors")
+        try Cohere2NanoANEBackendTests.writeSyntheticCohereSafetensors(to: sfURL, layout: tinyLayout)
+        let sfData = try Data(contentsOf: sfURL)
+        let sfHash = SHA256.hash(data: sfData).map { String(format: "%02x", $0) }.joined()
 
-        let turboSFURL = dir.appendingPathComponent("turbo.safetensors")
-        try WhisperSafetensorsToCoreMLV2ConverterTests.writeSyntheticWhisperSafetensors(to: turboSFURL, layout: turboLayout, style: .huggingFaceF16)
-        let turboSFData = try Data(contentsOf: turboSFURL)
-        let turboSFHash = SHA256.hash(data: turboSFData).map { String(format: "%02x", $0) }.joined()
-
-        let largeSFURL = dir.appendingPathComponent("large.safetensors")
-        try WhisperSafetensorsToCoreMLV2ConverterTests.writeSyntheticWhisperSafetensors(to: largeSFURL, layout: largeLayout, style: .huggingFaceF16)
-        let largeSFData = try Data(contentsOf: largeSFURL)
-        let largeSFHash = SHA256.hash(data: largeSFData).map { String(format: "%02x", $0) }.joined()
-
-        let melTree = """
+        let treeJSON = """
         [
-          {"type":"file","path":"\(SkydiveModelManager.whisperMelCoreMLSubdir)/model.mil","size":3}
+          {"type":"file","path":"model.safetensors","size":\(sfData.count),"lfs":{"oid":"\(sfHash)"}}
         ]
         """
-        let turboTree = """
-        [
-          {"type":"file","path":"model.safetensors","size":\(turboSFData.count),"lfs":{"oid":"\(turboSFHash)"}}
-        ]
-        """
-        let largeTree = """
-        [
-          {"type":"file","path":"model.safetensors","size":\(largeSFData.count),"lfs":{"oid":"\(largeSFHash)"}}
-        ]
-        """
-
         let transport = MockModelDownloadTransport(
             jsonResponses: [
-                "argmaxinc/whisperkit-coreml/tree/main/\(SkydiveModelManager.whisperMelCoreMLSubdir)": (Data(melTree.utf8), 200),
-                "openai/whisper-large-v3-turbo/tree/main": (Data(turboTree.utf8), 200),
-                "openai/whisper-large-v3/tree/main": (Data(largeTree.utf8), 200),
+                "CohereLabs/cohere-transcribe-2.0-nano/tree/main": (Data(treeJSON.utf8), 200),
             ],
             fileResponses: [
-                "MelSpectrogram.mlmodelc/model.mil": Data("mel".utf8),
-                "openai/whisper-large-v3-turbo/resolve/main/tokenizer.json": Data("{}".utf8),
-                "openai/whisper-large-v3-turbo/resolve/main/config.json": Data("{}".utf8),
-                "openai/whisper-large-v3-turbo/resolve/main/generation_config.json": Data("{}".utf8),
-                "openai/whisper-large-v3-turbo/resolve/main/model.safetensors": turboSFData,
-                "openai/whisper-large-v3/resolve/main/tokenizer.json": Data("{}".utf8),
-                "openai/whisper-large-v3/resolve/main/config.json": Data("{}".utf8),
-                "openai/whisper-large-v3/resolve/main/generation_config.json": Data("{}".utf8),
-                "openai/whisper-large-v3/resolve/main/model.safetensors": largeSFData,
+                "CohereLabs/cohere-transcribe-2.0-nano/resolve/main/tokenizer.json": Data("{}".utf8),
+                "CohereLabs/cohere-transcribe-2.0-nano/resolve/main/config.json": Data("{}".utf8),
+                "CohereLabs/cohere-transcribe-2.0-nano/resolve/main/generation_config.json": Data("{}".utf8),
+                "CohereLabs/cohere-transcribe-2.0-nano/resolve/main/preprocessor_config.json": Data("{}".utf8),
+                "CohereLabs/cohere-transcribe-2.0-nano/resolve/main/model.safetensors": sfData,
             ]
         )
 
-        // No SKYDIVE_WHISPER_V2_HF_REPO or archive URL overrides set -> exercises true default path.
         let env = [
             "SKYDIVE_MODELS_DIR": modelsDir.path,
             "SKYDIVE_REPO_ROOT": dir.appendingPathComponent("no-repo").path,
@@ -576,47 +497,33 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
         let manager = SkydiveModelManager(
             transport: transport,
             environment: env,
-            whisperTurboLayout: turboLayout,
-            whisperLargeV3Layout: largeLayout
+            cohere2NanoLayout: tinyLayout
         )
 
-        let turboStatus = try await manager.downloadModel(.whisperLargeV3TurboANE, force: true)
-        XCTAssertTrue(turboStatus.isInstalled, "Missing: \(turboStatus.missingFiles)")
-        XCTAssertEqual(turboStatus.resolvedSource, .userModelsStore)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: modelsDir.appendingPathComponent("whisper-large-v3-turbo-ane/model.safetensors").path))
-
-        let largeStatus = try await manager.downloadModel(.whisperLargeV3ANE, force: true)
-        XCTAssertTrue(largeStatus.isInstalled, "Missing: \(largeStatus.missingFiles)")
-        XCTAssertEqual(largeStatus.resolvedSource, .userModelsStore)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: modelsDir.appendingPathComponent("whisper-large-v3-ane/model.safetensors").path))
-
-        // Assert zero requests ever went to GitHub releases/download/models-v2/
-        let allURLs = transport.requestedURLs
-        XCTAssertFalse(allURLs.contains { $0.contains("releases/download/models-v2") }, "Unexpected GitHub models-v2 URL: \(allURLs)")
-        XCTAssertTrue(allURLs.contains { $0.contains("huggingface.co/openai/whisper-large-v3-turbo/resolve/main/model.safetensors") })
-        XCTAssertTrue(allURLs.contains { $0.contains("huggingface.co/openai/whisper-large-v3/resolve/main/model.safetensors") })
-        XCTAssertTrue(allURLs.contains { $0.contains("huggingface.co/argmaxinc/whisperkit-coreml/") })
+        let status = try await manager.downloadModel(.cohere2NanoANE, force: true)
+        XCTAssertTrue(status.isInstalled, "Missing: \(status.missingFiles)")
+        XCTAssertEqual(status.resolvedSource, .userModelsStore)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: modelsDir.appendingPathComponent("cohere-transcribe-2.0-nano-ane/model.safetensors").path))
+        XCTAssertTrue(transport.requestedURLs.contains { $0.contains("huggingface.co/CohereLabs/cohere-transcribe-2.0-nano/resolve/main/model.safetensors") })
 
         // SHA-256 mismatch aborts cleanly and leaves zero .staging-* dirs
         let badTree = """
         [
-          {"type":"file","path":"model.safetensors","size":\(turboSFData.count),"lfs":{"oid":"0000000000000000000000000000000000000000000000000000000000000000"}}
+          {"type":"file","path":"model.safetensors","size":\(sfData.count),"lfs":{"oid":"0000000000000000000000000000000000000000000000000000000000000000"}}
         ]
         """
         let badTransport = MockModelDownloadTransport(
             jsonResponses: [
-                "argmaxinc/whisperkit-coreml/tree/main/\(SkydiveModelManager.whisperMelCoreMLSubdir)": (Data(melTree.utf8), 200),
-                "openai/whisper-large-v3-turbo/tree/main": (Data(badTree.utf8), 200),
+                "CohereLabs/cohere-transcribe-2.0-nano/tree/main": (Data(badTree.utf8), 200),
             ],
             fileResponses: [
-                "MelSpectrogram.mlmodelc/model.mil": Data("mel".utf8),
-                "openai/whisper-large-v3-turbo/resolve/main/tokenizer.json": Data("{}".utf8),
-                "openai/whisper-large-v3-turbo/resolve/main/model.safetensors": turboSFData,
+                "CohereLabs/cohere-transcribe-2.0-nano/resolve/main/tokenizer.json": Data("{}".utf8),
+                "CohereLabs/cohere-transcribe-2.0-nano/resolve/main/model.safetensors": sfData,
             ]
         )
-        let badManager = SkydiveModelManager(transport: badTransport, environment: env, whisperTurboLayout: turboLayout)
+        let badManager = SkydiveModelManager(transport: badTransport, environment: env, cohere2NanoLayout: tinyLayout)
         do {
-            _ = try await badManager.downloadModel(.whisperLargeV3TurboANE, force: true)
+            _ = try await badManager.downloadModel(.cohere2NanoANE, force: true)
             XCTFail("Expected checksum mismatch")
         } catch let err as ModelDownloadError {
             if case .checksumMismatch = err {} else { XCTFail("Wrong error: \(err)") }

@@ -443,10 +443,10 @@ public enum SkydiveMemoryBudgetMode: String, Codable, Sendable, CaseIterable, Eq
                 hardBudgetMB: Self.lowMemoryHardBudgetMB,
                 components: [
                     SystemMemoryComponentBudget(
-                        name: "Whisper Large v3 Full V2 (or Speculative Pair w/ mutex)",
-                        activeMB: 1850,
-                        idleMB: 1850,
-                        notes: "Dynamic allocator: keeps Speculative Pair (Large-v3 + Turbo) when LLM Cleanup is OFF (strict Turbo <-> Context-LLM mutex), else standalone Large-v3 Full (no unused verifyModel)"
+                        name: "Cohere Transcribe 2 Nano Pure-ANE (B=4 AC Ctx)",
+                        activeMB: 717,
+                        idleMB: 571,
+                        notes: "Pure ANE (0% GPU) + Aho-Corasick context biasing + EN+DE+12 auto-LID; ~530 MB disk"
                     ),
                     SystemMemoryComponentBudget(
                         name: "Qwen3-1.7B-4bit (Shared Q4 Metal, --no-ane --low-memory)",
@@ -468,15 +468,15 @@ public enum SkydiveMemoryBudgetMode: String, Codable, Sendable, CaseIterable, Eq
                 hardBudgetMB: Self.fullPerformanceBudgetMB,
                 components: [
                     SystemMemoryComponentBudget(
-                        name: "Whisper Large v3 + Turbo V2 Speculative Pair",
-                        activeMB: 3400,
-                        idleMB: 3400,
-                        notes: "Concurrent Turbo V2 draft + Large-v3 V2 lossless verifier"
+                        name: "Cohere Transcribe 2 Nano Pure-ANE (B=4 AC Ctx)",
+                        activeMB: 717,
+                        idleMB: 571,
+                        notes: "Pure ANE (0% GPU) + Aho-Corasick context biasing + EN+DE+12 auto-LID; ~530 MB disk"
                     ),
                     SystemMemoryComponentBudget(
                         name: "Qwen3-1.7B Metal+ANE (Refiner + Context Summarizer)",
-                        activeMB: 3560,
-                        idleMB: 3560,
+                        activeMB: 2560,
+                        idleMB: 2560,
                         notes: "Persistent warm stdio LLM engines for instant latency"
                     ),
                     SystemMemoryComponentBudget(
@@ -653,10 +653,8 @@ public enum WindowContextLLMPreference {
 
 /// Dynamic STT tier chosen by the 4 GB Low-Memory allocator for the current workload features.
 public enum LowMemorySTTSelection: String, Codable, Sendable, Equatable {
-    /// Full Whisper Large-v3 + Turbo V2 speculative pair (~176 ms post-hangover, 100% Large-v3 accuracy).
-    case speculativePair = "speculative_pair"
-    /// Standalone Whisper Large-v3 Full V2 (100% Large-v3 accuracy, skips unused 3rd `verifyModel`).
-    case standaloneLargeV3 = "standalone_large_v3"
+    /// Cohere Transcribe 2 Nano Pure-ANE + Aho-Corasick Ctx (B=4) + Silero VAD (~717 MB peak RSS).
+    case cohere2NanoANE = "cohere_2_nano_ane"
 }
 
 /// Workload feature flags driving the dynamic 4 GB RAM budget allocator.
@@ -690,7 +688,7 @@ public struct LowMemoryWorkloadFeatures: Codable, Sendable, Equatable {
     )
 }
 
-/// Deterministic dynamic 4 GB budget allocation plan guaranteeing best STT model + zero overlap.
+/// Deterministic dynamic 4 GB budget allocation plan guaranteeing Cohere 2 Nano Pure-ANE + zero RAM pressure.
 public struct LowMemoryAllocationPlan: Codable, Sendable, Equatable {
     public let features: LowMemoryWorkloadFeatures
     public let sttSelection: LowMemorySTTSelection
@@ -710,59 +708,56 @@ public struct LowMemoryAllocationPlan: Codable, Sendable, Equatable {
     public static func resolve(for features: LowMemoryWorkloadFeatures) -> LowMemoryAllocationPlan {
         let hardBudget = SkydiveMemoryBudgetMode.lowMemoryHardBudgetMB
         if !features.requiresContinuousLLM && !features.windowContextLLMEnabled {
-            // Case 1: Direct Dictation, LLM Cleanup OFF, Context LLM OFF -> full 3.8 GB to STT
             return LowMemoryAllocationPlan(
                 features: features,
-                sttSelection: .speculativePair,
-                loadWhisperVerifyModel: true,
+                sttSelection: .cohere2NanoANE,
+                loadWhisperVerifyModel: false,
                 useDrafterContextMutex: false,
                 pauseContextLLMWhileListening: true,
                 contextLLMUnloadImmediatelyAfterSummary: false,
                 neuralVADEnabled: true,
                 llmBudgetMB: 0,
-                sttBudgetMB: 3816,
+                sttBudgetMB: 900,
                 appOverheadMB: 280,
-                estimatedPeakMB: 3380,
-                estimatedIdleMB: 3380,
-                fitsWithinHardBudget: 3380 <= hardBudget,
-                summaryLabel: "Large-v3 + Turbo Speculative Pair · 0 MB LLM"
+                estimatedPeakMB: 997,
+                estimatedIdleMB: 851,
+                fitsWithinHardBudget: 997 <= hardBudget,
+                summaryLabel: "Cohere 2 Nano Pure-ANE (B=4 AC Ctx) · 0 MB LLM"
             )
         }
         if !features.requiresContinuousLLM && features.windowContextLLMEnabled {
-            // Case 2: Direct Dictation, LLM Cleanup OFF, Context LLM ON -> strict Turbo <-> Context-LLM mutex
             return LowMemoryAllocationPlan(
                 features: features,
-                sttSelection: .speculativePair,
-                loadWhisperVerifyModel: true,
-                useDrafterContextMutex: true,
+                sttSelection: .cohere2NanoANE,
+                loadWhisperVerifyModel: false,
+                useDrafterContextMutex: false,
                 pauseContextLLMWhileListening: true,
                 contextLLMUnloadImmediatelyAfterSummary: true,
                 neuralVADEnabled: true,
                 llmBudgetMB: 1310,
-                sttBudgetMB: 3816,
+                sttBudgetMB: 900,
                 appOverheadMB: 280,
-                estimatedPeakMB: 3450,
-                estimatedIdleMB: 3380,
-                fitsWithinHardBudget: 3450 <= hardBudget,
-                summaryLabel: "Large-v3 + Turbo Spec Pair + Non-Overlapping Context LLM"
+                estimatedPeakMB: 2307,
+                estimatedIdleMB: 851,
+                fitsWithinHardBudget: 2307 <= hardBudget,
+                summaryLabel: "Cohere 2 Nano Pure-ANE + Context LLM (≤2.3 GB)"
             )
         }
-        // Cases 3 & 4: Cleanup ON or Agent + Dictation -> standalone Large-v3 + shared Q4 --low-memory LLM
         return LowMemoryAllocationPlan(
             features: features,
-            sttSelection: .standaloneLargeV3,
+            sttSelection: .cohere2NanoANE,
             loadWhisperVerifyModel: false,
             useDrafterContextMutex: false,
             pauseContextLLMWhileListening: true,
             contextLLMUnloadImmediatelyAfterSummary: false,
             neuralVADEnabled: true,
             llmBudgetMB: 1310,
-            sttBudgetMB: 2506,
+            sttBudgetMB: 900,
             appOverheadMB: 280,
-            estimatedPeakMB: 3340,
-            estimatedIdleMB: 2030,
-            fitsWithinHardBudget: 3340 <= hardBudget,
-            summaryLabel: "Standalone Large-v3 Full + Shared Q4 LLM"
+            estimatedPeakMB: 2307,
+            estimatedIdleMB: 851,
+            fitsWithinHardBudget: 2307 <= hardBudget,
+            summaryLabel: "Cohere 2 Nano Pure-ANE + Shared Q4 LLM (≤2.3 GB)"
         )
     }
 }

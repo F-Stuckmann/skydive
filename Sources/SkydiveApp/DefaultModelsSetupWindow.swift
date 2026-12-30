@@ -67,7 +67,7 @@ public struct DefaultModelsSetupView: View {
                 .foregroundStyle(.secondary)
 
             Toggle(
-                "Low Memory Mode (≤ 4 GB RAM · dynamic budget, always best Whisper)",
+                "Low Memory Mode (≤ 4 GB RAM · Cohere 2 Nano Pure-ANE)",
                 isOn: Binding(
                     get: { viewModel.state.lowMemoryModeEnabled },
                     set: { newValue in

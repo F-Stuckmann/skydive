@@ -334,7 +334,7 @@ final class WhisperSafetensorsToCoreMLV2ConverterTests: XCTestCase {
         defer { try? fm.removeItem(at: root) }
 
         let modelsDir = root.appendingPathComponent("models", isDirectory: true)
-        let turboDir = modelsDir.appendingPathComponent(DefaultModelID.whisperLargeV3TurboANE.rawValue, isDirectory: true)
+        let turboDir = modelsDir.appendingPathComponent("whisper-large-v3-turbo-ane", isDirectory: true)
         let decDir = turboDir.appendingPathComponent("TextDecoder_v2.mlmodelc", isDirectory: true)
         try fm.createDirectory(at: turboDir.appendingPathComponent("MelSpectrogram.mlmodelc"), withIntermediateDirectories: true)
         try fm.createDirectory(at: turboDir.appendingPathComponent("AudioEncoder_v2.mlmodelc"), withIntermediateDirectories: true)
@@ -345,30 +345,22 @@ final class WhisperSafetensorsToCoreMLV2ConverterTests: XCTestCase {
         try Data("{}".utf8).write(to: turboDir.appendingPathComponent("tokenizer.json"))
 
         let cfg = WhisperCoreMLANEConfiguration(variant: .largeV3Turbo, modelDirectory: turboDir.path, allowLegacyV1: false)
-        let manager = SkydiveModelManager(environment: [
-            "SKYDIVE_MODELS_DIR": modelsDir.path,
-            "SKYDIVE_REPO_ROOT": root.path,
-        ])
 
         // 1. Mock directory without model.mil remains valid (backward compatible with unit tests)
         XCTAssertTrue(cfg.hasANECompatibleDecoderV2StateWrite)
-        XCTAssertTrue(manager.status(for: .whisperLargeV3TurboANE).isInstalled)
+        XCTAssertTrue(cfg.hasV2ComputeBoundArtifacts)
 
         // 2. Broken direct write_state without slice_update is rejected
         let brokenMIL = "program(1.3) { func decode() { write_state(data = add_1, input = self_k_0); } }"
         try brokenMIL.write(to: decDir.appendingPathComponent("model.mil"), atomically: true, encoding: .utf8)
         XCTAssertFalse(cfg.hasANECompatibleDecoderV2StateWrite)
         XCTAssertFalse(cfg.hasV2ComputeBoundArtifacts)
-        let brokenStatus = manager.status(for: .whisperLargeV3TurboANE)
-        XCTAssertFalse(brokenStatus.isInstalled)
-        XCTAssertTrue(brokenStatus.missingFiles.contains { $0.contains("incompatible ANE state op") })
 
         // 3. Valid slice_update + write_state is accepted
         let validMIL = "program(1.3) { func decode() { su = slice_update(x = rs, update = add_1); write_state(data = su, input = self_k_0); } }"
         try validMIL.write(to: decDir.appendingPathComponent("model.mil"), atomically: true, encoding: .utf8)
         XCTAssertTrue(cfg.hasANECompatibleDecoderV2StateWrite)
         XCTAssertTrue(cfg.hasV2ComputeBoundArtifacts)
-        XCTAssertTrue(manager.status(for: .whisperLargeV3TurboANE).isInstalled)
     }
 
     // MARK: - 3. Error & Validation Edge Cases

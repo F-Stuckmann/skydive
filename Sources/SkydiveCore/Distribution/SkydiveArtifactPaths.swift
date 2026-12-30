@@ -339,6 +339,13 @@ public enum SkydiveArtifactPaths {
                 environment: environment,
                 bundle: bundle
             )
+        case "experiments/models/cohere-transcribe-2.0-nano-ane":
+            return resolveModelArtifact(
+                modelRelativeSubpath: "cohere-transcribe-2.0-nano-ane",
+                legacyRelativePath: relativePath,
+                environment: environment,
+                bundle: bundle
+            )
         case "experiments/models/whisper-large-v3-turbo-ane":
             return resolveModelArtifact(
                 modelRelativeSubpath: "whisper-large-v3-turbo-ane",

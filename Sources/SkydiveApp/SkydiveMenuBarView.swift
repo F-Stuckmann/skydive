@@ -610,7 +610,7 @@ public struct SkydiveMenuBarView: View {
     private var lowMemoryModeControl: some View {
         let enabled = viewModel.state.lowMemoryModeEnabled
         let planLabel = viewModel.state.lowMemoryAllocationPlan?.summaryLabel
-            ?? "Dynamic ≤ 4 GB budget: always picks best Whisper model."
+            ?? "Cohere 2 Nano Pure-ANE + Silero VAD (≤ 2.3 GB total)."
         return VStack(alignment: .leading, spacing: 2) {
             Toggle(
                 isOn: Binding(
@@ -641,7 +641,7 @@ public struct SkydiveMenuBarView: View {
             Text(
                 enabled
                     ? planLabel
-                    : "Full performance: Whisper Large-v3 + Turbo speculative pair + warm LLMs (~6–7 GB RAM)."
+                    : "Full performance: Cohere 2 Nano Pure-ANE (B=4 AC Ctx) + warm LLMs (~2.3 GB RAM)."
             )
             .font(.system(size: 9.5))
             .foregroundStyle(.tertiary)
@@ -661,7 +661,7 @@ public struct SkydiveMenuBarView: View {
                 )
             ) {
                 HStack(spacing: 5) {
-                    Text("GPU Acceleration (Whisper Encoder)")
+                    Text("GPU Acceleration (Speech Encoder)")
                         .font(.system(size: 11))
                     Text(enabled ? "GPU+ANE" : "0% GPU")
                         .font(.system(size: 9, weight: .semibold, design: .monospaced))

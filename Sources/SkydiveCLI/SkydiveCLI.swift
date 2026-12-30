@@ -30,6 +30,8 @@ struct SkydiveCLI {
             await runDictate(args: rest)
         case "eval":
             await runEval(args: rest)
+        case "eval-cohere":
+            await runEvalCohere(args: rest)
         case "export-finetune":
             runExportFineTune(args: rest)
         case "logs":
@@ -3534,11 +3536,10 @@ struct SkydiveCLI {
                 print("  STT          : \(speechA.backendName)")
                 await speechA.prewarm()
                 let snapPair = SkydiveProcessMemoryMonitor.measureSystemFootprint(childPIDs: [], budgetMode: mode)
-                print(String(format: "  Pair Warm    : app=%.1f MB / %d MB [%@]", snapPair.appMB, snapPair.budgetMB, snapPair.isWithinBudget ? "PASS" : "FAIL"))
+                print(String(format: "  STT Warm     : app=%.1f MB / %d MB [%@]", snapPair.appMB, snapPair.budgetMB, snapPair.isWithinBudget ? "PASS" : "FAIL"))
                 overallPass = overallPass && snapPair.isWithinBudget
 
-                // Execute strict mutex: suspend Turbo drafter -> run Qwen3 Q4 --low-memory -> measure -> shutdown -> resume Turbo
-                await speechA.suspendDrafterForLowMemoryLLM()
+                // Run Qwen3 Q4 --low-memory alongside Cohere 2 Nano Pure-ANE (no drafter suspend needed!)
                 var ctxRan = false
                 if let ctx = ctxBackendA {
                     do {
@@ -3550,19 +3551,18 @@ struct SkydiveCLI {
                 }
                 let ctxPIDs = await (ctxBackendA?.activeChildProcessIDs() ?? [])
                 let snapMutex = SkydiveProcessMemoryMonitor.measureSystemFootprint(childPIDs: ctxPIDs, budgetMode: mode)
-                print(String(format: "  Mutex Peak   : app=%.1f MB + llm=%.1f MB = %.1f MB / %d MB (ctxRan=%@) [%@]",
+                print(String(format: "  Co-Run Peak  : app=%.1f MB + llm=%.1f MB = %.1f MB / %d MB (ctxRan=%@) [%@]",
                              snapMutex.appMB, snapMutex.childMB, snapMutex.totalMB, snapMutex.budgetMB,
                              ctxRan ? "YES" : "NO", snapMutex.isWithinBudget ? "PASS" : "FAIL"))
                 overallPass = overallPass && snapMutex.isWithinBudget
                 await ctxBackendA?.shutdown()
-                await speechA.resumeDrafterAfterLowMemoryLLM()
                 await speechA.unloadModels()
             }
 
             // Check B: Case 3 (LLM Cleanup ON / Agent Mode)
-            // Standalone Large-v3 Full V2 (no unused verifyModel) + shared Q4 --low-memory LLM
+            // Cohere 2 Nano Pure-ANE + shared Q4 --low-memory LLM
             do {
-                print("\n[Check B] Case 3 — Standalone Large-v3 Full + Shared Q4 --low-memory LLM")
+                print("\n[Check B] Case 3 — Cohere 2 Nano Pure-ANE + Shared Q4 --low-memory LLM")
                 let planB = LowMemoryAllocationPlan.resolve(
                     for: LowMemoryWorkloadFeatures(
                         deliveryMode: .directCursorDictation,
@@ -3657,18 +3657,14 @@ struct SkydiveCLI {
                     if idx + 1 < rest.count {
                         let raw = rest[idx + 1].lowercased()
                         idx += 1
-                        if raw == "whisper-turbo" || raw == DefaultModelID.whisperLargeV3TurboANE.rawValue {
-                            selectedModel = .whisperLargeV3TurboANE
-                        } else if raw == "whisper-large" || raw == DefaultModelID.whisperLargeV3ANE.rawValue {
-                            selectedModel = .whisperLargeV3ANE
-                        } else if raw == "whisper" {
-                            selectedModel = nil
+                        if raw == "cohere" || raw == "cohere2" || raw == "cohere-nano" || raw == DefaultModelID.cohere2NanoANE.rawValue {
+                            selectedModel = .cohere2NanoANE
                         } else if raw == "llm" || raw == "qwen" || raw == "qwen3" || raw == DefaultModelID.qwen3Instruct1_7BQ4.rawValue {
                             selectedModel = .qwen3Instruct1_7BQ4
                         } else if raw == "vad" || raw == "silero" || raw == "silero-vad" || raw == DefaultModelID.sileroVAD.rawValue {
                             selectedModel = .sileroVAD
                         } else {
-                            fputs("Unknown model '\(raw)'. Expected: whisper-turbo | whisper-large | whisper | llm | silero-vad\n", stderr)
+                            fputs("Unknown model '\(raw)'. Expected: cohere | llm | silero-vad\n", stderr)
                             exit(1)
                         }
                     }
@@ -3702,7 +3698,7 @@ struct SkydiveCLI {
             }
 
         default:
-            fputs("Usage: skydive models <status|download [--default|--low-memory|--all|--model whisper-turbo|whisper-large|whisper|llm|silero-vad] [--force]>\n", stderr)
+            fputs("Usage: skydive models <status|download [--default|--low-memory|--all|--model cohere|llm|silero-vad] [--force]>\n", stderr)
             exit(1)
         }
     }
@@ -3981,6 +3977,240 @@ struct SkydiveCLI {
         }
     }
 
+    private static func runEvalCohere(args: [String]) async {
+        let env = ProcessInfo.processInfo.environment
+        var wavOverride: String?
+        var convertSrc: String?
+        var convertDst: String?
+        var idx = 0
+        while idx < args.count {
+            if args[idx] == "--wav", idx + 1 < args.count {
+                wavOverride = args[idx + 1]
+                idx += 1
+            } else if args[idx] == "--convert-safetensors", idx + 2 < args.count {
+                convertSrc = args[idx + 1]
+                convertDst = args[idx + 2]
+                idx += 2
+            }
+            idx += 1
+        }
+        if let src = convertSrc, let dst = convertDst {
+            let srcURL = URL(fileURLWithPath: src)
+            let dstURL = URL(fileURLWithPath: dst, isDirectory: true)
+            let t0 = CFAbsoluteTimeGetCurrent()
+            do {
+                try Cohere2NanoSafetensorsToCoreMLV2Converter.convert(
+                    safetensorsURL: srcURL,
+                    outputDirectory: dstURL,
+                    layout: .cohere2Nano
+                ) { frac, msg in
+                    fputs(String(format: "[%3d%%] %@\n", Int(frac * 100.0), msg), stderr)
+                }
+                let srcDir = srcURL.deletingLastPathComponent()
+                let fm = FileManager.default
+                for name in ["tokenizer.json", "config.json", "generation_config.json", "preprocessor_config.json"] {
+                    let s = srcDir.appendingPathComponent(name).resolvingSymlinksInPath()
+                    let d = dstURL.appendingPathComponent(name)
+                    if fm.fileExists(atPath: s.path) {
+                        try? fm.removeItem(at: d)
+                        try? fm.copyItem(at: s, to: d)
+                    }
+                }
+                print(String(format: "Converted Cohere 2 Nano Pure-ANE bundle in %.1fs -> %@", CFAbsoluteTimeGetCurrent() - t0, dstURL.path))
+            } catch {
+                fputs("Conversion failed: \(error.localizedDescription)\n", stderr)
+                exit(1)
+            }
+            return
+        }
+        guard let cfg = Cohere2NanoANEConfiguration.fromEnvironment(env) else {
+            fputs("Cohere 2 Nano CoreML ANE bundle not found. Run `skydive models download --model cohere` or set SKYDIVE_COHERE_ANE_DIR.\n", stderr)
+            exit(1)
+        }
+        let engine: Cohere2NanoANEEngine
+        do {
+            engine = try Cohere2NanoANEEngine(configuration: cfg)
+        } catch {
+            fputs("Failed to load Cohere 2 Nano engine: \(error.localizedDescription)\n", stderr)
+            exit(1)
+        }
+
+        if let wavPath = wavOverride {
+            let url = URL(fileURLWithPath: wavPath)
+            guard let data = try? Data(contentsOf: url),
+                  let samples = CohereMelSpectrogramExtractor.decodePCM16WAVToMono16k(data)
+            else {
+                fputs("Failed to read 16 kHz PCM16 WAV at \(wavPath)\n", stderr)
+                exit(1)
+            }
+            do {
+                let res = try engine.transcribe(samples: samples, contextGraph: nil, applyOfflineVADGate: true, beamSizeOverride: 4)
+                print(String(format: "WAV: %@ (%.2fs) | enc=%.1fms pre=%.1fms dec=%.1fms total=%.1fms | sup=%@ | \"%@\"",
+                             url.lastPathComponent, res.audioDurationSeconds, res.encoderMs, res.prefillMs, res.decodeMs, res.totalMs,
+                             res.suppressedAsSilence ? "YES" : "NO", res.text))
+            } catch {
+                fputs("Eval failed: \(error.localizedDescription)\n", stderr)
+                exit(1)
+            }
+            return
+        }
+
+        // Load canonical 20-clip manifest (today6 + curated8 + leak6) from Benchmarks/transcription_eval.jsonl
+        let benchmarksDir = FlaggedLogPromoter.defaultBenchmarksDirectory(environment: env, fallbackRoot: URL(fileURLWithPath: FileManager.default.currentDirectoryPath))
+        let evalJSONL = benchmarksDir.appendingPathComponent("transcription_eval.jsonl")
+        let evalCases = (try? GoldenBenchmarks.loadJSONL(TranscriptionEvalCase.self, from: evalJSONL)) ?? []
+        let caseByID = Dictionary(uniqueKeysWithValues: evalCases.map { ($0.id, $0) })
+        let advText = "Skydive ASR evaluation using Whisper, Parakeet, Canary, Antigravity, Google Colab, and Claude Code. In socratic-DAG, V1 and V4 communicate via the bank node using sum aggregation; on fix 1 and fix 2 we compare sLSE."
+        let advTerms = ["Parakeet", "Canary", "Skydive", "Antigravity", "Google Colab", "Claude Code", "sum aggregation", "V1", "V4", "fix 1", "sLSE"]
+        let specs: [(id: String, cohort: String, title: String, rawCtx: String, expOverride: String?)] = [
+            ("flagged-20261228T112809Z-db5bf7", "today6", "socratic-DAG - nn-instruction-scheduler",
+             "In socratic-DAG, the bank node tracks the current live register count by applying sum aggregation over unscheduled readers without normalization afterwards.",
+             "It can do so with a sum aggregation without any normalization afterwards to get the current live register count."),
+            ("flagged-20261228T102959Z-63a377", "today6", "socratic-DAG - nn-instruction-scheduler",
+             "Virtual register nodes V1 and V4 are not directly connected; they communicate through the shared bank node in the socratic-DAG graph.",
+             "V1 node to the bank node to V4, they can communicate."),
+            ("flagged-20261228T091636Z-035478", "today6", "Socratic Tutor Skill Git ...",
+             "Socratic Tutor summary:\n1. Store progress JSON inside the Git repository.\n2. Track spaced review intervals.\n3. Run diagnostic placement on first launch.\nLet me know if you want more detail on any item.",
+             "Please go into more detail on 3. I don't really understand what you're telling me."),
+            ("flagged-20261228T110331Z-fddf88", "today6", "socratic-DAG - nn-instruction-scheduler",
+             "Assumption 2 claims the model learns instruction latencies even when we mask out the latency region during supervised pretraining.",
+             "I want to see the literature and understand the reasoning why assumption 2 that it actually learns latencies actually holds true if we actually mask out the latency region that it should be learning. I don't think it's actually true now."),
+            ("flagged-20261228T094503Z-8e4598", "today6", "Problem Definition and Gr...",
+             "On fix 2 we switch to sLSE (signed LogSumExp), which operates on the sum-log-scale to keep gradients numerically stable.",
+             "I don't know what the sum-log-scale means, like"),
+            ("flagged-20261228T094234Z-3a967e", "today6", "Problem Definition and Gr...",
+             "Question 1 asks whether adding more attention heads solves the routing bottleneck in Problem Definition, versus changing the objective on fix 2.",
+             "So the solution to 1 is to have more heads, right? It's not actually to do"),
+            ("flagged-20261222T091544Z-78a98a", "curated8", "Antigravity CLI · distillation",
+             "Reviewing the distillation updating process script for the current running thread in Antigravity CLI.", nil),
+            ("flagged-20261222T091630Z-87d0f7", "curated8", "Antigravity CLI · Google Colab Syncing Issues",
+             "Antigravity CLI · Google Colab Syncing Issues — Colab T4 worker currently training and syncing logs via macq.", nil),
+            ("flagged-20261223T170830Z-f89c63", "curated8", "mac-work-scheduler",
+             "macq cloud status: Google Colab pool cap=2, 1 active instance running while second worker waits to boot.", nil),
+            ("flagged-20261222T235029Z-2f9ef8", "curated8", "nn-instruction-scheduler",
+             "Roofline analysis checking FLOP/byte slope to see whether our model reaches the hardware ridge.", nil),
+            ("flagged-20261223T010418Z-bc7afd", "curated8", "nn-instruction-scheduler",
+             "Comparing recurrent RDG bank-state update and Top-16 afterstate reranker against the clean Transformer baseline.", nil),
+            ("flagged-20261223T164357Z-b7a25a", "curated8", "mac-work-scheduler",
+             "When a job finishes on a lower tier worker, macq checks if a higher tier GPU instance is available and closes the lower tier instance.", nil),
+            ("flagged-20261223T184240Z-7bbad0", "curated8", "skydive",
+             "Debugging live streaming dictation pipeline in Skydive with Whisper CoreML on Apple Neural Engine.", nil),
+            ("flagged-20261222T103626Z-db7517", "curated8", "Google Colab Syncing Issues",
+             "Ready to apply the patch and restart the Google Colab worker for Antigravity.", "Do it."),
+            ("flagged-20261224T103710Z-9085f2", "leak6", "Idle", advText, ""),
+            ("flagged-20261224T104409Z-2a54b5", "leak6", "skydive", advText, ""),
+            ("flagged-20261224T105200Z-a2cb5c", "leak6", "mac-work-scheduler", advText, ""),
+            ("flagged-20261224T110031Z-494330", "leak6", "mac-work-scheduler", advText, ""),
+            ("flagged-20261228T095427Z-39b07a", "leak6", "Problem Definition", advText, ""),
+            ("flagged-20261228T093403Z-8a1c2d", "leak6", "Socratic Tutor", advText, ""),
+        ]
+
+        func normWords(_ s: String) -> [String] {
+            let numMap: [String: String] = [
+                "zero": "0", "one": "1", "two": "2", "three": "3", "four": "4",
+                "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9", "ten": "10",
+            ]
+            return TranscriptConsensusAnalyzer.normalizeForComparison(s, mode: .normalizedWords)
+                .split(separator: " ").map { w in numMap[String(w)] ?? String(w) }
+        }
+        func editDist(_ a: [String], _ b: [String]) -> Int {
+            let n = a.count, m = b.count
+            if n == 0 { return m }
+            if m == 0 { return n }
+            var dp = Array(0...m)
+            for i in 1...n {
+                var prev = dp[0]
+                dp[0] = i
+                for j in 1...m {
+                    let temp = dp[j]
+                    dp[j] = (a[i - 1] == b[j - 1]) ? prev : (1 + min(prev, dp[j], dp[j - 1]))
+                    prev = temp
+                }
+            }
+            return dp[m]
+        }
+
+        // Warmup 1 clip
+        if let first = specs.first,
+           let slug = first.id.hasPrefix("flagged-") ? String(first.id.dropFirst(8)) : nil,
+           let data = try? Data(contentsOf: benchmarksDir.appendingPathComponent("samples/flagged/\(slug)/utterance.wav")),
+           let samples = CohereMelSpectrogramExtractor.decodePCM16WAVToMono16k(data)
+        {
+            _ = try? engine.transcribe(samples: samples, contextGraph: nil, applyOfflineVADGate: false, beamSizeOverride: 1)
+        }
+
+        var totErr = 0, totRef = 0, t6Err = 0, t6Ref = 0, c8Err = 0, c8Ref = 0
+        var silFails = 0, leaks = 0
+        var encTimes: [Double] = [], fullTimes: [Double] = [], preTimes: [Double] = []
+
+        for spec in specs {
+            let slug = spec.id.hasPrefix("flagged-") ? String(spec.id.dropFirst(8)) : spec.id
+            let wavURL = benchmarksDir.appendingPathComponent("samples/flagged/\(slug)/utterance.wav")
+            guard let data = try? Data(contentsOf: wavURL),
+                  let samples = CohereMelSpectrogramExtractor.decodePCM16WAVToMono16k(data)
+            else {
+                fputs("WARN: missing WAV \(wavURL.path)\n", stderr)
+                continue
+            }
+            let phrases = ContextPhraseExtractor.extract(
+                fromContextText: spec.rawCtx,
+                title: spec.title,
+                encode: { engine.tokenizer.encode($0) },
+                vocabSize: engine.tokenizer.vocabSize
+            )
+            let graph = AhoCorasickContextGraph.fromPhrases(
+                phrases,
+                encode: { engine.tokenizer.encode($0) },
+                score: cfg.contextBiasScore
+            )
+            let res: CohereANETranscriptionResult
+            do {
+                res = try engine.transcribe(samples: samples, contextGraph: graph, applyOfflineVADGate: true)
+            } catch {
+                fputs("ERR \(spec.id): \(error.localizedDescription)\n", stderr)
+                continue
+            }
+
+            if spec.cohort == "leak6" {
+                let cleaned = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleaned.isEmpty { silFails += 1 }
+                let low = cleaned.lowercased()
+                for t in advTerms where low.contains(t.lowercased()) { leaks += 1; break }
+                print(String(format: "[%@] %-6@ | vad_p=%.2f | sup=%@ | \"%@\"", spec.cohort, slug.suffix(6) as NSString, res.maxVADProbability, res.suppressedAsSilence ? "YES" : "NO", cleaned))
+            } else {
+                let ref = spec.expOverride ?? (caseByID[spec.id]?.expectedTranscript ?? "")
+                let rw = normWords(ref)
+                let hw = normWords(res.text)
+                let ed = editDist(rw, hw)
+                totErr += ed; totRef += rw.count
+                if spec.cohort == "today6" { t6Err += ed; t6Ref += rw.count }
+                else { c8Err += ed; c8Ref += rw.count }
+                encTimes.append(res.encoderMs)
+                preTimes.append(res.prefillMs)
+                fullTimes.append(res.totalMs)
+                print(String(format: "[%@] %-6@ | ed=%2d/%2d | enc=%4.1fms pre=%3.1fms tot=%5.1fms | \"%@\"", spec.cohort, slug.suffix(6) as NSString, ed, rw.count, res.encoderMs, res.prefillMs, res.totalMs, res.text))
+            }
+        }
+
+        func median(_ vals: [Double]) -> Double {
+            guard !vals.isEmpty else { return 0 }
+            let s = vals.sorted()
+            return s[s.count / 2]
+        }
+        let rssMB = Double(SkydiveProcessMemoryMonitor.currentProcessPhysicalFootprintBytes()) / (1024.0 * 1024.0)
+        var ru = rusage()
+        getrusage(RUSAGE_SELF, &ru)
+        let peakRSSMB = Double(ru.ru_maxrss) / (1024.0 * 1024.0)
+        print(String(format: "\n=== Cohere 2 Nano Pure-ANE + AC Ctx (B=4) + VAD ==="))
+        print(String(format: "WER14      : %.2f%% (%d/%d) | today6=%.2f%% | cur8=%.2f%%",
+                             totRef > 0 ? 100.0 * Double(totErr) / Double(totRef) : 0, totErr, totRef,
+                             t6Ref > 0 ? 100.0 * Double(t6Err) / Double(t6Ref) : 0,
+                             c8Ref > 0 ? 100.0 * Double(c8Err) / Double(c8Ref) : 0))
+        print(String(format: "Silence    : %d/6 | Leaks: %d", silFails, leaks))
+        print(String(format: "Latency p50: enc=%.1fms | pre=%.1fms | full=%.1fms", median(encTimes), median(preTimes), median(fullTimes)))
+        print(String(format: "Footprint  : phys=%.1f MB | peakRSS=%.1f MB", rssMB, peakRSSMB))
+    }
+
     private static func printUsage() {
         print("""
         Skydive CLI — Small-Footprint Local Stochastic Desktop, Cursor Dictation & Antigravity Agent
@@ -4007,6 +4237,7 @@ struct SkydiveCLI {
                                               Pre-process flagged clips with active + runner-up local ASR models, classify consensus, edit & delete
           eval [--suite all|speech|control|use-cases] [--benchmarks-dir Benchmarks] [--json]
                                               Benchmark local LLMs on Speech Cleanup, Control Routing & Use Cases
+          eval-cohere [--wav <path>]          Evaluate Cohere 2 Nano Pure-ANE + AC Ctx (B=4) + VAD on flagged clips or a WAV
           export-finetune [--modality all|vision|voice|speech|transcription|llm_control] [--output-dir ./finetune-data]
                                               Export compact 5-modality fine-tuning datasets & MLX LoRA recipes
           logs <list|show|flag|analyze|promote>

@@ -1380,9 +1380,9 @@ public extension OfflineCapableSpeechInputBackend {
 }
 
 /// Canonical factory selecting Skydive's highest-performance local speech-to-text backend:
-/// 1. `WhisperSpeculativePairBackend` (`large_v2_spec_hangover`: Turbo V2 draft + Large-v3 V2 lossless
-///    verify + parallel VAD-hangover pre-encode, `0% GPU` by default or GPU Encoder + ANE Decoder)
-/// 2. Single `WhisperCoreMLANEBackend` V2 (Large-v3 V2 or Turbo V2 fallback / explicit override)
+/// 1. `Cohere2NanoANEBackend` (Pure-ANE `0% GPU` + Aho-Corasick Context Biasing `B=4` + Silero VAD,
+///    14 languages incl. EN+DE auto-LID, ~530 MB disk, ~717 MB peak RSS)
+/// 2. Legacy `WhisperCoreMLANEBackend` V2 (Large-v3 V2 or Turbo V2 fallback / `SKYDIVE_STT_ENGINE=whisper*`)
 /// 3. `Qwen3-ASR-1.7B Pure ANE` (`SKYDIVE_STT_ENGINE=qwen3_ane|qwen3_hybrid`)
 /// 4. Native macOS `AppleSpeechAnalyzerBackend` (`0% GPU`) fallback (or `SKYDIVE_STT_ENGINE=apple`)
 public enum SpeechInputBackendFactory {
@@ -1404,21 +1404,18 @@ public enum SpeechInputBackendFactory {
                 return Qwen3ASRHybridBackend(configuration: qwenCfg)
             }
         }
+        // Canonical default: Cohere Transcribe 2 Nano Pure-ANE + Aho-Corasick Ctx (B=4) + Silero VAD.
+        if !rawPref.hasPrefix("whisper"),
+           let cohereCfg = Cohere2NanoANEConfiguration.fromEnvironment(
+               environment,
+               defaultComputePreference: computePreference
+           )
+        {
+            return Cohere2NanoANEBackend(configuration: cohereCfg)
+        }
         let effectivePlan: LowMemoryAllocationPlan? = memoryMode.isLowMemory
             ? (lowMemoryPlan ?? LowMemoryAllocationPlan.resolve(for: .defaultDirectDictation))
             : nil
-        // Canonical default: Whisper Large v3 + Turbo V2 speculative pair (large_v2_spec_hangover).
-        // In Low-Memory (<= 4 GB) mode, keeps the speculative pair whenever LLM Cleanup is OFF
-        // (with strict Turbo <-> Context-LLM mutex when Context LLM is ON), and switches to
-        // standalone Large-v3 Full V2 (no unused verifyModel) when continuous LLM is active.
-        if let pairCfg = WhisperSpeculativePairConfiguration.fromEnvironment(
-            environment,
-            defaultComputePreference: computePreference,
-            memoryMode: memoryMode,
-            lowMemoryPlan: effectivePlan
-        ) {
-            return WhisperSpeculativePairBackend(configuration: pairCfg)
-        }
         if let whisperCfg = WhisperCoreMLANEConfiguration.fromEnvironment(
             environment,
             defaultComputePreference: computePreference,
@@ -1469,6 +1466,9 @@ public enum SpeechInputBackendFactory {
         var discoveryEnv = environment
         discoveryEnv.removeValue(forKey: "SKYDIVE_STT_ENGINE")
 
+        if let cohereCfg = Cohere2NanoANEConfiguration.fromEnvironment(discoveryEnv) {
+            appendIfNew(Cohere2NanoANEBackend(configuration: cohereCfg))
+        }
         if let whisperCfg = WhisperCoreMLANEConfiguration.fromEnvironment(discoveryEnv, memoryMode: memoryMode) {
             appendIfNew(WhisperCoreMLANEBackend(configuration: whisperCfg, memoryMode: memoryMode))
         }
@@ -1517,17 +1517,17 @@ public enum SpeechInputBackendFactory {
         {
             return qwenStatus
         }
+        if !rawPref.hasPrefix("whisper"),
+           let cohereStatus = Cohere2NanoANEBackend.checkStaticStatus(
+               environment: environment,
+               defaultComputePreference: computePreference
+           )
+        {
+            return cohereStatus
+        }
         let effectivePlan: LowMemoryAllocationPlan? = memoryMode.isLowMemory
             ? (lowMemoryPlan ?? LowMemoryAllocationPlan.resolve(for: .defaultDirectDictation))
             : nil
-        if let pairStatus = WhisperSpeculativePairBackend.checkStaticStatus(
-            environment: environment,
-            defaultComputePreference: computePreference,
-            memoryMode: memoryMode,
-            lowMemoryPlan: effectivePlan
-        ) {
-            return pairStatus
-        }
         if let whisperStatus = WhisperCoreMLANEBackend.checkStaticStatus(
             environment: environment,
             defaultComputePreference: computePreference,

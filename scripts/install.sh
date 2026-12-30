@@ -70,8 +70,8 @@ Usage: install.sh [options]
   --repo <owner/repo>             GitHub repository (default: F-Stuckmann/skydive)
   --install-dir <dir>       Install destination (default: /Applications if writable else ~/Applications)
   --from-local-zip <path>   Install offline from a local Skydive-*.zip release bundle
-  --low-memory              Enable ≤ 4 GB Low-Memory Mode (skips 1.6 GB Large-v3 verifier download)
-  --skip-models             Skip downloading default Whisper ANE & Qwen3-1.7B-4bit models
+  --low-memory              Enable ≤ 4 GB Low-Memory Mode (Cohere 2 Nano Pure-ANE)
+  --skip-models             Skip downloading default Cohere 2 Nano ANE & Qwen3-1.7B-4bit models
   --no-launch-agent         Do not register com.skydive.macos LaunchAgent
   --no-launch               Do not launch Skydive.app after installation
 USAGE
@@ -464,13 +464,13 @@ if [[ -n "${CHANNEL}" && ( "${EXPLICIT_CHANNEL}" == "1" || "${TAG}" == "nightly"
   echo "Persisted update channel: ${CHANNEL}"
 fi
 
-# Download default local models (Whisper ANE + Qwen3-1.7B-4bit Metal+ANE)
+# Download default local models (Cohere 2 Nano Pure-ANE + Qwen3-1.7B-4bit Metal+ANE + Silero VAD)
 if [[ "${SKIP_MODELS}" == "0" && -x "${CLI_BIN}" ]]; then
   if [[ "${LOW_MEMORY}" == "1" ]]; then
-    echo "Downloading low-memory default models (Whisper Large v3 Turbo ANE + Qwen3-1.7B-4bit)..."
+    echo "Downloading low-memory default models (Cohere 2 Nano Pure-ANE + Silero VAD)..."
     "${CLI_BIN}" models download --low-memory
   else
-    echo "Downloading default local models (Whisper ANE + Qwen3-1.7B-4bit)..."
+    echo "Downloading default local models (Cohere 2 Nano Pure-ANE + Qwen3-1.7B-4bit + Silero VAD)..."
     "${CLI_BIN}" models download --default
   fi
 fi

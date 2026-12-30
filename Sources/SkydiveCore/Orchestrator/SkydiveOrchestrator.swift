@@ -1061,12 +1061,17 @@ public final class SkydiveOrchestrator {
     ) {
         windowContextSummaryTask?.cancel()
         let input = self.speechInput
-        // When Window Context LLM is disabled, push zero-RAM custom vocabulary + heuristic terms directly.
+        // When Window Context LLM is disabled, push zero-RAM focused window context + custom vocabulary directly
+        // so Cohere's Aho-Corasick context biasing extracts domain phrases at 0 MB LLM RAM.
         if !state.windowContextLLMEnabled {
             let terms = currentContextualVocabulary(for: workspace)
+            let focusedContext = currentFocusedWindowContext(for: workspace)
             state.activeWindowContextSummary = ""
             windowContextSummaryTask = Task { @MainActor in
-                await input.updateInitialContextPrompt(nil, keyTerms: terms)
+                await input.updateInitialContextPrompt(
+                    focusedContext.isEmpty ? nil : focusedContext,
+                    keyTerms: terms
+                )
             }
             return
         }
