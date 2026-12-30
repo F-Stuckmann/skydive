@@ -377,7 +377,30 @@ public struct HuggingFaceTreeEntry: Sendable, Equatable {
 }
 
 /// Canonical manager for inspecting, downloading, verifying, and packing Skydive's default local models.
+public struct RetiredModelPruneResult: Codable, Sendable, Equatable {
+    public let removedDirectories: [String]
+    public let reclaimedBytes: Int64
+    public let failedDirectories: [String]
+
+    public init(
+        removedDirectories: [String],
+        reclaimedBytes: Int64,
+        failedDirectories: [String]
+    ) {
+        self.removedDirectories = removedDirectories
+        self.reclaimedBytes = reclaimedBytes
+        self.failedDirectories = failedDirectories
+    }
+}
+
 public struct SkydiveModelManager: Sendable {
+    public static let retiredModelDirectoryNames: [String] = [
+        "whisper-large-v3-ane",
+        "whisper-large-v3-turbo-ane",
+        "whisper-large-v3-turbo",
+        "whisper-large-v3",
+    ]
+
     public static let cohere2NanoHFRepo = "CohereLabs/cohere-transcribe-2.0-nano"
     public static let qwen3InstructRepo = "mlx-community/Qwen3-1.7B-4bit"
     public static let sileroVADHFRepo = "aufklarer/Silero-VAD-v6.2.1-CoreML"
@@ -514,7 +537,11 @@ public struct SkydiveModelManager: Sendable {
         force: Bool = false,
         onProgress: @escaping @Sendable (ModelDownloadProgress) -> Void = { _ in }
     ) async throws -> [ModelArtifactStatus] {
-        try await downloadModels(DefaultModelID.allCases, force: force, onProgress: onProgress)
+        let statuses = try await downloadModels(DefaultModelID.allCases, force: force, onProgress: onProgress)
+        if status(for: .cohere2NanoANE).isInstalled {
+            _ = pruneRetiredModels()
+        }
+        return statuses
     }
 
     public func downloadDefaultModels(
@@ -525,8 +552,116 @@ public struct SkydiveModelManager: Sendable {
     ) async throws -> [ModelArtifactStatus] {
         let ids = DefaultModelDescriptor.defaults(for: memoryMode, allocation: allocation).map(\.id)
         let allStatuses = try await downloadModels(ids, force: force, onProgress: onProgress)
+        if status(for: .cohere2NanoANE).isInstalled {
+            _ = pruneRetiredModels()
+        }
         let requiredIDs = Set(ids)
         return allStatuses.filter { requiredIDs.contains($0.id) }
+    }
+
+    /// Returns existing retired model directories (e.g. legacy Whisper models) across active search roots.
+    public func retiredModelDirectoriesPresent() -> [URL] {
+        let fm = FileManager.default
+        let activeNames = Set(DefaultModelID.allCases.map(\.rawValue))
+        var candidates: [URL] = []
+        var seenPaths = Set<String>()
+
+        for root in retiredModelSearchRoots() {
+            for name in Self.retiredModelDirectoryNames where !activeNames.contains(name) {
+                let candidate = root.appendingPathComponent(name, isDirectory: true)
+                let stdPath = candidate.standardizedFileURL.path
+                guard seenPaths.insert(stdPath).inserted else { continue }
+                let exists = fm.fileExists(atPath: stdPath)
+                    || (try? fm.attributesOfItem(atPath: stdPath)) != nil
+                if exists {
+                    candidates.append(candidate)
+                }
+            }
+        }
+        return candidates
+    }
+
+    /// Removes retired model directories across active search roots without ever touching active default models.
+    @discardableResult
+    public func pruneRetiredModels() -> RetiredModelPruneResult {
+        let fm = FileManager.default
+        var removed: [String] = []
+        var failed: [String] = []
+        var reclaimed: Int64 = 0
+
+        for url in retiredModelDirectoriesPresent() {
+            let path = url.standardizedFileURL.path
+            let bytes = Self.directoryRegularFileBytes(at: url)
+            do {
+                try fm.removeItem(at: url)
+                removed.append(path)
+                reclaimed += bytes
+            } catch {
+                failed.append(path)
+            }
+        }
+
+        return RetiredModelPruneResult(
+            removedDirectories: removed,
+            reclaimedBytes: reclaimed,
+            failedDirectories: failed
+        )
+    }
+
+    private func retiredModelSearchRoots() -> [URL] {
+        var roots: [URL] = []
+        var seen = Set<String>()
+
+        let appendUnique: (URL) -> Void = { url in
+            let std = url.standardizedFileURL
+            if seen.insert(std.path).inserted {
+                roots.append(std)
+            }
+        }
+
+        appendUnique(modelsDirectory)
+        let hasOverride = !(environment["SKYDIVE_MODELS_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        if !hasOverride {
+            appendUnique(SkydiveArtifactPaths.legacyModelsDirectory())
+        }
+        return roots
+    }
+
+    private static func directoryRegularFileBytes(at root: URL) -> Int64 {
+        let fm = FileManager.default
+        let rootPath = root.standardizedFileURL.path
+        if let attrs = try? fm.attributesOfItem(atPath: rootPath),
+           let type = attrs[.type] as? FileAttributeType
+        {
+            if type == .typeSymbolicLink {
+                return 0
+            }
+            if type == .typeRegular {
+                return (attrs[.size] as? NSNumber)?.int64Value ?? 0
+            }
+        }
+
+        guard let enumerator = fm.enumerator(
+            at: root,
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey],
+            options: []
+        ) else {
+            return 0
+        }
+
+        var total: Int64 = 0
+        for case let fileURL as URL in enumerator {
+            guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]) else {
+                continue
+            }
+            if values.isSymbolicLink == true {
+                continue
+            }
+            if values.isRegularFile == true, let size = values.fileSize {
+                total += Int64(size)
+            }
+        }
+        return total
     }
 
     public func downloadModels(

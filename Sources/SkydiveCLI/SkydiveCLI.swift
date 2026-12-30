@@ -3642,6 +3642,13 @@ struct SkydiveCLI {
                 print("  \(mark) \(st.descriptor.id.rawValue) — \(st.descriptor.displayName) (\(st.resolvedSource.rawValue))")
                 print("       \(loc)")
             }
+            let retired = manager.retiredModelDirectoriesPresent()
+            if !retired.isEmpty {
+                print("Retired Models (reclaimable via 'skydive models prune'):")
+                for url in retired {
+                    print("  [retired] \(url.path)")
+                }
+            }
 
         case "download":
             var force = false
@@ -3683,6 +3690,7 @@ struct SkydiveCLI {
                     let st = try await manager.downloadModel(single, force: force, onProgress: progressHandler)
                     print("Installed \(st.descriptor.displayName) -> \(st.installedDirectoryPath ?? manager.modelsDirectory.path)")
                 } else {
+                    let retiredBefore = manager.retiredModelDirectoriesPresent().map(\.path)
                     let statuses = try await manager.downloadDefaultModels(
                         for: activeMode,
                         force: force,
@@ -3691,14 +3699,36 @@ struct SkydiveCLI {
                     for st in statuses {
                         print("Ready: \(st.descriptor.displayName) -> \(st.installedDirectoryPath ?? manager.modelsDirectory.path)")
                     }
+                    let fm = FileManager.default
+                    for path in retiredBefore where !fm.fileExists(atPath: path) {
+                        print("Pruned retired model: \(path)")
+                    }
                 }
             } catch {
                 fputs("Model download failed: \(error.localizedDescription)\n", stderr)
                 exit(1)
             }
 
+        case "prune":
+            let result = manager.pruneRetiredModels()
+            if result.removedDirectories.isEmpty && result.failedDirectories.isEmpty {
+                print("No retired models found.")
+            } else {
+                for path in result.removedDirectories {
+                    print("Removed retired model: \(path)")
+                }
+                let reclaimedMB = String(format: "%.1f MB", Double(result.reclaimedBytes) / 1_048_576.0)
+                print("Reclaimed: \(reclaimedMB)")
+                if !result.failedDirectories.isEmpty {
+                    for path in result.failedDirectories {
+                        fputs("Failed to remove retired model: \(path)\n", stderr)
+                    }
+                    exit(1)
+                }
+            }
+
         default:
-            fputs("Usage: skydive models <status|download [--default|--low-memory|--all|--model cohere|llm|silero-vad] [--force]>\n", stderr)
+            fputs("Usage: skydive models <status|download [--default|--low-memory|--all|--model cohere|llm|silero-vad] [--force]|prune>\n", stderr)
             exit(1)
         }
     }

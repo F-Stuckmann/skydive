@@ -1549,6 +1549,166 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
             }
         }
     }
+
+    // MARK: - Retired Model Pruning
+
+    func testPruneRetiredModelsDisjointFromActiveDefaults() {
+        let retired = Set(SkydiveModelManager.retiredModelDirectoryNames)
+        let active = Set(DefaultModelID.allCases.map(\.rawValue))
+        XCTAssertTrue(retired.isDisjoint(with: active))
+    }
+
+    func testPruneRetiredModelsMissingAndEmptyDirectories() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let missingModelsDir = root.appendingPathComponent("does-not-exist", isDirectory: true)
+        let missingManager = SkydiveModelManager(
+            transport: MockModelDownloadTransport(jsonResponses: [:], fileResponses: [:]),
+            environment: ["SKYDIVE_MODELS_DIR": missingModelsDir.path]
+        )
+        XCTAssertTrue(missingManager.retiredModelDirectoriesPresent().isEmpty)
+        XCTAssertEqual(
+            missingManager.pruneRetiredModels(),
+            RetiredModelPruneResult(removedDirectories: [], reclaimedBytes: 0, failedDirectories: [])
+        )
+
+        let emptyModelsDir = root.appendingPathComponent("empty-models", isDirectory: true)
+        try FileManager.default.createDirectory(at: emptyModelsDir, withIntermediateDirectories: true)
+        let emptyManager = SkydiveModelManager(
+            transport: MockModelDownloadTransport(jsonResponses: [:], fileResponses: [:]),
+            environment: ["SKYDIVE_MODELS_DIR": emptyModelsDir.path]
+        )
+        XCTAssertTrue(emptyManager.retiredModelDirectoriesPresent().isEmpty)
+        XCTAssertEqual(
+            emptyManager.pruneRetiredModels(),
+            RetiredModelPruneResult(removedDirectories: [], reclaimedBytes: 0, failedDirectories: [])
+        )
+    }
+
+    func testPruneRetiredModelsRemovesOnlyRetiredAndReportsExactBytes() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let modelsDir = root.appendingPathComponent("models", isDirectory: true)
+        let fm = FileManager.default
+        try fm.createDirectory(at: modelsDir, withIntermediateDirectories: true)
+
+        // Active default directories + unknown user model directory (must be preserved).
+        let activeNames = DefaultModelID.allCases.map(\.rawValue) + ["custom-user-model"]
+        for name in activeNames {
+            let dir = modelsDir.appendingPathComponent(name, isDirectory: true)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            try Data(repeating: 0x11, count: 16).write(to: dir.appendingPathComponent("keep.bin"))
+        }
+
+        // Retired Whisper directories with known byte counts (including nested subdirectory + symlink).
+        let retired1 = modelsDir.appendingPathComponent("whisper-large-v3-ane", isDirectory: true)
+        let retired1Sub = retired1.appendingPathComponent("Encoder.mlmodelc", isDirectory: true)
+        try fm.createDirectory(at: retired1Sub, withIntermediateDirectories: true)
+        try Data(repeating: 0xAA, count: 100).write(to: retired1.appendingPathComponent("weights.bin"))
+        try Data(repeating: 0xBB, count: 250).write(to: retired1Sub.appendingPathComponent("model.bin"))
+
+        // Symlink inside retired1 pointing to an active file must NOT inflate reclaimedBytes or delete target.
+        let activeKeepFile = modelsDir.appendingPathComponent("custom-user-model/keep.bin")
+        try fm.createSymbolicLink(
+            at: retired1.appendingPathComponent("link-to-keep.bin"),
+            withDestinationURL: activeKeepFile
+        )
+
+        let retired2 = modelsDir.appendingPathComponent("whisper-large-v3-turbo-ane", isDirectory: true)
+        try fm.createDirectory(at: retired2, withIntermediateDirectories: true)
+        try Data(repeating: 0xCC, count: 75).write(to: retired2.appendingPathComponent("turbo.bin"))
+
+        let retired3 = modelsDir.appendingPathComponent("whisper-large-v3", isDirectory: true)
+        try fm.createDirectory(at: retired3, withIntermediateDirectories: true)
+        try Data(repeating: 0xDD, count: 50).write(to: retired3.appendingPathComponent("legacy.bin"))
+
+        let manager = SkydiveModelManager(
+            transport: MockModelDownloadTransport(jsonResponses: [:], fileResponses: [:]),
+            environment: ["SKYDIVE_MODELS_DIR": modelsDir.path]
+        )
+
+        let foundNames = Set(manager.retiredModelDirectoriesPresent().map(\.lastPathComponent))
+        XCTAssertEqual(foundNames, ["whisper-large-v3-ane", "whisper-large-v3-turbo-ane", "whisper-large-v3"])
+
+        let result = manager.pruneRetiredModels()
+        let removedNames = Set(result.removedDirectories.map { URL(fileURLWithPath: $0).lastPathComponent })
+        XCTAssertEqual(removedNames, ["whisper-large-v3-ane", "whisper-large-v3-turbo-ane", "whisper-large-v3"])
+        XCTAssertEqual(result.reclaimedBytes, 100 + 250 + 75 + 50)
+        XCTAssertTrue(result.failedDirectories.isEmpty)
+
+        // All active defaults and custom directory remain intact (including symlink target).
+        for name in activeNames {
+            XCTAssertTrue(fm.fileExists(atPath: modelsDir.appendingPathComponent(name).path), "\(name) should survive prune")
+        }
+        XCTAssertTrue(fm.fileExists(atPath: activeKeepFile.path))
+    }
+
+    func testDownloadDefaultModelsAutoPrunesOnlyWhenCohereInstalled() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let modelsDir = root.appendingPathComponent("models", isDirectory: true)
+        let fm = FileManager.default
+        try fm.createDirectory(at: modelsDir, withIntermediateDirectories: true)
+
+        // Case 1: Cohere download fails (HTTP 500) -> retired whisper-large-v3-ane must be preserved.
+        let retiredDir = modelsDir.appendingPathComponent("whisper-large-v3-ane", isDirectory: true)
+        try fm.createDirectory(at: retiredDir, withIntermediateDirectories: true)
+        try Data(repeating: 0x42, count: 64).write(to: retiredDir.appendingPathComponent("keep.bin"))
+
+        let failingTransport = MockModelDownloadTransport(
+            jsonResponses: ["api/models": (Data("{}".utf8), 500)],
+            fileResponses: [:]
+        )
+        let failingManager = SkydiveModelManager(
+            transport: failingTransport,
+            environment: ["SKYDIVE_MODELS_DIR": modelsDir.path]
+        )
+        do {
+            _ = try await failingManager.downloadDefaultModels(force: false)
+            XCTFail("Expected downloadDefaultModels to throw when Cohere fails")
+        } catch {
+            // expected
+        }
+        XCTAssertTrue(fm.fileExists(atPath: retiredDir.path), "Retired Whisper model must be preserved if Cohere fails")
+
+        // Case 2: All 3 active defaults already installed -> downloadDefaultModels auto-prunes retired Whisper dir.
+        let cohereDir = modelsDir.appendingPathComponent(DefaultModelID.cohere2NanoANE.rawValue, isDirectory: true)
+        for rel in DefaultModelDescriptor.cohere2NanoANE.requiredRelativeFiles {
+            let dst = cohereDir.appendingPathComponent(rel)
+            if rel.hasSuffix(".mlmodelc") {
+                try fm.createDirectory(at: dst, withIntermediateDirectories: true)
+            } else {
+                try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data("ok".utf8).write(to: dst)
+            }
+        }
+        let llmDir = modelsDir.appendingPathComponent(DefaultModelID.qwen3Instruct1_7BQ4.rawValue, isDirectory: true)
+        try fm.createDirectory(at: llmDir, withIntermediateDirectories: true)
+        for rel in DefaultModelDescriptor.qwen3Instruct1_7BQ4.requiredRelativeFiles {
+            try Data("ok".utf8).write(to: llmDir.appendingPathComponent(rel))
+        }
+        let vadDir = modelsDir.appendingPathComponent(DefaultModelID.sileroVAD.rawValue, isDirectory: true)
+        for rel in DefaultModelDescriptor.sileroVAD.requiredRelativeFiles {
+            let dst = vadDir.appendingPathComponent(rel)
+            try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("ok".utf8).write(to: dst)
+        }
+
+        let noopTransport = MockModelDownloadTransport(jsonResponses: [:], fileResponses: [:])
+        let installedManager = SkydiveModelManager(
+            transport: noopTransport,
+            environment: ["SKYDIVE_MODELS_DIR": modelsDir.path]
+        )
+        _ = try await installedManager.downloadDefaultModels(force: false)
+        XCTAssertFalse(fm.fileExists(atPath: retiredDir.path), "Retired Whisper model should be auto-pruned once Cohere is installed")
+        XCTAssertEqual(noopTransport.downloadCallCount, 0)
+        XCTAssertTrue(fm.fileExists(atPath: cohereDir.path))
+        XCTAssertTrue(fm.fileExists(atPath: llmDir.path))
+        XCTAssertTrue(fm.fileExists(atPath: vadDir.path))
+    }
 }
 
 private final class ProgressRecorder: @unchecked Sendable {

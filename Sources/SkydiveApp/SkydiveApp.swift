@@ -467,6 +467,9 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
                         self?.viewModel.activeModelDownload = progress
                     }
                 }
+                if self.modelManager.status(for: .cohere2NanoANE).isInstalled {
+                    _ = self.modelManager.pruneRetiredModels()
+                }
                 await MainActor.run {
                     let mode: SkydiveMemoryBudgetMode = self.viewModel.state.lowMemoryModeEnabled
                         ? .lowMemory4GB
