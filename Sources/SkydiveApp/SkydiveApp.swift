@@ -119,6 +119,8 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
     private var periodicUpdateTimer: Timer?
     private var lastBackgroundUpdateCheckAt: Date?
     private var wakeObserver: NSObjectProtocol?
+    private var isSyncingPermissionAndTapState = false
+    private var pendingPermissionAndTapSync = false
     private let updateManager = SkydiveUpdateManager()
     private let modelManager = SkydiveModelManager()
     private let accessibilityRepairManager = AccessibilityPermissionRepairManager()
@@ -247,6 +249,8 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.viewModel.orchestrator.refreshAudioStandby()
+                self.hotkeyManager.resetHIDObserverBackoff()
+                self.syncPermissionAndTapState()
                 _ = await self.viewModel.orchestrator.purgeExpiredUnflaggedTranscriptionsIfNeeded()
                 let isStale = self.lastBackgroundUpdateCheckAt.map { Date().timeIntervalSince($0) >= 1800 } ?? true
                 if isStale {
@@ -566,6 +570,8 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
         }
         permissionPollTimer?.invalidate()
         permissionPollTimer = nil
+        periodicUpdateTimer?.invalidate()
+        periodicUpdateTimer = nil
         hotkeyManager.unregisterAll()
     }
 
@@ -1110,6 +1116,12 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func syncPermissionAndTapState() {
+        if isSyncingPermissionAndTapState {
+            pendingPermissionAndTapSync = true
+            return
+        }
+        isSyncingPermissionAndTapState = true
+
         let prober = permissionProber
         let perKeyboardEnabled = viewModel.hotkeyConfig.enablePerKeyboardOverrides
         let musicAECEnabled = viewModel.state.musicEchoCancellationEnabled
@@ -1126,6 +1138,13 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
 
             await MainActor.run { [weak self] in
                 guard let self else { return }
+                defer {
+                    self.isSyncingPermissionAndTapState = false
+                    if self.pendingPermissionAndTapSync {
+                        self.pendingPermissionAndTapSync = false
+                        self.syncPermissionAndTapState()
+                    }
+                }
                 let trusted = signals.accessibilityTrusted
                 let trustChanged = (self.viewModel.accessibilityTrusted != trusted)
                 if trustChanged {
@@ -1157,7 +1176,9 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
                 if trusted && !self.hotkeyManager.isFnSpaceTapActive {
                     _ = self.hotkeyManager.ensureEventTapInstalled()
                 }
-                self.hotkeyManager.ensureHIDKeyboardObserverInstalledIfPermitted()
+                self.hotkeyManager.syncHIDKeyboardObserver(
+                    isInputMonitoringGranted: signals.inputMonitoringStatus == .granted
+                )
                 let tapActive = self.hotkeyManager.isFnSpaceTapActive
                 if self.viewModel.hotkeyTapActive != tapActive {
                     self.viewModel.hotkeyTapActive = tapActive

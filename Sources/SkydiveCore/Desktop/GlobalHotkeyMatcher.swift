@@ -721,3 +721,165 @@ public struct RecentKeyboardDeviceTracker: Sendable {
         lastTimestamp = nil
     }
 }
+
+/// Thread-safe wrapper around `RecentKeyboardDeviceTracker` allowing the background HID keyboard
+/// observer queue to record device activity while `CGEventTap` reads it lock-fast on the main RunLoop.
+public final class LockedRecentKeyboardDeviceTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var tracker: RecentKeyboardDeviceTracker
+
+    public init(maxAgeSeconds: TimeInterval = 0.25) {
+        self.tracker = RecentKeyboardDeviceTracker(maxAgeSeconds: maxAgeSeconds)
+    }
+
+    public func recordKeyActivity(
+        device: KeyboardDeviceIdentifier,
+        at timestamp: TimeInterval,
+        isVirtualKeyboard: Bool = false
+    ) {
+        lock.lock()
+        tracker.recordKeyActivity(device: device, at: timestamp, isVirtualKeyboard: isVirtualKeyboard)
+        lock.unlock()
+    }
+
+    public func currentDevice(at timestamp: TimeInterval) -> KeyboardDeviceIdentifier? {
+        lock.lock()
+        let device = tracker.currentDevice(at: timestamp)
+        lock.unlock()
+        return device
+    }
+
+    public func reset() {
+        lock.lock()
+        tracker.reset()
+        lock.unlock()
+    }
+}
+
+/// Lifecycle states for the asynchronous background `IOHIDManager` keyboard observer.
+public enum HIDKeyboardObserverState: Sendable, Equatable {
+    case idle
+    case starting(generation: UInt64)
+    case active(generation: UInt64)
+    case failedBackoff(attempts: Int, nextRetryAt: TimeInterval)
+}
+
+/// Action returned by `HIDKeyboardObserverLifecycle.evaluatePoll(isInputMonitoringGranted:now:)`.
+public enum HIDKeyboardObserverPollAction: Sendable, Equatable {
+    case none
+    case start(generation: UInt64)
+    case teardown
+}
+
+/// Guards `IOHIDManager` startup/retry behavior against unbounded polling loops and overlapping starts.
+public struct HIDKeyboardObserverLifecycle: Sendable, Equatable {
+    public static let defaultBackoffScheduleSeconds: [TimeInterval] = [5, 15, 45, 120, 300]
+    public static let defaultMaxAttempts: Int = 5
+
+    public let backoffScheduleSeconds: [TimeInterval]
+    public let maxAttempts: Int
+    public private(set) var state: HIDKeyboardObserverState = .idle
+    private var nextGeneration: UInt64 = 1
+    private var consecutiveFailures: Int = 0
+
+    public init(
+        backoffScheduleSeconds: [TimeInterval] = HIDKeyboardObserverLifecycle.defaultBackoffScheduleSeconds,
+        maxAttempts: Int = HIDKeyboardObserverLifecycle.defaultMaxAttempts
+    ) {
+        self.backoffScheduleSeconds = backoffScheduleSeconds
+        self.maxAttempts = max(0, maxAttempts)
+    }
+
+    public mutating func evaluatePoll(
+        isInputMonitoringGranted: Bool,
+        now: TimeInterval
+    ) -> HIDKeyboardObserverPollAction {
+        let safeNow = now.isFinite ? now : 0
+
+        guard isInputMonitoringGranted else {
+            consecutiveFailures = 0
+            switch state {
+            case .starting, .active:
+                state = .idle
+                return .teardown
+            case .failedBackoff, .idle:
+                state = .idle
+                return .none
+            }
+        }
+
+        switch state {
+        case .starting, .active:
+            return .none
+        case .idle:
+            let generation = allocateGeneration()
+            state = .starting(generation: generation)
+            return .start(generation: generation)
+        case .failedBackoff(let attempts, let nextRetryAt):
+            if maxAttempts > 0 && attempts >= maxAttempts {
+                return .none
+            }
+            if safeNow < nextRetryAt {
+                return .none
+            }
+            let generation = allocateGeneration()
+            state = .starting(generation: generation)
+            return .start(generation: generation)
+        }
+    }
+
+    @discardableResult
+    public mutating func recordStartSucceeded(generation: UInt64) -> Bool {
+        guard state == .starting(generation: generation) else {
+            return false
+        }
+        consecutiveFailures = 0
+        state = .active(generation: generation)
+        return true
+    }
+
+    @discardableResult
+    public mutating func recordStartFailed(generation: UInt64, now: TimeInterval) -> Bool {
+        guard state == .starting(generation: generation) else {
+            return false
+        }
+        let safeNow = now.isFinite ? now : 0
+        consecutiveFailures += 1
+        let delay = backoffDelay(forAttempt: consecutiveFailures)
+        state = .failedBackoff(attempts: consecutiveFailures, nextRetryAt: safeNow + delay)
+        return true
+    }
+
+    public mutating func markStopped() {
+        consecutiveFailures = 0
+        state = .idle
+    }
+
+    public mutating func resetBackoff() {
+        if case .failedBackoff = state {
+            consecutiveFailures = 0
+            state = .idle
+        }
+    }
+
+    private mutating func allocateGeneration() -> UInt64 {
+        let generation = nextGeneration
+        nextGeneration &+= 1
+        if nextGeneration == 0 {
+            nextGeneration = 1
+        }
+        return generation
+    }
+
+    private func backoffDelay(forAttempt attempt: Int) -> TimeInterval {
+        guard !backoffScheduleSeconds.isEmpty else {
+            return 5.0
+        }
+        let index = min(max(0, attempt - 1), backoffScheduleSeconds.count - 1)
+        let candidate = backoffScheduleSeconds[index]
+        guard candidate.isFinite, candidate >= 0 else {
+            return 5.0
+        }
+        return candidate
+    }
+}

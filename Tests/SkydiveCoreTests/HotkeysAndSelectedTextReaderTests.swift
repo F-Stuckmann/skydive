@@ -2083,3 +2083,179 @@ private actor ChunkPlayerSpy {
         }
     }
 }
+
+final class HIDKeyboardObserverLifecycleAndTrackerTests: XCTestCase {
+    func testInitialGrantStartsOnceAndSuppressesDuplicatePollsWhileStartingOrActive() {
+        var lifecycle = HIDKeyboardObserverLifecycle()
+        XCTAssertEqual(lifecycle.state, .idle)
+
+        // Not granted while idle -> .none
+        XCTAssertEqual(lifecycle.evaluatePoll(isInputMonitoringGranted: false, now: 10), .none)
+        XCTAssertEqual(lifecycle.state, .idle)
+
+        // First grant -> .start(gen1)
+        XCTAssertEqual(lifecycle.evaluatePoll(isInputMonitoringGranted: true, now: 10), .start(generation: 1))
+        XCTAssertEqual(lifecycle.state, .starting(generation: 1))
+
+        // Repeated polls while starting -> .none
+        XCTAssertEqual(lifecycle.evaluatePoll(isInputMonitoringGranted: true, now: 12), .none)
+        XCTAssertEqual(lifecycle.evaluatePoll(isInputMonitoringGranted: true, now: 100), .none)
+
+        // Stale generation completion is ignored
+        XCTAssertFalse(lifecycle.recordStartSucceeded(generation: 999))
+        XCTAssertEqual(lifecycle.state, .starting(generation: 1))
+
+        // Matching generation transitions to active
+        XCTAssertTrue(lifecycle.recordStartSucceeded(generation: 1))
+        XCTAssertEqual(lifecycle.state, .active(generation: 1))
+
+        // Repeated polls while active -> .none
+        XCTAssertEqual(lifecycle.evaluatePoll(isInputMonitoringGranted: true, now: 200), .none)
+        XCTAssertFalse(lifecycle.recordStartFailed(generation: 1, now: 200))
+        XCTAssertEqual(lifecycle.state, .active(generation: 1))
+    }
+
+    func testFailureBackoffProgressionAndMaxAttemptsCap() {
+        var lifecycle = HIDKeyboardObserverLifecycle(
+            backoffScheduleSeconds: [5, 15, 45, 120, 300],
+            maxAttempts: 5
+        )
+        let expectedDelays: [TimeInterval] = [5, 15, 45, 120, 300]
+        var now: TimeInterval = 100
+
+        for (index, delay) in expectedDelays.enumerated() {
+            let attempt = index + 1
+            let expectedGen = UInt64(attempt)
+            XCTAssertEqual(
+                lifecycle.evaluatePoll(isInputMonitoringGranted: true, now: now),
+                .start(generation: expectedGen)
+            )
+            // Stale failure ignored
+            XCTAssertFalse(lifecycle.recordStartFailed(generation: expectedGen + 1, now: now))
+            // Valid failure records backoff
+            XCTAssertTrue(lifecycle.recordStartFailed(generation: expectedGen, now: now))
+            XCTAssertEqual(
+                lifecycle.state,
+                .failedBackoff(attempts: attempt, nextRetryAt: now + delay)
+            )
+
+            // Polling strictly before nextRetryAt stays suppressed
+            XCTAssertEqual(
+                lifecycle.evaluatePoll(isInputMonitoringGranted: true, now: now + delay - 0.01),
+                .none
+            )
+            now += delay
+        }
+
+        // After hitting maxAttempts (5), even far-future polls stop retrying permanently
+        XCTAssertEqual(
+            lifecycle.evaluatePoll(isInputMonitoringGranted: true, now: now + 10_000),
+            .none
+        )
+        XCTAssertEqual(
+            lifecycle.state,
+            .failedBackoff(attempts: 5, nextRetryAt: now)
+        )
+    }
+
+    func testRevocationAndResetBackoffTransitions() {
+        var lifecycle = HIDKeyboardObserverLifecycle(backoffScheduleSeconds: [5, 15], maxAttempts: 2)
+
+        // Revoke during .starting -> .teardown
+        XCTAssertEqual(lifecycle.evaluatePoll(isInputMonitoringGranted: true, now: 1), .start(generation: 1))
+        XCTAssertEqual(lifecycle.evaluatePoll(isInputMonitoringGranted: false, now: 2), .teardown)
+        XCTAssertEqual(lifecycle.state, .idle)
+
+        // Revoke during .active -> .teardown
+        XCTAssertEqual(lifecycle.evaluatePoll(isInputMonitoringGranted: true, now: 3), .start(generation: 2))
+        XCTAssertTrue(lifecycle.recordStartSucceeded(generation: 2))
+        XCTAssertEqual(lifecycle.evaluatePoll(isInputMonitoringGranted: false, now: 4), .teardown)
+        XCTAssertEqual(lifecycle.state, .idle)
+
+        // Exhaust backoff, then revoke -> .none and clears backoff so re-grant starts immediately
+        XCTAssertEqual(lifecycle.evaluatePoll(isInputMonitoringGranted: true, now: 10), .start(generation: 3))
+        XCTAssertTrue(lifecycle.recordStartFailed(generation: 3, now: 10))
+        XCTAssertEqual(lifecycle.evaluatePoll(isInputMonitoringGranted: true, now: 15), .start(generation: 4))
+        XCTAssertTrue(lifecycle.recordStartFailed(generation: 4, now: 15))
+        XCTAssertEqual(lifecycle.evaluatePoll(isInputMonitoringGranted: true, now: 500), .none)
+
+        XCTAssertEqual(lifecycle.evaluatePoll(isInputMonitoringGranted: false, now: 501), .none)
+        XCTAssertEqual(lifecycle.state, .idle)
+        XCTAssertEqual(lifecycle.evaluatePoll(isInputMonitoringGranted: true, now: 502), .start(generation: 5))
+
+        // resetBackoff leaves .starting and .active untouched
+        lifecycle.resetBackoff()
+        XCTAssertEqual(lifecycle.state, .starting(generation: 5))
+        XCTAssertTrue(lifecycle.recordStartSucceeded(generation: 5))
+        lifecycle.resetBackoff()
+        XCTAssertEqual(lifecycle.state, .active(generation: 5))
+
+        // resetBackoff clears .failedBackoff
+        lifecycle.markStopped()
+        XCTAssertEqual(lifecycle.state, .idle)
+        XCTAssertEqual(lifecycle.evaluatePoll(isInputMonitoringGranted: true, now: 600), .start(generation: 6))
+        XCTAssertTrue(lifecycle.recordStartFailed(generation: 6, now: 600))
+        lifecycle.resetBackoff()
+        XCTAssertEqual(lifecycle.state, .idle)
+        XCTAssertEqual(lifecycle.evaluatePoll(isInputMonitoringGranted: true, now: 601), .start(generation: 7))
+    }
+
+    func testLifecycleEdgeInputsInvalidTimestampsAndSchedules() {
+        // Empty backoff schedule falls back to 5.0s; maxAttempts=0 means unlimited retries
+        var unlimited = HIDKeyboardObserverLifecycle(backoffScheduleSeconds: [], maxAttempts: 0)
+        XCTAssertEqual(unlimited.evaluatePoll(isInputMonitoringGranted: true, now: .nan), .start(generation: 1))
+        XCTAssertTrue(unlimited.recordStartFailed(generation: 1, now: .infinity))
+        XCTAssertEqual(unlimited.state, .failedBackoff(attempts: 1, nextRetryAt: 5.0))
+        XCTAssertEqual(unlimited.evaluatePoll(isInputMonitoringGranted: true, now: 4.9), .none)
+        XCTAssertEqual(unlimited.evaluatePoll(isInputMonitoringGranted: true, now: 5.0), .start(generation: 2))
+
+        // Negative and NaN delays fall back to 5.0s
+        var badDelays = HIDKeyboardObserverLifecycle(backoffScheduleSeconds: [-10, .nan], maxAttempts: 3)
+        XCTAssertEqual(badDelays.evaluatePoll(isInputMonitoringGranted: true, now: 10), .start(generation: 1))
+        XCTAssertTrue(badDelays.recordStartFailed(generation: 1, now: 10))
+        XCTAssertEqual(badDelays.state, .failedBackoff(attempts: 1, nextRetryAt: 15.0))
+        XCTAssertEqual(badDelays.evaluatePoll(isInputMonitoringGranted: true, now: 15.0), .start(generation: 2))
+        XCTAssertTrue(badDelays.recordStartFailed(generation: 2, now: 15.0))
+        XCTAssertEqual(badDelays.state, .failedBackoff(attempts: 2, nextRetryAt: 20.0))
+    }
+
+    func testLockedRecentKeyboardDeviceTrackerBehaviorAndConcurrency() async {
+        let tracker = LockedRecentKeyboardDeviceTracker(maxAgeSeconds: 0.25)
+        let razer = KeyboardDeviceIdentifier.razerOrnataChroma
+        let apple = KeyboardDeviceIdentifier.appleInternalKeyboard
+
+        XCTAssertNil(tracker.currentDevice(at: 1.0))
+
+        tracker.recordKeyActivity(device: razer, at: 10.0)
+        XCTAssertEqual(tracker.currentDevice(at: 10.1), razer)
+        XCTAssertEqual(tracker.currentDevice(at: 10.25), razer)
+        XCTAssertNil(tracker.currentDevice(at: 10.26)) // stale
+        XCTAssertNil(tracker.currentDevice(at: 9.99))  // before timestamp
+
+        // Virtual keyboard clears attribution
+        tracker.recordKeyActivity(device: apple, at: 20.0, isVirtualKeyboard: true)
+        XCTAssertNil(tracker.currentDevice(at: 20.05))
+
+        // Reset clears attribution
+        tracker.recordKeyActivity(device: apple, at: 30.0)
+        XCTAssertEqual(tracker.currentDevice(at: 30.1), apple)
+        tracker.reset()
+        XCTAssertNil(tracker.currentDevice(at: 30.1))
+
+        // Concurrent multi-task read/write stress
+        await withTaskGroup(of: Void.self) { group in
+            for i in 0..<8 {
+                let device = (i % 2 == 0) ? razer : apple
+                group.addTask {
+                    for step in 0..<500 {
+                        let t = Double(step) * 0.01
+                        tracker.recordKeyActivity(device: device, at: t)
+                        _ = tracker.currentDevice(at: t + 0.05)
+                    }
+                }
+            }
+        }
+        tracker.reset()
+        XCTAssertNil(tracker.currentDevice(at: 100.0))
+    }
+}

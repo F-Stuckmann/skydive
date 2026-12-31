@@ -46,8 +46,10 @@ public final class GlobalHotkeyManager {
 
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
-    private var hidManager: IOHIDManager?
-    private var recentKeyboardTracker = RecentKeyboardDeviceTracker(maxAgeSeconds: 0.25)
+    private let hidQueue = DispatchQueue(label: "com.skydive.hid-keyboard-observer", qos: .userInteractive)
+    private var hidObserverLifecycle = HIDKeyboardObserverLifecycle()
+    private var hidSession: HIDKeyboardObserverSession?
+    private let recentKeyboardTracker = LockedRecentKeyboardDeviceTracker(maxAgeSeconds: 0.25)
     private var activeConfiguration: SkydiveHotkeyConfiguration = .default
     private var matcher = GlobalHotkeyEventMatcher(bindings: SkydiveHotkeyConfiguration.default.buildBindings())
     private var retryTimer: Timer?
@@ -71,7 +73,7 @@ public final class GlobalHotkeyManager {
         self.matcher = GlobalHotkeyEventMatcher(bindings: configuration.buildBindings())
 
         installCarbonEventHandler()
-        installHIDKeyboardObserver()
+        ensureHIDKeyboardObserverInstalledIfPermitted()
         refreshAttachedKeyboards()
         _ = installFnSpaceEventTap()
         syncCarbonFallbackHotkeys()
@@ -113,15 +115,21 @@ public final class GlobalHotkeyManager {
         }
     }
 
-    /// Re-scans all physically attached HID keyboards (excluding Karabiner / iCUE virtual keyboards).
+    /// Asynchronously re-scans physically attached HID keyboards (excluding Karabiner / iCUE virtual
+    /// keyboards) without blocking the main thread. Returns the most recently discovered list immediately.
     @discardableResult
     public func refreshAttachedKeyboards() -> [AttachedKeyboardInfo] {
-        let discovered = Self.enumeratePhysicalKeyboards(using: hidManager)
-        if attachedKeyboards != discovered {
-            attachedKeyboards = discovered
-            onAttachedKeyboardsChange?(discovered)
+        if let session = hidSession {
+            session.requestKeyboardSnapshot()
+            return attachedKeyboards
         }
-        return discovered
+        hidQueue.async { [weak self] in
+            let discovered = Self.enumeratePhysicalKeyboardsFromIORegistry()
+            Task { @MainActor [weak self] in
+                self?.updateAttachedKeyboards(discovered)
+            }
+        }
+        return attachedKeyboards
     }
 
     /// Attempts to install (or re-verify) the `Fn + Space` `CGEventTap`.
@@ -163,99 +171,103 @@ public final class GlobalHotkeyManager {
         }
     }
 
-    /// Arms the non-seized `IOHIDManager` keyboard observer ONLY if Input Monitoring is already granted,
-    /// avoiding any surprise macOS Input Monitoring dialog during launch or background polling.
-    public func ensureHIDKeyboardObserverInstalledIfPermitted() {
-        if hidManager == nil && isInputMonitoringGranted() {
-            installHIDKeyboardObserver()
+    /// Arms or tears down the asynchronous background `IOHIDManager` keyboard observer according to
+    /// the pre-probed Input Monitoring status and bounded retry backoff. Never blocks the main thread.
+    public func syncHIDKeyboardObserver(
+        isInputMonitoringGranted granted: Bool,
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) {
+        switch hidObserverLifecycle.evaluatePoll(isInputMonitoringGranted: granted, now: now) {
+        case .none:
+            return
+        case .teardown:
+            teardownHIDKeyboardObserver()
+        case .start(let generation):
+            if let existing = hidSession {
+                existing.stop()
+                hidSession = nil
+            }
+            let session = HIDKeyboardObserverSession(
+                queue: hidQueue,
+                tracker: recentKeyboardTracker,
+                onKeyboardsChanged: { [weak self] keyboards in
+                    Task { @MainActor [weak self] in
+                        self?.updateAttachedKeyboards(keyboards)
+                    }
+                }
+            )
+            hidSession = session
+            session.start { [weak self] succeeded in
+                Task { @MainActor [weak self] in
+                    guard let self else {
+                        if succeeded {
+                            session.stop()
+                        }
+                        return
+                    }
+                    if succeeded {
+                        let accepted = self.hidObserverLifecycle.recordStartSucceeded(generation: generation)
+                        if !accepted || self.hidSession !== session {
+                            session.stop()
+                        }
+                    } else {
+                        let recorded = self.hidObserverLifecycle.recordStartFailed(
+                            generation: generation,
+                            now: ProcessInfo.processInfo.systemUptime
+                        )
+                        if recorded && self.hidSession === session {
+                            self.hidSession = nil
+                        }
+                        session.stop()
+                    }
+                }
+            }
         }
     }
 
-    // MARK: - Non-Seized IOHID Keyboard Source Observer & Enumeration
+    /// Arms the non-seized `IOHIDManager` keyboard observer ONLY if Input Monitoring is already granted,
+    /// avoiding any surprise macOS Input Monitoring dialog during launch or background polling.
+    public func ensureHIDKeyboardObserverInstalledIfPermitted() {
+        syncHIDKeyboardObserver(isInputMonitoringGranted: isInputMonitoringGranted())
+    }
 
-    private func installHIDKeyboardObserver() {
-        guard isInputMonitoringGranted() else {
-            teardownHIDKeyboardObserver()
-            return
-        }
-        teardownHIDKeyboardObserver()
+    /// Clears a `.failedBackoff` state so the next poll can retry once (e.g., after system wake).
+    public func resetHIDObserverBackoff() {
+        hidObserverLifecycle.resetBackoff()
+    }
 
-        let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
-        let match: [String: Any] = [
-            kIOHIDDeviceUsagePageKey as String: kHIDPage_GenericDesktop,
-            kIOHIDDeviceUsageKey as String: kHIDUsage_GD_Keyboard,
-        ]
-        IOHIDManagerSetDeviceMatching(manager, match as CFDictionary)
+    // MARK: - Non-Seized Background IOHID Keyboard Source Observer & IORegistry Enumeration
 
-        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
-        IOHIDManagerRegisterInputValueCallback(
-            manager,
-            { context, _, _, value in
-                guard let context else { return }
-                let mgr = Unmanaged<GlobalHotkeyManager>.fromOpaque(context).takeUnretainedValue()
-                mgr.handleHIDInputValue(value)
-            },
-            selfPtr
-        )
-        IOHIDManagerRegisterDeviceMatchingCallback(
-            manager,
-            { context, _, _, _ in
-                guard let context else { return }
-                let mgr = Unmanaged<GlobalHotkeyManager>.fromOpaque(context).takeUnretainedValue()
-                _ = mgr.refreshAttachedKeyboards()
-            },
-            selfPtr
-        )
-        IOHIDManagerRegisterDeviceRemovalCallback(
-            manager,
-            { context, _, _, _ in
-                guard let context else { return }
-                let mgr = Unmanaged<GlobalHotkeyManager>.fromOpaque(context).takeUnretainedValue()
-                _ = mgr.refreshAttachedKeyboards()
-            },
-            selfPtr
-        )
-        IOHIDManagerScheduleWithRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
-
-        let status = IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
-        if status == kIOReturnSuccess {
-            self.hidManager = manager
-        } else {
-            // Even if Input Monitoring isn't granted for live HID value callbacks, keep a non-open
-            // enumeration pass working via enumeratePhysicalKeyboards(using: nil).
-            IOHIDManagerRegisterInputValueCallback(manager, nil, nil)
-            IOHIDManagerRegisterDeviceMatchingCallback(manager, nil, nil)
-            IOHIDManagerRegisterDeviceRemovalCallback(manager, nil, nil)
-            IOHIDManagerUnscheduleFromRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
+    private func updateAttachedKeyboards(_ discovered: [AttachedKeyboardInfo]) {
+        if attachedKeyboards != discovered {
+            attachedKeyboards = discovered
+            onAttachedKeyboardsChange?(discovered)
         }
     }
 
     private func teardownHIDKeyboardObserver() {
-        if let manager = hidManager {
-            IOHIDManagerRegisterInputValueCallback(manager, nil, nil)
-            IOHIDManagerRegisterDeviceMatchingCallback(manager, nil, nil)
-            IOHIDManagerRegisterDeviceRemovalCallback(manager, nil, nil)
-            IOHIDManagerUnscheduleFromRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
-            IOHIDManagerClose(manager, IOOptionBits(kIOHIDOptionsTypeNone))
-            hidManager = nil
+        hidObserverLifecycle.markStopped()
+        if let session = hidSession {
+            session.stop()
+            hidSession = nil
         }
         recentKeyboardTracker.reset()
     }
 
-    private static func isVirtualKeyboardProduct(_ productName: String) -> Bool {
+    nonisolated fileprivate static func isVirtualKeyboardProduct(_ productName: String) -> Bool {
         productName.localizedCaseInsensitiveContains("Karabiner")
             || productName.localizedCaseInsensitiveContains("VirtualHID")
     }
 
-    private static func extractKeyboardInfo(from device: IOHIDDevice) -> (info: AttachedKeyboardInfo, isVirtual: Bool)? {
-        let productName = (IOHIDDeviceGetProperty(device, kIOHIDProductKey as CFString) as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let isVirtual = isVirtualKeyboardProduct(productName)
-        let isBuiltIn = (IOHIDDeviceGetProperty(device, kIOHIDBuiltInKey as CFString) as? NSNumber)?.boolValue ?? false
-        let transport = (IOHIDDeviceGetProperty(device, kIOHIDTransportKey as CFString) as? String) ?? (isBuiltIn ? "Built-in" : "USB")
-
-        let rawVID = (IOHIDDeviceGetProperty(device, kIOHIDVendorIDKey as CFString) as? NSNumber)?.intValue
-        let rawPID = (IOHIDDeviceGetProperty(device, kIOHIDProductIDKey as CFString) as? NSNumber)?.intValue
+    nonisolated fileprivate static func buildKeyboardInfo(
+        productName: String,
+        isBuiltIn: Bool,
+        transport: String,
+        rawVID: Int?,
+        rawPID: Int?
+    ) -> (info: AttachedKeyboardInfo, isVirtual: Bool)? {
+        let trimmedProduct = productName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isVirtual = isVirtualKeyboardProduct(trimmedProduct)
 
         let identifier: KeyboardDeviceIdentifier
         let resolvedName: String
@@ -265,13 +277,13 @@ public final class GlobalHotkeyManager {
                 productID: rawPID ?? KeyboardDeviceIdentifier.appleInternalKeyboard.productID,
                 isBuiltIn: true
             )
-            resolvedName = productName.isEmpty ? "Apple Internal Keyboard" : productName
+            resolvedName = trimmedProduct.isEmpty ? "Apple Internal Keyboard" : trimmedProduct
         } else {
             guard let vid = rawVID, let pid = rawPID, vid > 0, pid > 0 else {
                 return nil
             }
             identifier = KeyboardDeviceIdentifier(vendorID: vid, productID: pid, isBuiltIn: false)
-            resolvedName = productName.isEmpty ? "USB Keyboard (\(vid):\(pid))" : productName
+            resolvedName = trimmedProduct.isEmpty ? "USB Keyboard (\(vid):\(pid))" : trimmedProduct
         }
 
         return (
@@ -280,31 +292,27 @@ public final class GlobalHotkeyManager {
         )
     }
 
-    private static func enumeratePhysicalKeyboards(using existingManager: IOHIDManager?) -> [AttachedKeyboardInfo] {
-        let manager: IOHIDManager
-        if let existingManager {
-            manager = existingManager
-        } else {
-            manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
-            let match: [String: Any] = [
-                kIOHIDDeviceUsagePageKey as String: kHIDPage_GenericDesktop,
-                kIOHIDDeviceUsageKey as String: kHIDUsage_GD_Keyboard,
-            ]
-            IOHIDManagerSetDeviceMatching(manager, match as CFDictionary)
-        }
+    nonisolated fileprivate static func extractKeyboardInfo(from device: IOHIDDevice) -> (info: AttachedKeyboardInfo, isVirtual: Bool)? {
+        let productName = (IOHIDDeviceGetProperty(device, kIOHIDProductKey as CFString) as? String) ?? ""
+        let isBuiltIn = (IOHIDDeviceGetProperty(device, kIOHIDBuiltInKey as CFString) as? NSNumber)?.boolValue ?? false
+        let transport = (IOHIDDeviceGetProperty(device, kIOHIDTransportKey as CFString) as? String)
+            ?? (isBuiltIn ? "Built-in" : "USB")
+        let rawVID = (IOHIDDeviceGetProperty(device, kIOHIDVendorIDKey as CFString) as? NSNumber)?.intValue
+        let rawPID = (IOHIDDeviceGetProperty(device, kIOHIDProductIDKey as CFString) as? NSNumber)?.intValue
+        return buildKeyboardInfo(
+            productName: productName,
+            isBuiltIn: isBuiltIn,
+            transport: transport,
+            rawVID: rawVID,
+            rawPID: rawPID
+        )
+    }
 
-        guard let deviceSet = IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice> else {
-            return []
-        }
-
+    nonisolated fileprivate static func sortedUniqueKeyboards(from infos: [AttachedKeyboardInfo]) -> [AttachedKeyboardInfo] {
         var byKey: [String: AttachedKeyboardInfo] = [:]
-        for dev in deviceSet {
-            guard let extracted = extractKeyboardInfo(from: dev), !extracted.isVirtual else {
-                continue
-            }
-            byKey[extracted.info.id] = extracted.info
+        for info in infos {
+            byKey[info.id] = info
         }
-
         return byKey.values.sorted { lhs, rhs in
             if lhs.isBuiltIn != rhs.isBuiltIn {
                 return !lhs.isBuiltIn // show attached external keyboards first
@@ -313,29 +321,73 @@ public final class GlobalHotkeyManager {
         }
     }
 
-    private func handleHIDInputValue(_ value: IOHIDValue) {
-        let element = IOHIDValueGetElement(value)
-        let usagePage = IOHIDElementGetUsagePage(element)
-        let usage = IOHIDElementGetUsage(element)
-        // Observe standard keyboard/keypad usages (0x04..0xE7) on press so we know which physical
-        // keyboard generated the current chord without interfering with any key delivery.
-        guard usagePage == UInt32(kHIDPage_KeyboardOrKeypad),
-              usage >= 0x04, usage <= 0xE7,
-              IOHIDValueGetIntegerValue(value) != 0
-        else {
-            return
+    /// Non-opening, TCC-free IORegistry keyboard enumeration fallback safe to invoke without Input Monitoring.
+    nonisolated private static func enumeratePhysicalKeyboardsFromIORegistry() -> [AttachedKeyboardInfo] {
+        guard let matching = IOServiceMatching("IOHIDDevice") else {
+            return []
         }
-
-        let device = IOHIDElementGetDevice(element)
-        guard let extracted = Self.extractKeyboardInfo(from: device) else {
-            return
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) == KERN_SUCCESS else {
+            return []
         }
+        defer { IOObjectRelease(iterator) }
 
-        recentKeyboardTracker.recordKeyActivity(
-            device: extracted.info.device,
-            at: ProcessInfo.processInfo.systemUptime,
-            isVirtualKeyboard: extracted.isVirtual
-        )
+        var collected: [AttachedKeyboardInfo] = []
+        while case let service = IOIteratorNext(iterator), service != 0 {
+            defer { IOObjectRelease(service) }
+            guard serviceConformsToKeyboard(service) else {
+                continue
+            }
+            let productName = registryStringProperty(service, key: kIOHIDProductKey) ?? ""
+            let isBuiltIn = registryIntProperty(service, key: kIOHIDBuiltInKey).map { $0 != 0 } ?? false
+            let transport = registryStringProperty(service, key: kIOHIDTransportKey)
+                ?? (isBuiltIn ? "Built-in" : "USB")
+            let rawVID = registryIntProperty(service, key: kIOHIDVendorIDKey)
+            let rawPID = registryIntProperty(service, key: kIOHIDProductIDKey)
+            if let extracted = buildKeyboardInfo(
+                productName: productName,
+                isBuiltIn: isBuiltIn,
+                transport: transport,
+                rawVID: rawVID,
+                rawPID: rawPID
+            ), !extracted.isVirtual {
+                collected.append(extracted.info)
+            }
+        }
+        return sortedUniqueKeyboards(from: collected)
+    }
+
+    nonisolated private static func serviceConformsToKeyboard(_ service: io_registry_entry_t) -> Bool {
+        let primaryPage = registryIntProperty(service, key: kIOHIDPrimaryUsagePageKey)
+        let primaryUsage = registryIntProperty(service, key: kIOHIDPrimaryUsageKey)
+        if primaryPage == kHIDPage_GenericDesktop && primaryUsage == kHIDUsage_GD_Keyboard {
+            return true
+        }
+        if let cfPairs = IORegistryEntryCreateCFProperty(
+            service,
+            kIOHIDDeviceUsagePairsKey as CFString,
+            kCFAllocatorDefault,
+            0
+        )?.takeRetainedValue() as? [[String: Any]] {
+            for pair in cfPairs {
+                let page = (pair[kIOHIDDeviceUsagePageKey] as? NSNumber)?.intValue
+                let usage = (pair[kIOHIDDeviceUsageKey] as? NSNumber)?.intValue
+                if page == kHIDPage_GenericDesktop && usage == kHIDUsage_GD_Keyboard {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    nonisolated private static func registryStringProperty(_ service: io_registry_entry_t, key: String) -> String? {
+        IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0)?
+            .takeRetainedValue() as? String
+    }
+
+    nonisolated private static func registryIntProperty(_ service: io_registry_entry_t, key: String) -> Int? {
+        (IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0)?
+            .takeRetainedValue() as? NSNumber)?.intValue
     }
 
     // MARK: - Fn + Space & Device-Scoped CGEventTap
@@ -642,5 +694,236 @@ public final class GlobalHotkeyManager {
 
     private func dispatch(_ action: SkydiveHotkeyTrigger) {
         callback?(action)
+    }
+}
+
+/// Serialized background `IOHIDManager` session running strictly on `queue`.
+/// Uses `kIOHIDManagerOptionIndependentDevices` so opening the manager never blocks on or fails
+/// because of a single seized USB keyboard (e.g., Karabiner-Elements), and opens each non-virtual
+/// physical keyboard individually with proper `Activate` / `Cancel` / `Close` cleanup.
+private final class HIDKeyboardObserverSession: @unchecked Sendable {
+    private let queue: DispatchQueue
+    private let tracker: LockedRecentKeyboardDeviceTracker
+    private let onKeyboardsChanged: @Sendable ([AttachedKeyboardInfo]) -> Void
+
+    // Mutated strictly on `queue`.
+    private var manager: IOHIDManager?
+    private var managerActivated: Bool = false
+    private var isStopped: Bool = false
+    private var matchedDevices: [UInt: IOHIDDevice] = [:]
+    private var openedDevices: [UInt: IOHIDDevice] = [:]
+    private var loggedOpenFailureKeys: Set<String> = []
+
+    init(
+        queue: DispatchQueue,
+        tracker: LockedRecentKeyboardDeviceTracker,
+        onKeyboardsChanged: @escaping @Sendable ([AttachedKeyboardInfo]) -> Void
+    ) {
+        self.queue = queue
+        self.tracker = tracker
+        self.onKeyboardsChanged = onKeyboardsChanged
+    }
+
+    func start(completion: @escaping @Sendable (Bool) -> Void) {
+        queue.async { [self] in
+            guard !isStopped else {
+                completion(false)
+                return
+            }
+
+            let mgr = IOHIDManagerCreate(
+                kCFAllocatorDefault,
+                IOOptionBits(IOHIDManagerOptions.independentDevices.rawValue)
+            )
+            let match: [String: Any] = [
+                kIOHIDDeviceUsagePageKey as String: kHIDPage_GenericDesktop,
+                kIOHIDDeviceUsageKey as String: kHIDUsage_GD_Keyboard,
+            ]
+            IOHIDManagerSetDeviceMatching(mgr, match as CFDictionary)
+
+            // Context pointer stays valid until the manager cancel handler executes on `queue`,
+            // which holds a strong reference to `self` and `mgr`.
+            let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+            IOHIDManagerRegisterDeviceMatchingCallback(
+                mgr,
+                { context, _, _, device in
+                    guard let context else { return }
+                    let session = Unmanaged<HIDKeyboardObserverSession>.fromOpaque(context).takeUnretainedValue()
+                    session.handleDeviceMatched(device)
+                },
+                selfPtr
+            )
+            IOHIDManagerRegisterDeviceRemovalCallback(
+                mgr,
+                { context, _, _, device in
+                    guard let context else { return }
+                    let session = Unmanaged<HIDKeyboardObserverSession>.fromOpaque(context).takeUnretainedValue()
+                    session.handleDeviceRemoved(device)
+                },
+                selfPtr
+            )
+
+            IOHIDManagerSetDispatchQueue(mgr, queue)
+            let boxedManager = Unmanaged.passRetained(mgr)
+            let managerPtr = UInt(bitPattern: boxedManager.toOpaque())
+            IOHIDManagerSetCancelHandler(mgr) {
+                // Keep `self` alive until cancellation finishes delivering all callbacks.
+                _ = self
+                guard let raw = UnsafeMutableRawPointer(bitPattern: managerPtr) else { return }
+                let unmanagedMgr = Unmanaged<IOHIDManager>.fromOpaque(raw)
+                let activeMgr = unmanagedMgr.takeRetainedValue()
+                IOHIDManagerClose(activeMgr, IOOptionBits(kIOHIDOptionsTypeNone))
+            }
+
+            let status = IOHIDManagerOpen(mgr, IOOptionBits(kIOHIDOptionsTypeNone))
+            guard status == kIOReturnSuccess else {
+                SkydiveRuntimeLogger.shared.warn(
+                    "hotkeys",
+                    "IOHIDManagerOpen failed status=\(status); falling back to IORegistry enumeration with backoff"
+                )
+                // Per IOHIDManager.h contract: an inactive manager with a dispatch queue set must
+                // be activated and cancelled so its cancel handler closes and releases cleanly.
+                IOHIDManagerActivate(mgr)
+                IOHIDManagerCancel(mgr)
+                completion(false)
+                return
+            }
+
+            self.manager = mgr
+            self.managerActivated = true
+            IOHIDManagerActivate(mgr)
+            completion(true)
+        }
+    }
+
+    func stop() {
+        queue.async { [self] in
+            guard !isStopped else { return }
+            isStopped = true
+
+            let toCancel = Array(openedDevices.values)
+            openedDevices.removeAll()
+            matchedDevices.removeAll()
+            loggedOpenFailureKeys.removeAll()
+            for device in toCancel {
+                IOHIDDeviceCancel(device)
+            }
+
+            if let mgr = manager {
+                manager = nil
+                if managerActivated {
+                    managerActivated = false
+                    IOHIDManagerCancel(mgr)
+                }
+            }
+        }
+    }
+
+    func requestKeyboardSnapshot() {
+        queue.async { [self] in
+            guard !isStopped else { return }
+            publishKeyboardsSnapshot()
+        }
+    }
+
+    private func handleDeviceMatched(_ device: IOHIDDevice) {
+        guard !isStopped else { return }
+        let ptrKey = UInt(bitPattern: Unmanaged.passUnretained(device).toOpaque())
+        matchedDevices[ptrKey] = device
+        publishKeyboardsSnapshot()
+
+        guard let extracted = GlobalHotkeyManager.extractKeyboardInfo(from: device),
+              !extracted.isVirtual
+        else {
+            return
+        }
+        guard openedDevices[ptrKey] == nil else {
+            return
+        }
+
+        let openStatus = IOHIDDeviceOpen(device, IOOptionBits(kIOHIDOptionsTypeNone))
+        guard openStatus == kIOReturnSuccess else {
+            if loggedOpenFailureKeys.insert(extracted.info.id).inserted {
+                SkydiveRuntimeLogger.shared.warn(
+                    "hotkeys",
+                    "IOHIDDeviceOpen skipped for \"\(extracted.info.productName)\" (\(extracted.info.id)) status=\(openStatus)"
+                )
+            }
+            return
+        }
+
+        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+        IOHIDDeviceRegisterInputValueCallback(
+            device,
+            { context, _, _, value in
+                guard let context else { return }
+                let session = Unmanaged<HIDKeyboardObserverSession>.fromOpaque(context).takeUnretainedValue()
+                session.handleInputValue(value)
+            },
+            selfPtr
+        )
+        IOHIDDeviceSetDispatchQueue(device, queue)
+
+        let boxedDevice = Unmanaged.passRetained(device)
+        let devicePtr = UInt(bitPattern: boxedDevice.toOpaque())
+        IOHIDDeviceSetCancelHandler(device) {
+            // Keep `self` alive until cancellation finishes delivering all input callbacks.
+            _ = self
+            guard let raw = UnsafeMutableRawPointer(bitPattern: devicePtr) else { return }
+            let unmanagedDev = Unmanaged<IOHIDDevice>.fromOpaque(raw)
+            let activeDev = unmanagedDev.takeRetainedValue()
+            IOHIDDeviceClose(activeDev, IOOptionBits(kIOHIDOptionsTypeNone))
+        }
+
+        openedDevices[ptrKey] = device
+        IOHIDDeviceActivate(device)
+    }
+
+    private func handleDeviceRemoved(_ device: IOHIDDevice) {
+        let ptrKey = UInt(bitPattern: Unmanaged.passUnretained(device).toOpaque())
+        matchedDevices.removeValue(forKey: ptrKey)
+        if let opened = openedDevices.removeValue(forKey: ptrKey) {
+            IOHIDDeviceCancel(opened)
+        }
+        guard !isStopped else { return }
+        publishKeyboardsSnapshot()
+    }
+
+    private func handleInputValue(_ value: IOHIDValue) {
+        guard !isStopped else { return }
+        let element = IOHIDValueGetElement(value)
+        let usagePage = IOHIDElementGetUsagePage(element)
+        let usage = IOHIDElementGetUsage(element)
+        // Observe standard keyboard/keypad usages (0x04..0xE7) on press so we know which physical
+        // keyboard generated the current chord without interfering with any key delivery.
+        guard usagePage == UInt32(kHIDPage_KeyboardOrKeypad),
+              usage >= 0x04, usage <= 0xE7,
+              IOHIDValueGetIntegerValue(value) != 0
+        else {
+            return
+        }
+
+        let device = IOHIDElementGetDevice(element)
+        guard let extracted = GlobalHotkeyManager.extractKeyboardInfo(from: device) else {
+            return
+        }
+
+        tracker.recordKeyActivity(
+            device: extracted.info.device,
+            at: ProcessInfo.processInfo.systemUptime,
+            isVirtualKeyboard: extracted.isVirtual
+        )
+    }
+
+    private func publishKeyboardsSnapshot() {
+        var collected: [AttachedKeyboardInfo] = []
+        for device in matchedDevices.values {
+            if let extracted = GlobalHotkeyManager.extractKeyboardInfo(from: device),
+               !extracted.isVirtual
+            {
+                collected.append(extracted.info)
+            }
+        }
+        onKeyboardsChanged(GlobalHotkeyManager.sortedUniqueKeyboards(from: collected))
     }
 }
