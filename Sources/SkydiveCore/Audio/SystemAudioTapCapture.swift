@@ -339,6 +339,36 @@ public final class CoreAudioSystemAudioTap: SystemAudioCapturing, @unchecked Sen
         stopLocked()
     }
 
+    /// Explicit, user-initiated CoreAudio Process Tap probe that triggers macOS's
+    /// `NSAudioCaptureUsageDescription` prompt when permission has not yet been decided.
+    /// Never called automatically during idle startup, polling, or normal dictation.
+    public static func requestPermissionProbe(
+        holdDurationNanoseconds: UInt64 = 350_000_000
+    ) async -> Result<Void, Error> {
+        let tap = CoreAudioSystemAudioTap()
+        let startResult: Result<Void, Error> = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    try tap.start { _, _ in }
+                    continuation.resume(returning: .success(()))
+                } catch {
+                    continuation.resume(returning: .failure(error))
+                }
+            }
+        }
+        switch startResult {
+        case .success:
+            if holdDurationNanoseconds > 0 {
+                try? await Task.sleep(nanoseconds: holdDurationNanoseconds)
+            }
+            tap.stop()
+            return .success(())
+        case .failure(let error):
+            tap.stop()
+            return .failure(error)
+        }
+    }
+
     private func stopLocked() {
         if let procID = ioProcID, aggregateDeviceID != kAudioObjectUnknown {
             if isStarted {

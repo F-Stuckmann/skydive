@@ -12,11 +12,9 @@ public struct SkydiveMenuBarView: View {
     let onToggleHUD: () -> Void
     let onOpenCuratorWindow: (String?) -> Void
     let onReadSelectedText: () -> Void
-    let onPromptAccessibility: () -> Void
-    let onOpenAccessibilitySettings: () -> Void
-    let onRequestMicrophone: () -> Void
-    let onOpenMicrophoneSettings: () -> Void
-    let onRefreshAccessibilityDiagnostics: () -> Void
+    let onRequestPermission: (SkydivePermissionKind) -> Void
+    let onDismissOptionalPermission: (SkydivePermissionKind) -> Void
+    let onRefreshPermissions: () -> Void
 
     @State private var expectedTranscriptDraft: String = ""
     @State private var dismissedFlagBannerID: String?
@@ -29,22 +27,18 @@ public struct SkydiveMenuBarView: View {
         onToggleHUD: @escaping () -> Void,
         onOpenCuratorWindow: @escaping (String?) -> Void,
         onReadSelectedText: @escaping () -> Void,
-        onPromptAccessibility: @escaping () -> Void,
-        onOpenAccessibilitySettings: @escaping () -> Void,
-        onRequestMicrophone: @escaping () -> Void,
-        onOpenMicrophoneSettings: @escaping () -> Void,
-        onRefreshAccessibilityDiagnostics: @escaping () -> Void
+        onRequestPermission: @escaping (SkydivePermissionKind) -> Void,
+        onDismissOptionalPermission: @escaping (SkydivePermissionKind) -> Void,
+        onRefreshPermissions: @escaping () -> Void
     ) {
         self.viewModel = viewModel
         self.onOpenSettings = onOpenSettings
         self.onToggleHUD = onToggleHUD
         self.onOpenCuratorWindow = onOpenCuratorWindow
         self.onReadSelectedText = onReadSelectedText
-        self.onPromptAccessibility = onPromptAccessibility
-        self.onOpenAccessibilitySettings = onOpenAccessibilitySettings
-        self.onRequestMicrophone = onRequestMicrophone
-        self.onOpenMicrophoneSettings = onOpenMicrophoneSettings
-        self.onRefreshAccessibilityDiagnostics = onRefreshAccessibilityDiagnostics
+        self.onRequestPermission = onRequestPermission
+        self.onDismissOptionalPermission = onDismissOptionalPermission
+        self.onRefreshPermissions = onRefreshPermissions
     }
 
     private var attentionState: MenuBarAttentionState {
@@ -64,10 +58,7 @@ public struct SkydiveMenuBarView: View {
         }()
 
         return MenuBarAttentionState(
-            accessibilityTrusted: viewModel.accessibilityTrusted,
-            hotkeyTapActive: viewModel.hotkeyTapActive,
-            microphoneAuthorized: viewModel.microphoneStatus == .authorized,
-            microphoneNotDetermined: viewModel.microphoneStatus == .notDetermined,
+            permissionSnapshot: viewModel.permissionSnapshot,
             isCheckingOrUpdating: viewModel.isCheckingOrUpdating,
             updateMessage: viewModel.updateProgress.message,
             updateFraction: viewModel.updateProgress.fractionCompleted,
@@ -154,7 +145,7 @@ public struct SkydiveMenuBarView: View {
         .frame(width: CGFloat(MenuBarPopoverSizingPolicy.popoverWidth))
         .onAppear {
             screenVisibleHeight = activeScreenForCursor().map { Double($0.visibleFrame.height) }
-            onRefreshAccessibilityDiagnostics()
+            onRefreshPermissions()
             Task {
                 _ = await viewModel.orchestrator.purgeExpiredUnflaggedTranscriptionsIfNeeded()
             }
@@ -226,54 +217,72 @@ public struct SkydiveMenuBarView: View {
     @ViewBuilder
     private func attentionStrip(_ banner: MenuBarAttentionBanner) -> some View {
         switch banner {
-        case .accessibilityMissing:
-            HStack(spacing: 6) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.orange)
-                Text("Accessibility permission needed")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                Button("Grant") {
-                    onPromptAccessibility()
-                    onOpenAccessibilitySettings()
+        case .permissionsMissing(let missingEntries):
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.orange)
+                    Text("Permissions Needed (\(missingEntries.count))")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Button("All…") {
+                        onOpenSettings(.diagnostics)
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .help("Open Diagnostics & Permissions in Settings")
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(.orange)
-                .controlSize(.mini)
-                Button("Fix…") {
-                    onOpenSettings(.diagnostics)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
-            }
-            .padding(8)
-            .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .stroke(Color.orange.opacity(0.28), lineWidth: 1)
-            )
 
-        case .microphoneMissing(let notDetermined):
-            HStack(spacing: 6) {
-                Image(systemName: "mic.slash.fill")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.orange)
-                Text("Microphone permission needed")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                Button(notDetermined ? "Request" : "Settings…") {
-                    if notDetermined {
-                        onRequestMicrophone()
-                    } else {
-                        onOpenMicrophoneSettings()
+                ForEach(missingEntries) { entry in
+                    let isBusy = viewModel.activePermissionRequestKind == entry.kind
+                    HStack(spacing: 6) {
+                        VStack(alignment: .leading, spacing: 0.5) {
+                            Text(entry.kind.title)
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .lineLimit(1)
+                            Text(entry.kind.shortReason)
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 4)
+                        Button {
+                            onRequestPermission(entry.kind)
+                        } label: {
+                            if isBusy {
+                                ProgressView()
+                                    .controlSize(.mini)
+                            } else {
+                                Text(entry.primaryActionLabel)
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                        .controlSize(.mini)
+                        .disabled(isBusy)
+
+                        if entry.kind == .accessibility {
+                            Button("Fix…") {
+                                onOpenSettings(.diagnostics)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        } else if entry.canDismissFromMenuBar {
+                            Button {
+                                onDismissOptionalPermission(entry.kind)
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.borderless)
+                            .help("Skip for now — feature stays disabled without prompting; grant anytime in Settings > Diagnostics")
+                        }
                     }
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(.orange)
-                .controlSize(.mini)
             }
             .padding(8)
             .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
@@ -655,7 +664,8 @@ public struct SkydiveMenuBarView: View {
         if viewModel.state.isProcessing { return "PROCESSING" }
         if viewModel.state.isSpeaking { return "SPEAKING" }
         if viewModel.state.isAutoReadSelectionEnabled { return "AUTO-READ" }
-        if !viewModel.accessibilityTrusted || !viewModel.hotkeyTapActive { return "SETUP NEEDED" }
+        if viewModel.permissionSnapshot.hasMissingCorePermissions { return "SETUP NEEDED" }
+        if viewModel.permissionSnapshot.hasAnyMissingForMenuBar { return "PERMISSIONS" }
         if viewModel.state.lastError != nil { return "ERROR" }
         return "READY"
     }
@@ -664,7 +674,7 @@ public struct SkydiveMenuBarView: View {
         if viewModel.state.isListening { return .red }
         if viewModel.state.isProcessing { return .orange }
         if viewModel.state.isSpeaking || viewModel.state.isAutoReadSelectionEnabled { return .purple }
-        if !viewModel.accessibilityTrusted || !viewModel.hotkeyTapActive { return .orange }
+        if viewModel.permissionSnapshot.hasAnyMissingForMenuBar { return .orange }
         if viewModel.state.lastError != nil { return .red }
         return .green
     }

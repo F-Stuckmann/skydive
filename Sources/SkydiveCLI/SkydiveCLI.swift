@@ -3686,9 +3686,27 @@ struct SkydiveCLI {
 
         switch action {
         case "status":
+            let signals = LiveMacOSPermissionProber().probeSignals()
+            let snapshot = SkydivePermissionSnapshot.resolve(
+                signals: signals,
+                policy: SkydivePermissionPolicyContext(
+                    hotkeyTapActive: diagnostics.isAccessibilityTrusted,
+                    perKeyboardOverridesEnabled: HotkeyConfigurationStore().load().enablePerKeyboardOverrides,
+                    musicEchoCancellationEnabled: MusicEchoCancellationPreference.isEnabled(),
+                    captureSystemAudioForFlagging: SystemAudioFlaggingPreference.isEnabled(),
+                    appleSpeechFallbackActive: false,
+                    isTerminalRunning: MacOSTerminalAutomationPermission.isTerminalRunning(),
+                    dismissedOptionalPermissions: SkydivePermissionPreferences.dismissedOptionalPermissions()
+                )
+            )
             print("=== Skydive Permissions ===")
             print("Bundle Identifier     : \(diagnostics.bundleIdentifier)")
             print("Accessibility Trusted : \(diagnostics.isAccessibilityTrusted ? "YES" : "NO")")
+            for entry in snapshot.entries {
+                let paddedTitle = entry.kind.title.padding(toLength: 21, withPad: " ", startingAt: 0)
+                let optTag = entry.kind.isOptionalFeature ? " [optional]" : ""
+                print("\(paddedTitle) : \(entry.status.rawValue.uppercased())\(optTag)")
+            }
             if let appPath = diagnostics.runningAppBundlePath {
                 print("App Bundle Path       : \(appPath)")
             }

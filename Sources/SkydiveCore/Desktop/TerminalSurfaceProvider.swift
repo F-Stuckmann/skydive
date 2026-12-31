@@ -10,10 +10,13 @@ public protocol TerminalSurfaceProvider: Sendable {
 }
 
 public enum TerminalSurfaceError: Error, Sendable, LocalizedError {
+    case permissionRequired
     case scriptExecutionFailed(String)
 
     public var errorDescription: String? {
         switch self {
+        case .permissionRequired:
+            return "Terminal Automation permission is required (grant it in the Skydive menu bar or System Settings > Privacy & Security > Automation)."
         case .scriptExecutionFailed(let message):
             return "Terminal automation failed: \(message)"
         }
@@ -28,7 +31,15 @@ public struct MacOSTerminalSurfaceProvider: TerminalSurfaceProvider, Sendable {
         "iTerm2", "Ghostty", "WezTerm", "kitty", "Warp", "Alacritty", "Cursor", "Code", "Visual Studio Code",
     ]
 
-    public init() {}
+    private let hasTerminalAutomationPermission: @Sendable () -> Bool
+
+    public init(
+        hasTerminalAutomationPermission: @escaping @Sendable () -> Bool = {
+            MacOSTerminalAutomationPermission.isGrantedWithoutPrompt()
+        }
+    ) {
+        self.hasTerminalAutomationPermission = hasTerminalAutomationPermission
+    }
 
     public func listTerminalTabs() async -> [TerminalTabSnapshot] {
         var tabs = await fetchAppleTerminalTabs()
@@ -57,6 +68,9 @@ public struct MacOSTerminalSurfaceProvider: TerminalSurfaceProvider, Sendable {
     }
 
     public func openCommandInNewTerminalTab(command: String) async throws {
+        guard hasTerminalAutomationPermission() else {
+            throw TerminalSurfaceError.permissionRequired
+        }
         let escaped = Self.escapeForAppleScriptString(command)
         let script = """
         tell application "Terminal"
@@ -75,6 +89,7 @@ public struct MacOSTerminalSurfaceProvider: TerminalSurfaceProvider, Sendable {
     // MARK: - Terminal.app AppleScript Snapshot Parser
 
     private func fetchAppleTerminalTabs() async -> [TerminalTabSnapshot] {
+        guard hasTerminalAutomationPermission() else { return [] }
         let script = """
         if application "Terminal" is not running then
             return ""
@@ -188,6 +203,7 @@ public struct MacOSTerminalSurfaceProvider: TerminalSurfaceProvider, Sendable {
     }
 
     private func focusAppleTerminalWindow(windowID: Int, tabIndex: Int?) async -> CodableRect? {
+        guard hasTerminalAutomationPermission() else { return nil }
         let tabClause: String
         if let tabIndex, tabIndex > 0 {
             tabClause = """

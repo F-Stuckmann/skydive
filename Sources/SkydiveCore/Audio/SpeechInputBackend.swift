@@ -484,6 +484,9 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
     private let lock = NSLock()
     private let router: AudioInputRouter
     private let canPreinitializeHardwareMic: @Sendable () -> Bool
+    private let isMicrophoneAuthorized: @Sendable () -> Bool
+    private let isSystemAudioTapAuthorized: @Sendable () -> Bool
+    private let onSystemAudioTapPermissionFailure: (@Sendable () -> Void)?
     private let systemAudioTapFactory: @Sendable () -> any SystemAudioCapturing
     private let dualPathAEC: DualPathEchoCanceller
     private let systemTapQueue = DispatchQueue(label: "com.skydive.audio.system-tap-ctl", qos: .utility)
@@ -521,11 +524,23 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
         canPreinitializeHardwareMic: @escaping @Sendable () -> Bool = {
             AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
         },
+        isMicrophoneAuthorized: @escaping @Sendable () -> Bool = {
+            AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+        },
+        isSystemAudioTapAuthorized: @escaping @Sendable () -> Bool = {
+            SkydivePermissionPreferences.isSystemAudioCaptureAllowed()
+        },
+        onSystemAudioTapPermissionFailure: (@Sendable () -> Void)? = {
+            SkydivePermissionPreferences.recordSystemAudioState(.denied)
+        },
         systemAudioTapFactory: @escaping @Sendable () -> any SystemAudioCapturing = { CoreAudioSystemAudioTap() },
         aecKernelFactory: @escaping @Sendable () -> any DualPathAECKernel = { SonoraAEC3DynamicKernel() }
     ) {
         self.router = router
         self.canPreinitializeHardwareMic = canPreinitializeHardwareMic
+        self.isMicrophoneAuthorized = isMicrophoneAuthorized
+        self.isSystemAudioTapAuthorized = isSystemAudioTapAuthorized
+        self.onSystemAudioTapPermissionFailure = onSystemAudioTapPermissionFailure
         self.systemAudioTapFactory = systemAudioTapFactory
         self.dualPathAEC = DualPathEchoCanceller(kernel: aecKernelFactory())
     }
@@ -785,6 +800,11 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
                 SkydivePerformanceLogger.shared.recordMicStart(payload)
             }
         }
+        guard isMicrophoneAuthorized() else {
+            throw SpeechInputError.permissionDenied(
+                "Grant Microphone permission in the Skydive menu bar before dictating."
+            )
+        }
         stopLocked()
         try AudioMemoryPreflight.validateMemoryLock()
 
@@ -813,8 +833,10 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
             outputTransport: effectiveTransport
         )
         let aec = dualPathAEC
+        let systemTapAuthorized = isSystemAudioTapAuthorized()
         let is16kTarget = abs(outputFormat.sampleRate - Self.targetSampleRate) < 1.0 && outputFormat.channelCount == 1
         let shouldRunAEC = musicEchoCancellationEnabled
+            && systemTapAuthorized
             && !(effectiveTransport?.isBluetooth ?? false)
             && aec.isKernelAvailable
             && is16kTarget
@@ -921,7 +943,8 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
             }
         }
 
-        let needSystemTap = (captureSystemAudioForFlagging && onSystemOutputSamples != nil) || shouldRunAEC
+        let needSystemTap = systemTapAuthorized
+            && ((captureSystemAudioForFlagging && onSystemOutputSamples != nil) || shouldRunAEC)
         if needSystemTap {
             let sysSink = onSystemOutputSamples
             let tapAEC = shouldRunAEC ? aec : nil
@@ -1332,6 +1355,7 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
                     "audio.system_tap",
                     "system audio reference tap unavailable (degrading gracefully): \(error.localizedDescription)"
                 )
+                self.onSystemAudioTapPermissionFailure?()
                 tap.stop()
                 return
             }
@@ -1774,8 +1798,15 @@ public actor AppleSpeechAnalyzerBackend: SpeechInputBackend {
     private var sessionEpoch: UInt64 = 0
     private let captureBuffer = LosslessAudioCaptureRingBuffer(maxDurationSeconds: 60.0, maxQueuedUtterances: 8)
     private var perfMetricsQueue: [STTUtterancePerfSnapshot] = []
+    private let speechAuthorizationStatus: @Sendable () -> SFSpeechRecognizerAuthorizationStatus
 
-    public init() {}
+    public init(
+        speechAuthorizationStatus: @escaping @Sendable () -> SFSpeechRecognizerAuthorizationStatus = {
+            SFSpeechRecognizer.authorizationStatus()
+        }
+    ) {
+        self.speechAuthorizationStatus = speechAuthorizationStatus
+    }
 
     public func prewarm() async {
         let capture = reusableCapture ?? VoiceProcessingAudioCapture()
@@ -1959,15 +1990,10 @@ public actor AppleSpeechAnalyzerBackend: SpeechInputBackend {
         captureBuffer.reset()
         perfMetricsQueue.removeAll()
 
-        let existingStatus = SFSpeechRecognizer.authorizationStatus()
-        let authStatus: SFSpeechRecognizerAuthorizationStatus
-        if existingStatus == .authorized {
-            authStatus = .authorized
-        } else {
-            authStatus = await requestSpeechAuthorization()
-        }
-        guard authStatus == .authorized else {
-            throw SpeechInputError.permissionDenied("Grant Speech Recognition & Microphone access in System Settings > Privacy & Security.")
+        guard speechAuthorizationStatus() == .authorized else {
+            throw SpeechInputError.permissionDenied(
+                "Grant Speech Recognition permission in the Skydive menu bar before dictating."
+            )
         }
 
         if SpeechTranscriber.isAvailable {
@@ -2310,14 +2336,6 @@ public actor AppleSpeechAnalyzerBackend: SpeechInputBackend {
         if speechDetected != lastSpeechActive {
             lastSpeechActive = speechDetected
             onEvent(.vadSpeechDetected(speechDetected))
-        }
-    }
-
-    private func requestSpeechAuthorization() async -> SFSpeechRecognizerAuthorizationStatus {
-        await withCheckedContinuation { continuation in
-            SFSpeechRecognizer.requestAuthorization { status in
-                continuation.resume(returning: status)
-            }
         }
     }
 }

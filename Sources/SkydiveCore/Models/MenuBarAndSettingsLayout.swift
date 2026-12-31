@@ -50,8 +50,7 @@ public enum SettingsIndicatorSeverity: Equatable, Sendable {
 
 /// Single highest-priority conditional banner surfaced in the ultra-minimal Proposal A menu bar.
 public enum MenuBarAttentionBanner: Equatable, Sendable {
-    case accessibilityMissing
-    case microphoneMissing(notDetermined: Bool)
+    case permissionsMissing([SkydivePermissionEntry])
     case updateInProgress(message: String, fraction: Double)
     case modelDownloadInProgress(message: String, fraction: Double)
     case missingDefaultModels(count: Int)
@@ -59,7 +58,7 @@ public enum MenuBarAttentionBanner: Equatable, Sendable {
 
     public var targetTab: SkydiveSettingsTab {
         switch self {
-        case .accessibilityMissing, .microphoneMissing:
+        case .permissionsMissing:
             return .diagnostics
         case .updateInProgress, .modelDownloadInProgress, .missingDefaultModels, .updateAvailable:
             return .modelsAndUpdates
@@ -68,7 +67,7 @@ public enum MenuBarAttentionBanner: Equatable, Sendable {
 
     public var severity: SettingsIndicatorSeverity {
         switch self {
-        case .accessibilityMissing, .microphoneMissing, .missingDefaultModels:
+        case .permissionsMissing, .missingDefaultModels:
             return .warning
         case .updateInProgress, .modelDownloadInProgress, .updateAvailable:
             return .info
@@ -78,10 +77,7 @@ public enum MenuBarAttentionBanner: Equatable, Sendable {
 
 /// Input snapshot evaluated by `MenuBarAttentionResolver` to decide which banner (if any) to show.
 public struct MenuBarAttentionState: Equatable, Sendable {
-    public var accessibilityTrusted: Bool
-    public var hotkeyTapActive: Bool
-    public var microphoneAuthorized: Bool
-    public var microphoneNotDetermined: Bool
+    public var permissionSnapshot: SkydivePermissionSnapshot
     public var isCheckingOrUpdating: Bool
     public var updateMessage: String
     public var updateFraction: Double
@@ -93,10 +89,7 @@ public struct MenuBarAttentionState: Equatable, Sendable {
     public var availableUpdateLabel: String
 
     public init(
-        accessibilityTrusted: Bool = true,
-        hotkeyTapActive: Bool = true,
-        microphoneAuthorized: Bool = true,
-        microphoneNotDetermined: Bool = false,
+        permissionSnapshot: SkydivePermissionSnapshot = .allGranted,
         isCheckingOrUpdating: Bool = false,
         updateMessage: String = "",
         updateFraction: Double = 0,
@@ -107,10 +100,7 @@ public struct MenuBarAttentionState: Equatable, Sendable {
         hasAvailableUpdate: Bool = false,
         availableUpdateLabel: String = ""
     ) {
-        self.accessibilityTrusted = accessibilityTrusted
-        self.hotkeyTapActive = hotkeyTapActive
-        self.microphoneAuthorized = microphoneAuthorized
-        self.microphoneNotDetermined = microphoneNotDetermined
+        self.permissionSnapshot = permissionSnapshot
         self.isCheckingOrUpdating = isCheckingOrUpdating
         self.updateMessage = updateMessage
         self.updateFraction = updateFraction
@@ -126,11 +116,9 @@ public struct MenuBarAttentionState: Equatable, Sendable {
 /// Resolves the highest-priority actionable banner and Settings indicator severity for the menu bar.
 public enum MenuBarAttentionResolver {
     public static func resolve(_ state: MenuBarAttentionState) -> MenuBarAttentionBanner? {
-        if !state.accessibilityTrusted || !state.hotkeyTapActive {
-            return .accessibilityMissing
-        }
-        if !state.microphoneAuthorized {
-            return .microphoneMissing(notDetermined: state.microphoneNotDetermined)
+        let missingPermissions = state.permissionSnapshot.missingForMenuBar
+        if !missingPermissions.isEmpty {
+            return .permissionsMissing(missingPermissions)
         }
         if state.isCheckingOrUpdating {
             let trimmed = state.updateMessage.trimmingCharacters(in: .whitespacesAndNewlines)

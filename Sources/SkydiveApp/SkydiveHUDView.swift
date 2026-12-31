@@ -29,6 +29,8 @@ public final class SkydiveViewModel: ObservableObject {
     @Published public var accessibilityRepairFeedback: String? = nil
     @Published public var hasPromptedAccessibilityInSession: Bool = false
     @Published public var microphoneStatus: AVAuthorizationStatus = .notDetermined
+    @Published public var permissionSnapshot: SkydivePermissionSnapshot = .allGranted
+    @Published public var activePermissionRequestKind: SkydivePermissionKind? = nil
     @Published public var audioInputRouteSummary: String = "System Default"
     @Published public var hotkeyTapActive: Bool = false
     @Published public var isHUDVisible: Bool = false

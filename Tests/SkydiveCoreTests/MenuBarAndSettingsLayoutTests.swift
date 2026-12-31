@@ -164,12 +164,29 @@ final class MenuBarAndSettingsLayoutTests: XCTestCase {
     }
 
     func testAttentionResolverRespectsStrictPriorityAndTabRouting() {
-        // Every alert active simultaneously -> Accessibility wins.
+        // Every alert active simultaneously -> all missing permissions win together in priority order.
+        let missingSnapshot = SkydivePermissionSnapshot.resolve(
+            signals: MacOSRawPermissionSignals(
+                accessibilityTrusted: false,
+                microphoneStatus: .notDetermined,
+                inputMonitoringStatus: .denied,
+                systemAudioRecordedState: .notRequested,
+                screenRecordingGranted: false,
+                terminalAutomationStatus: .denied,
+                speechRecognitionStatus: .denied
+            ),
+            policy: SkydivePermissionPolicyContext(
+                hotkeyTapActive: false,
+                perKeyboardOverridesEnabled: true,
+                musicEchoCancellationEnabled: true,
+                captureSystemAudioForFlagging: true,
+                appleSpeechFallbackActive: false,
+                isTerminalRunning: true,
+                dismissedOptionalPermissions: [.terminalAutomation]
+            )
+        )
         var state = MenuBarAttentionState(
-            accessibilityTrusted: false,
-            hotkeyTapActive: false,
-            microphoneAuthorized: false,
-            microphoneNotDetermined: true,
+            permissionSnapshot: missingSnapshot,
             isCheckingOrUpdating: true,
             updateMessage: "Downloading v1.0…",
             updateFraction: 1.8,
@@ -180,26 +197,31 @@ final class MenuBarAndSettingsLayoutTests: XCTestCase {
             hasAvailableUpdate: true,
             availableUpdateLabel: "v1.0"
         )
-        XCTAssertEqual(MenuBarAttentionResolver.resolve(state), .accessibilityMissing)
+        XCTAssertEqual(
+            MenuBarAttentionResolver.resolve(state),
+            .permissionsMissing(missingSnapshot.missingForMenuBar)
+        )
+        XCTAssertEqual(
+            missingSnapshot.missingForMenuBar.map(\.kind),
+            [.accessibility, .microphone, .inputMonitoring, .systemAudioRecording, .screenRecording]
+        )
         XCTAssertEqual(MenuBarAttentionResolver.indicatorSeverity(for: state), .warning)
         XCTAssertEqual(MenuBarAttentionResolver.defaultTab(for: state), .diagnostics)
 
-        // Hotkey tap inactive alone also triggers Accessibility warning.
-        state.accessibilityTrusted = true
-        state.hotkeyTapActive = false
-        XCTAssertEqual(MenuBarAttentionResolver.resolve(state), .accessibilityMissing)
+        // Hotkey tap inactive alone also triggers permissions warning.
+        state.permissionSnapshot = SkydivePermissionSnapshot.resolve(
+            signals: MacOSRawPermissionSignals(accessibilityTrusted: true),
+            policy: SkydivePermissionPolicyContext(hotkeyTapActive: false)
+        )
+        if case .permissionsMissing(let entries) = MenuBarAttentionResolver.resolve(state) {
+            XCTAssertEqual(entries.map(\.kind), [.accessibility])
+            XCTAssertEqual(entries.first?.status, .denied)
+        } else {
+            XCTFail("Expected permissionsMissing banner when hotkey tap is inactive")
+        }
 
-        // Once Accessibility + tap healthy -> Microphone wins.
-        state.hotkeyTapActive = true
-        XCTAssertEqual(MenuBarAttentionResolver.resolve(state), .microphoneMissing(notDetermined: true))
-        XCTAssertEqual(MenuBarAttentionResolver.indicatorSeverity(for: state), .warning)
-        XCTAssertEqual(MenuBarAttentionResolver.defaultTab(for: state), .diagnostics)
-
-        state.microphoneNotDetermined = false
-        XCTAssertEqual(MenuBarAttentionResolver.resolve(state), .microphoneMissing(notDetermined: false))
-
-        // Update in progress wins next, clamping fraction > 1 to 1.
-        state.microphoneAuthorized = true
+        // Once all surfaced permissions are granted -> update in progress wins next, clamping fraction > 1 to 1.
+        state.permissionSnapshot = .allGranted
         XCTAssertEqual(
             MenuBarAttentionResolver.resolve(state),
             .updateInProgress(message: "Downloading v1.0…", fraction: 1.0)

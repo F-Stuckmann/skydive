@@ -3,6 +3,7 @@ import ApplicationServices
 import Carbon.HIToolbox
 import Foundation
 import IOKit.hid
+import IOKit.hidsystem
 import SkydiveCore
 
 /// Backwards-compatible alias for `SkydiveHotkeyTrigger`.
@@ -50,8 +51,15 @@ public final class GlobalHotkeyManager {
     private var activeConfiguration: SkydiveHotkeyConfiguration = .default
     private var matcher = GlobalHotkeyEventMatcher(bindings: SkydiveHotkeyConfiguration.default.buildBindings())
     private var retryTimer: Timer?
+    private let isInputMonitoringGranted: () -> Bool
 
-    public init() {}
+    public init(
+        isInputMonitoringGranted: @escaping () -> Bool = {
+            IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted
+        }
+    ) {
+        self.isInputMonitoringGranted = isInputMonitoringGranted
+    }
 
     public func registerDefaults(
         configuration: SkydiveHotkeyConfiguration = .default,
@@ -119,9 +127,7 @@ public final class GlobalHotkeyManager {
     /// Attempts to install (or re-verify) the `Fn + Space` `CGEventTap`.
     @discardableResult
     public func ensureEventTapInstalled() -> Bool {
-        if hidManager == nil {
-            installHIDKeyboardObserver()
-        }
+        ensureHIDKeyboardObserverInstalledIfPermitted()
         if let tap = eventTap {
             if !CGEvent.tapIsEnabled(tap: tap) {
                 CGEvent.tapEnable(tap: tap, enable: true)
@@ -157,9 +163,21 @@ public final class GlobalHotkeyManager {
         }
     }
 
+    /// Arms the non-seized `IOHIDManager` keyboard observer ONLY if Input Monitoring is already granted,
+    /// avoiding any surprise macOS Input Monitoring dialog during launch or background polling.
+    public func ensureHIDKeyboardObserverInstalledIfPermitted() {
+        if hidManager == nil && isInputMonitoringGranted() {
+            installHIDKeyboardObserver()
+        }
+    }
+
     // MARK: - Non-Seized IOHID Keyboard Source Observer & Enumeration
 
     private func installHIDKeyboardObserver() {
+        guard isInputMonitoringGranted() else {
+            teardownHIDKeyboardObserver()
+            return
+        }
         teardownHIDKeyboardObserver()
 
         let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))

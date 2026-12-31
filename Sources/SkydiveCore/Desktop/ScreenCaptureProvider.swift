@@ -14,13 +14,18 @@ public protocol ScreenCaptureProvider: Sendable {
 /// `MemoryFootprintProfile`-aware resolution capping (960x600 in `.compact` mode).
 public struct ScreenCaptureKitProvider: ScreenCaptureProvider, Sendable {
     public let memoryProfile: MemoryFootprintProfile
+    private let hasScreenCapturePermission: @Sendable () -> Bool
 
-    public init(memoryProfile: MemoryFootprintProfile = .fromEnvironment()) {
+    public init(
+        memoryProfile: MemoryFootprintProfile = .fromEnvironment(),
+        hasScreenCapturePermission: @escaping @Sendable () -> Bool = { CGPreflightScreenCaptureAccess() }
+    ) {
         self.memoryProfile = memoryProfile
+        self.hasScreenCapturePermission = hasScreenCapturePermission
     }
 
     public func captureWindowPNG(windowID: Int) async -> ImageAttachmentPayload? {
-        guard windowID > 0 else { return nil }
+        guard windowID > 0, hasScreenCapturePermission() else { return nil }
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             guard let targetWindow = content.windows.first(where: { Int($0.windowID) == windowID }) else {
@@ -33,6 +38,7 @@ public struct ScreenCaptureKitProvider: ScreenCaptureProvider, Sendable {
     }
 
     public func captureFrontmostWindowPNG() async -> ImageAttachmentPayload? {
+        guard hasScreenCapturePermission() else { return nil }
         let frontPID = await MainActor.run {
             NSWorkspace.shared.frontmostApplication?.processIdentifier
         }

@@ -30,12 +30,13 @@ func restoreAccessoryPolicyIfNoStandardWindowsVisible(excluding closingWindow: N
 /// Action callbacks consumed by the dedicated `Skydive Settings` window.
 public struct SkydiveSettingsActions {
     public let onOpenCuratorWindow: (String?) -> Void
-    public let onPromptAccessibility: () -> Void
-    public let onOpenAccessibilitySettings: () -> Void
+    public let onRequestPermission: (SkydivePermissionKind) -> Void
+    public let onOpenPermissionSettings: (SkydivePermissionKind) -> Void
+    public let onVerifySystemAudioPermission: () -> Void
+    public let onDismissOptionalPermission: (SkydivePermissionKind) -> Void
+    public let onRestoreOptionalPermission: (SkydivePermissionKind) -> Void
+    public let onRefreshPermissions: () -> Void
     public let onRepairAccessibility: () -> Void
-    public let onRefreshAccessibilityDiagnostics: () -> Void
-    public let onRequestMicrophone: () -> Void
-    public let onOpenMicrophoneSettings: () -> Void
     public let onStartHotkeyRecording: (HotkeyRecordingTarget) -> Void
     public let onCancelHotkeyRecording: () -> Void
     public let onResetActionHotkey: (SkydiveHotkeyTrigger) -> Void
@@ -55,12 +56,13 @@ public struct SkydiveSettingsActions {
 
     public init(
         onOpenCuratorWindow: @escaping (String?) -> Void,
-        onPromptAccessibility: @escaping () -> Void,
-        onOpenAccessibilitySettings: @escaping () -> Void,
+        onRequestPermission: @escaping (SkydivePermissionKind) -> Void,
+        onOpenPermissionSettings: @escaping (SkydivePermissionKind) -> Void,
+        onVerifySystemAudioPermission: @escaping () -> Void,
+        onDismissOptionalPermission: @escaping (SkydivePermissionKind) -> Void,
+        onRestoreOptionalPermission: @escaping (SkydivePermissionKind) -> Void,
+        onRefreshPermissions: @escaping () -> Void,
         onRepairAccessibility: @escaping () -> Void,
-        onRefreshAccessibilityDiagnostics: @escaping () -> Void,
-        onRequestMicrophone: @escaping () -> Void,
-        onOpenMicrophoneSettings: @escaping () -> Void,
         onStartHotkeyRecording: @escaping (HotkeyRecordingTarget) -> Void,
         onCancelHotkeyRecording: @escaping () -> Void,
         onResetActionHotkey: @escaping (SkydiveHotkeyTrigger) -> Void,
@@ -79,12 +81,13 @@ public struct SkydiveSettingsActions {
         onExportPerfReport: @escaping () -> Void
     ) {
         self.onOpenCuratorWindow = onOpenCuratorWindow
-        self.onPromptAccessibility = onPromptAccessibility
-        self.onOpenAccessibilitySettings = onOpenAccessibilitySettings
+        self.onRequestPermission = onRequestPermission
+        self.onOpenPermissionSettings = onOpenPermissionSettings
+        self.onVerifySystemAudioPermission = onVerifySystemAudioPermission
+        self.onDismissOptionalPermission = onDismissOptionalPermission
+        self.onRestoreOptionalPermission = onRestoreOptionalPermission
+        self.onRefreshPermissions = onRefreshPermissions
         self.onRepairAccessibility = onRepairAccessibility
-        self.onRefreshAccessibilityDiagnostics = onRefreshAccessibilityDiagnostics
-        self.onRequestMicrophone = onRequestMicrophone
-        self.onOpenMicrophoneSettings = onOpenMicrophoneSettings
         self.onStartHotkeyRecording = onStartHotkeyRecording
         self.onCancelHotkeyRecording = onCancelHotkeyRecording
         self.onResetActionHotkey = onResetActionHotkey
@@ -255,7 +258,7 @@ public struct SkydiveSettingsView: View {
             contextSizeDraft = Double(viewModel.state.windowContextMaxCharacters)
             speechSpeedDraft = Double(viewModel.state.speechSpeed)
             actions.onRefreshKeyboards()
-            actions.onRefreshAccessibilityDiagnostics()
+            actions.onRefreshPermissions()
             Task {
                 _ = await viewModel.orchestrator.purgeExpiredUnflaggedTranscriptionsIfNeeded()
                 _ = await viewModel.orchestrator.reloadCustomVocabulary()
@@ -271,7 +274,7 @@ public struct SkydiveSettingsView: View {
             case .hotkeys:
                 actions.onRefreshKeyboards()
             case .diagnostics:
-                actions.onRefreshAccessibilityDiagnostics()
+                actions.onRefreshPermissions()
                 Task { _ = await viewModel.orchestrator.refreshRecentTranscriptions() }
             case .dictation, .modelsAndUpdates:
                 break
@@ -350,7 +353,7 @@ public struct SkydiveSettingsView: View {
             }
             return nil
         case .diagnostics:
-            if !viewModel.accessibilityTrusted || !viewModel.hotkeyTapActive || viewModel.microphoneStatus != .authorized {
+            if viewModel.permissionSnapshot.hasAnyMissingInDiagnostics || !viewModel.hotkeyTapActive {
                 return .orange
             }
             return nil
@@ -584,6 +587,7 @@ public struct SkydiveSettingsView: View {
                     get: { viewModel.state.musicEchoCancellationEnabled },
                     set: { enabled in
                         viewModel.orchestrator.setMusicEchoCancellationEnabled(enabled)
+                        actions.onRefreshPermissions()
                     }
                 )
             ) {
@@ -610,6 +614,7 @@ public struct SkydiveSettingsView: View {
                     get: { viewModel.state.captureSystemAudioForFlagging },
                     set: { enabled in
                         viewModel.orchestrator.setCaptureSystemAudioForFlagging(enabled)
+                        actions.onRefreshPermissions()
                     }
                 )
             ) {
@@ -1064,6 +1069,7 @@ public struct SkydiveSettingsView: View {
                             get: { viewModel.hotkeyConfig.enablePerKeyboardOverrides },
                             set: { enabled in
                                 actions.onUpdateHotkeyOptions(enabled, nil)
+                                actions.onRefreshPermissions()
                             }
                         )
                     )
@@ -1433,7 +1439,7 @@ public struct SkydiveSettingsView: View {
                 Spacer()
                 Button {
                     viewModel.refresh()
-                    actions.onRefreshAccessibilityDiagnostics()
+                    actions.onRefreshPermissions()
                     actions.onRefreshKeyboards()
                 } label: {
                     Label("Refresh", systemImage: "arrow.clockwise")
@@ -1450,55 +1456,10 @@ public struct SkydiveSettingsView: View {
                     ok: viewModel.hotkeyTapActive
                 )
 
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(viewModel.accessibilityTrusted ? Color.green : Color.orange)
-                        .frame(width: 7, height: 7)
-                    Text("Accessibility")
-                        .font(.system(size: 11.5))
-                    Spacer()
-                    if viewModel.accessibilityTrusted {
-                        Text("Granted")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Button("Grant…") {
-                            actions.onPromptAccessibility()
-                            actions.onOpenAccessibilitySettings()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                }
-
-                if !viewModel.accessibilityTrusted {
-                    accessibilityRepairBox
-                }
-
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(viewModel.microphoneStatus == .authorized ? Color.green : Color.orange)
-                        .frame(width: 7, height: 7)
-                    Text("Microphone")
-                        .font(.system(size: 11.5))
-                    Spacer()
-                    switch viewModel.microphoneStatus {
-                    case .authorized:
-                        Text("Granted")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.secondary)
-                    case .notDetermined:
-                        Button("Request") {
-                            actions.onRequestMicrophone()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    default:
-                        Button("Settings…") {
-                            actions.onOpenMicrophoneSettings()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                ForEach(viewModel.permissionSnapshot.entries) { entry in
+                    permissionRow(entry)
+                    if entry.kind == .accessibility && !viewModel.accessibilityTrusted {
+                        accessibilityRepairBox
                     }
                 }
             }
@@ -1797,6 +1758,96 @@ public struct SkydiveSettingsView: View {
             .padding(.vertical, 2)
             .background(color.opacity(0.15), in: Capsule())
             .foregroundStyle(color)
+    }
+
+    private func permissionRow(_ entry: SkydivePermissionEntry) -> some View {
+        let dotColor: Color = {
+            switch entry.status {
+            case .granted: return .green
+            case .notDetermined, .denied: return .orange
+            case .notRequired: return Color.secondary.opacity(0.45)
+            }
+        }()
+        let isBusy = viewModel.activePermissionRequestKind == entry.kind
+
+        return HStack(spacing: 6) {
+            Circle()
+                .fill(dotColor)
+                .frame(width: 7, height: 7)
+
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 5) {
+                    Text(entry.kind.title)
+                        .font(.system(size: 11.5))
+                    if entry.kind.isOptionalFeature {
+                        Text("Optional")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .padding(.horizontal, 4.5)
+                            .padding(.vertical, 0.5)
+                            .background(Color.primary.opacity(0.07), in: Capsule())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Text(entry.detail.isEmpty ? entry.kind.shortReason : entry.detail)
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 6)
+
+            switch entry.status {
+            case .granted:
+                Text("Granted")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                if entry.kind == .systemAudioRecording {
+                    Button("Settings…") {
+                        actions.onOpenPermissionSettings(entry.kind)
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                }
+
+            case .notRequired:
+                Text("Not Needed")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.tertiary)
+                    .help(entry.detail)
+
+            case .notDetermined, .denied:
+                if entry.isDismissedFromMenuBar {
+                    Button("Show in Menu Bar") {
+                        actions.onRestoreOptionalPermission(entry.kind)
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                }
+                if entry.kind == .systemAudioRecording && entry.status == .denied {
+                    Button("Retry") {
+                        actions.onVerifySystemAudioPermission()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(isBusy)
+                }
+                Button {
+                    actions.onRequestPermission(entry.kind)
+                } label: {
+                    if isBusy {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else {
+                        Text(entry.primaryActionLabel)
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isBusy)
+            }
+        }
     }
 
     private func statusRow(label: String, value: String, ok: Bool) -> some View {

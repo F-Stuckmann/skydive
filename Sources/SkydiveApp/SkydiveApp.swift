@@ -1,8 +1,12 @@
 import AppKit
 import ApplicationServices
 import AVFoundation
+import CoreGraphics
+import IOKit.hidsystem
 import SkydiveCore
+@preconcurrency import Speech
 import SwiftUI
+import UniformTypeIdentifiers
 
 @main
 struct SkydiveMacApp: App {
@@ -20,11 +24,12 @@ struct SkydiveMacApp: App {
                 onReadSelectedText: {
                     appDelegate.triggerReadSelectedText()
                 },
-                onPromptAccessibility: { appDelegate.promptAccessibilityPermission() },
-                onOpenAccessibilitySettings: { appDelegate.openPrivacySettings(anchor: "Privacy_Accessibility") },
-                onRequestMicrophone: { appDelegate.requestMicrophonePermission() },
-                onOpenMicrophoneSettings: { appDelegate.openPrivacySettings(anchor: "Privacy_Microphone") },
-                onRefreshAccessibilityDiagnostics: { appDelegate.refreshAccessibilityDiagnostics() }
+                onRequestPermission: { kind in appDelegate.requestPermission(kind) },
+                onDismissOptionalPermission: { kind in appDelegate.dismissOptionalPermission(kind) },
+                onRefreshPermissions: {
+                    appDelegate.syncPermissionAndTapState()
+                    appDelegate.refreshAccessibilityDiagnostics()
+                }
             )
         } label: {
             SkydiveMenuBarLabel(viewModel: appDelegate.viewModel)
@@ -53,7 +58,7 @@ private struct SkydiveMenuBarLabel: View {
         if viewModel.state.isListening { return "record.circle.fill" }
         if viewModel.state.isProcessing { return "ellipsis.circle.fill" }
         if viewModel.state.isSpeaking || viewModel.state.isAutoReadSelectionEnabled { return "speaker.wave.2.fill" }
-        if !viewModel.accessibilityTrusted || !viewModel.hotkeyTapActive {
+        if viewModel.permissionSnapshot.hasAnyMissingForMenuBar {
             return "exclamationmark.triangle.fill"
         }
         return "waveform.circle"
@@ -74,8 +79,10 @@ private struct SkydiveMenuBarLabel: View {
         if viewModel.state.isAutoReadSelectionEnabled {
             return "Skydive: Auto-Read ON — highlight text to read (press \(viewModel.readSelectedTextHotkeySummary) to stop)"
         }
-        if !viewModel.accessibilityTrusted || !viewModel.hotkeyTapActive {
-            return "Skydive: Grant Accessibility permission to enable \(shortcut) dictation"
+        let missing = viewModel.permissionSnapshot.missingForMenuBar
+        if !missing.isEmpty {
+            let names = missing.map(\.kind.title).joined(separator: ", ")
+            return "Skydive: Grant \(names) permissions"
         }
         return "Skydive: Ready (\(shortcut) to dictate · \(viewModel.readSelectedTextHotkeySummary) to read)"
     }
@@ -107,6 +114,7 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
     private let updateManager = SkydiveUpdateManager()
     private let modelManager = SkydiveModelManager()
     private let accessibilityRepairManager = AccessibilityPermissionRepairManager()
+    private let permissionProber = LiveMacOSPermissionProber()
     private var activeUpdateTask: Task<Void, Never>?
     private var activeModelDownloadTask: Task<Void, Never>?
 
@@ -240,6 +248,7 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         viewModel.refresh()
+        syncPermissionAndTapState()
         refreshAccessibilityDiagnostics()
         if viewModel.accessibilityTrusted {
             let bundlePath = updateManager.buildInfo.runningAppBundlePath
@@ -517,8 +526,20 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func exportPerfReport() {
+        let panel = NSSavePanel()
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "yyyyMMdd-HHmmss"
+        let chipSlug = SkydiveHardwareProfile.current().sanitizedChipSlug
+        panel.nameFieldStringValue = "skydive-perf-report-\(chipSlug)-\(fmt.string(from: Date())).md"
+        panel.allowedContentTypes = [.text]
+        panel.canCreateDirectories = true
+        panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop")
+        guard panel.runModal() == .OK, let destinationURL = panel.url else {
+            return
+        }
         do {
-            let url = try viewModel.orchestrator.exportPerformanceReport()
+            let url = try viewModel.orchestrator.exportPerformanceReport(to: destinationURL)
             NSWorkspace.shared.activateFileViewerSelecting([url])
             viewModel.perfReportFeedback = "Saved \(url.lastPathComponent)"
         } catch {
@@ -557,23 +578,27 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
                 onOpenCuratorWindow: { [weak self] interactionID in
                     self?.openCuratorWindow(selectingInteractionID: interactionID)
                 },
-                onPromptAccessibility: { [weak self] in
-                    self?.promptAccessibilityPermission()
+                onRequestPermission: { [weak self] kind in
+                    self?.requestPermission(kind)
                 },
-                onOpenAccessibilitySettings: { [weak self] in
-                    self?.openPrivacySettings(anchor: "Privacy_Accessibility")
+                onOpenPermissionSettings: { [weak self] kind in
+                    self?.openPrivacySettings(anchor: kind.privacyAnchor)
+                },
+                onVerifySystemAudioPermission: { [weak self] in
+                    self?.verifySystemAudioPermission()
+                },
+                onDismissOptionalPermission: { [weak self] kind in
+                    self?.dismissOptionalPermission(kind)
+                },
+                onRestoreOptionalPermission: { [weak self] kind in
+                    self?.restoreOptionalPermission(kind)
+                },
+                onRefreshPermissions: { [weak self] in
+                    self?.syncPermissionAndTapState()
+                    self?.refreshAccessibilityDiagnostics()
                 },
                 onRepairAccessibility: { [weak self] in
                     self?.repairAccessibilityPermission()
-                },
-                onRefreshAccessibilityDiagnostics: { [weak self] in
-                    self?.refreshAccessibilityDiagnostics()
-                },
-                onRequestMicrophone: { [weak self] in
-                    self?.requestMicrophonePermission()
-                },
-                onOpenMicrophoneSettings: { [weak self] in
-                    self?.openPrivacySettings(anchor: "Privacy_Microphone")
                 },
                 onStartHotkeyRecording: { [weak self] target in
                     self?.startHotkeyRecording(for: target)
@@ -668,8 +693,14 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
                 runningAppBundlePath: bundlePath,
                 repoRootPath: repoRoot
             )
+            let invalidated = SkydivePermissionPreferences.invalidateSignatureBoundPermissionsIfNeeded(
+                currentDesignatedRequirement: diagnostics.signature?.designatedRequirement
+            )
             await MainActor.run {
                 self.viewModel.accessibilityDiagnostics = diagnostics
+                if invalidated {
+                    self.syncPermissionAndTapState()
+                }
             }
         }
     }
@@ -691,8 +722,14 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
                 runningAppBundlePath: bundlePath,
                 repoRootPath: repoRoot
             )
+            let invalidated = SkydivePermissionPreferences.invalidateSignatureBoundPermissionsIfNeeded(
+                currentDesignatedRequirement: diagnostics.signature?.designatedRequirement
+            )
             await MainActor.run {
                 self.viewModel.accessibilityDiagnostics = diagnostics
+                if invalidated {
+                    self.syncPermissionAndTapState()
+                }
             }
 
             do {
@@ -760,9 +797,129 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func requestPermission(_ kind: SkydivePermissionKind) {
+        let currentStatus = viewModel.permissionSnapshot.status(for: kind)
+        switch kind {
+        case .accessibility:
+            promptAccessibilityPermission()
+            openPrivacySettings(anchor: kind.privacyAnchor)
+
+        case .microphone:
+            if currentStatus == .notDetermined {
+                requestMicrophonePermission()
+            } else {
+                openPrivacySettings(anchor: kind.privacyAnchor)
+            }
+
+        case .inputMonitoring:
+            if currentStatus == .notDetermined {
+                _ = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
+                openPrivacySettings(anchor: kind.privacyAnchor)
+                syncPermissionAndTapState()
+            } else {
+                openPrivacySettings(anchor: kind.privacyAnchor)
+            }
+
+        case .systemAudioRecording:
+            if currentStatus == .denied {
+                openPrivacySettings(anchor: kind.privacyAnchor)
+            } else {
+                verifySystemAudioPermission()
+            }
+
+        case .screenRecording:
+            if currentStatus == .notDetermined {
+                SkydivePermissionPreferences.setHasPromptedScreenRecording(true)
+                let granted = CGRequestScreenCaptureAccess()
+                if !granted {
+                    openPrivacySettings(anchor: kind.privacyAnchor)
+                }
+                syncPermissionAndTapState()
+            } else {
+                openPrivacySettings(anchor: kind.privacyAnchor)
+            }
+
+        case .terminalAutomation:
+            if currentStatus == .notDetermined && MacOSTerminalAutomationPermission.isTerminalRunning() {
+                guard viewModel.activePermissionRequestKind == nil else { return }
+                viewModel.activePermissionRequestKind = .terminalAutomation
+                Task { [weak self] in
+                    let result = await MacOSTerminalAutomationPermission.requestPermissionAsync()
+                    await MainActor.run { [weak self] in
+                        guard let self else { return }
+                        if self.viewModel.activePermissionRequestKind == .terminalAutomation {
+                            self.viewModel.activePermissionRequestKind = nil
+                        }
+                        if result == .granted {
+                            SkydivePermissionPreferences.setLastKnownTerminalAutomationGranted(true)
+                        } else if result == .denied {
+                            SkydivePermissionPreferences.setLastKnownTerminalAutomationGranted(false)
+                            self.openPrivacySettings(anchor: kind.privacyAnchor)
+                        }
+                        self.syncPermissionAndTapState()
+                    }
+                }
+            } else {
+                openPrivacySettings(anchor: kind.privacyAnchor)
+            }
+
+        case .speechRecognition:
+            if currentStatus == .notDetermined {
+                SFSpeechRecognizer.requestAuthorization { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        self?.syncPermissionAndTapState()
+                    }
+                }
+            } else {
+                openPrivacySettings(anchor: kind.privacyAnchor)
+            }
+        }
+    }
+
+    func verifySystemAudioPermission() {
+        guard viewModel.activePermissionRequestKind == nil else { return }
+        viewModel.activePermissionRequestKind = .systemAudioRecording
+        Task { [weak self] in
+            let outcome = await CoreAudioSystemAudioTap.requestPermissionProbe()
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if self.viewModel.activePermissionRequestKind == .systemAudioRecording {
+                    self.viewModel.activePermissionRequestKind = nil
+                }
+                switch outcome {
+                case .success:
+                    SkydivePermissionPreferences.recordSystemAudioState(.granted)
+                case .failure(let error):
+                    SkydiveRuntimeLogger.shared.warn(
+                        "permissions",
+                        "system audio permission probe failed: \(error.localizedDescription)"
+                    )
+                    SkydivePermissionPreferences.recordSystemAudioState(.denied)
+                    self.openPrivacySettings(anchor: SkydivePermissionKind.systemAudioRecording.privacyAnchor)
+                }
+                self.syncPermissionAndTapState()
+            }
+        }
+    }
+
+    func dismissOptionalPermission(_ kind: SkydivePermissionKind) {
+        SkydivePermissionPreferences.setOptionalPermission(kind, dismissed: true)
+        syncPermissionAndTapState()
+    }
+
+    func restoreOptionalPermission(_ kind: SkydivePermissionKind) {
+        SkydivePermissionPreferences.setOptionalPermission(kind, dismissed: false)
+        syncPermissionAndTapState()
+    }
+
     func openPrivacySettings(anchor: String) {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(anchor)") {
-            NSWorkspace.shared.open(url)
+        let modernString = "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?\(anchor)"
+        let legacyString = "x-apple.systempreferences:com.apple.preference.security?\(anchor)"
+        if let modernURL = URL(string: modernString), NSWorkspace.shared.open(modernURL) {
+            return
+        }
+        if let legacyURL = URL(string: legacyString) {
+            NSWorkspace.shared.open(legacyURL)
         }
     }
 
@@ -944,43 +1101,74 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
         viewModel.hotkeyStatusFeedback = feedback
     }
 
-    private func syncPermissionAndTapState() {
-        let trusted = AXCursorInspector().isAccessibilityTrusted()
-        let trustChanged = (viewModel.accessibilityTrusted != trusted)
-        if trustChanged {
-            viewModel.accessibilityTrusted = trusted
-            if trusted {
-                viewModel.accessibilityRepairFeedback = nil
-                viewModel.hasPromptedAccessibilityInSession = false
-                let bundlePath = updateManager.buildInfo.runningAppBundlePath
-                Task { [weak self] in
-                    await self?.accessibilityRepairManager.recordTrustedSignatureIfNeeded(appBundlePath: bundlePath)
-                }
-            }
-            refreshAccessibilityDiagnostics()
-        }
-        let micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
-        let micJustAuthorized = (viewModel.microphoneStatus != .authorized && micStatus == .authorized)
-        if viewModel.microphoneStatus != micStatus {
-            viewModel.microphoneStatus = micStatus
-        }
-        if micJustAuthorized {
-            viewModel.orchestrator.refreshAudioStandby()
-        }
+    func syncPermissionAndTapState() {
+        let prober = permissionProber
+        let perKeyboardEnabled = viewModel.hotkeyConfig.enablePerKeyboardOverrides
+        let musicAECEnabled = viewModel.state.musicEchoCancellationEnabled
+        let captureSysAudio = viewModel.state.captureSystemAudioForFlagging
+        let appleSpeechActive = viewModel.state.activeSpeechBackendName
+            .localizedCaseInsensitiveContains("apple speech")
+
         Task.detached(priority: .utility) { [weak self] in
+            let defaults = SkydivePreferences.sharedStore()
+            let signals = prober.probeSignals(defaults: defaults)
+            let isTerminalRunning = MacOSTerminalAutomationPermission.isTerminalRunning()
+            let dismissed = SkydivePermissionPreferences.dismissedOptionalPermissions(from: defaults)
             let routeSummary = AudioInputRouter.shared.resolveFastRoutingDecision().menuBarSummary
+
             await MainActor.run { [weak self] in
                 guard let self else { return }
+                let trusted = signals.accessibilityTrusted
+                let trustChanged = (self.viewModel.accessibilityTrusted != trusted)
+                if trustChanged {
+                    self.viewModel.accessibilityTrusted = trusted
+                    if trusted {
+                        self.viewModel.accessibilityRepairFeedback = nil
+                        self.viewModel.hasPromptedAccessibilityInSession = false
+                        let bundlePath = self.updateManager.buildInfo.runningAppBundlePath
+                        Task { [weak self] in
+                            await self?.accessibilityRepairManager.recordTrustedSignatureIfNeeded(appBundlePath: bundlePath)
+                        }
+                    }
+                    self.refreshAccessibilityDiagnostics()
+                }
+
+                let micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+                let micJustAuthorized = (self.viewModel.microphoneStatus != .authorized && micStatus == .authorized)
+                if self.viewModel.microphoneStatus != micStatus {
+                    self.viewModel.microphoneStatus = micStatus
+                }
+                if micJustAuthorized {
+                    self.viewModel.orchestrator.refreshAudioStandby()
+                }
+
                 if self.viewModel.audioInputRouteSummary != routeSummary {
                     self.viewModel.audioInputRouteSummary = routeSummary
                 }
+
+                if trusted && !self.hotkeyManager.isFnSpaceTapActive {
+                    _ = self.hotkeyManager.ensureEventTapInstalled()
+                }
+                self.hotkeyManager.ensureHIDKeyboardObserverInstalledIfPermitted()
+                let tapActive = self.hotkeyManager.isFnSpaceTapActive
+                if self.viewModel.hotkeyTapActive != tapActive {
+                    self.viewModel.hotkeyTapActive = tapActive
+                }
+
+                let policy = SkydivePermissionPolicyContext(
+                    hotkeyTapActive: tapActive,
+                    perKeyboardOverridesEnabled: perKeyboardEnabled,
+                    musicEchoCancellationEnabled: musicAECEnabled,
+                    captureSystemAudioForFlagging: captureSysAudio,
+                    appleSpeechFallbackActive: appleSpeechActive,
+                    isTerminalRunning: isTerminalRunning,
+                    dismissedOptionalPermissions: dismissed
+                )
+                let snapshot = SkydivePermissionSnapshot.resolve(signals: signals, policy: policy)
+                if self.viewModel.permissionSnapshot != snapshot {
+                    self.viewModel.permissionSnapshot = snapshot
+                }
             }
-        }
-        if trusted && !hotkeyManager.isFnSpaceTapActive {
-            _ = hotkeyManager.ensureEventTapInstalled()
-        }
-        if viewModel.hotkeyTapActive != hotkeyManager.isFnSpaceTapActive {
-            viewModel.hotkeyTapActive = hotkeyManager.isFnSpaceTapActive
         }
     }
 }
