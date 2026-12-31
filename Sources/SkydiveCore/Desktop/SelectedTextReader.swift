@@ -45,6 +45,42 @@ public struct SelectedTextCaptureResult: Codable, Sendable, Equatable {
     }
 }
 
+/// Canonical normalized identity of a highlighted text selection used for Auto-Read
+/// deduplication and aborted-reading suppression across AX and clipboard capture tiers.
+public struct ReadSelectionSignature: Sendable, Equatable {
+    public let appName: String
+    public let normalizedText: String
+
+    public init?(appName: String, text: String) {
+        let normalized = Self.normalizeText(text)
+        guard !normalized.isEmpty else { return nil }
+        self.appName = appName.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.normalizedText = normalized
+    }
+
+    public init?(result: SelectedTextCaptureResult) {
+        self.init(appName: result.appName, text: result.text)
+    }
+
+    public func matches(_ other: ReadSelectionSignature) -> Bool {
+        normalizedText == other.normalizedText
+            && (appName == other.appName || appName.isEmpty || other.appName.isEmpty)
+    }
+
+    public static func normalizeText(_ raw: String) -> String {
+        guard !raw.isEmpty else { return "" }
+        let unified = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .replacingOccurrences(of: "\u{00A0}", with: " ")
+            .replacingOccurrences(of: "\u{202F}", with: " ")
+            .replacingOccurrences(of: "\u{2007}", with: " ")
+        return unified
+            .split(whereSeparator: { $0.isWhitespace || $0.isNewline })
+            .joined(separator: " ")
+    }
+}
+
 /// Canonical abstraction for capturing currently selected text in any macOS app for Reader Mode.
 public protocol SelectedTextCaptureProvider: Sendable {
     func captureSelectedText() async -> SelectedTextCaptureResult

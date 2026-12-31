@@ -1159,28 +1159,41 @@ final class HotkeysAndSelectedTextReaderTests: XCTestCase {
         spoken = await mockTTS.spokenTexts
         XCTAssertEqual(spoken, ["Passage A", "Passage B"])
 
-        // 9. Deliberate re-drag of B after > 1.5 s when idle re-reads B
-        clock.advance(by: 1.0)
+        // 9. Re-drag or multi-click of still-highlighted B after > 1.5 s (or 60 s) when idle must NOT re-read B
+        clock.advance(by: 2.0)
         mockObserver.emit(SelectionChangeEvent(trigger: .mouseDrag, allowPasteboardFallback: true))
-        await waitForSpoken(["Passage A", "Passage B", "Passage B"])
+        try await Task.sleep(nanoseconds: 60_000_000)
         spoken = await mockTTS.spokenTexts
-        XCTAssertEqual(spoken, ["Passage A", "Passage B", "Passage B"])
+        XCTAssertEqual(spoken, ["Passage A", "Passage B"])
 
-        // Finish B naturally
+        clock.advance(by: 60.0)
+        mockObserver.emit(SelectionChangeEvent(trigger: .mouseMultiClick, allowPasteboardFallback: true))
+        try await Task.sleep(nanoseconds: 60_000_000)
+        spoken = await mockTTS.spokenTexts
+        XCTAssertEqual(spoken, ["Passage A", "Passage B"])
+
+        // 10. Highlight C after natural finish speaks C automatically
+        await spyCapture.setNext(SelectedTextCaptureResult(text: "Passage C", source: .accessibilityDirect, appName: "Notes"))
+        mockObserver.emit(SelectionChangeEvent(trigger: .mouseMultiClick, allowPasteboardFallback: true))
+        await waitForSpoken(["Passage A", "Passage B", "Passage C"])
+        spoken = await mockTTS.spokenTexts
+        XCTAssertEqual(spoken, ["Passage A", "Passage B", "Passage C"])
+
+        // Finish C naturally
         await mockTTS.setSpeaking(false)
         for _ in 0..<20 {
             if !orchestrator.state.isSpeaking { break }
             try await Task.sleep(nanoseconds: 50_000_000)
         }
 
-        // 10. Highlight C after natural finish speaks C automatically
-        await spyCapture.setNext(SelectedTextCaptureResult(text: "Passage C", source: .accessibilityDirect, appName: "Notes"))
-        mockObserver.emit(SelectionChangeEvent(trigger: .mouseMultiClick, allowPasteboardFallback: true))
-        await waitForSpoken(["Passage A", "Passage B", "Passage B", "Passage C"])
+        // Transitioning back to B after reading C counts as a new selection and reads B once
+        await spyCapture.setNext(SelectedTextCaptureResult(text: "Passage B", source: .accessibilityDirect, appName: "Safari"))
+        mockObserver.emit(SelectionChangeEvent(trigger: .mouseDrag, allowPasteboardFallback: true))
+        await waitForSpoken(["Passage A", "Passage B", "Passage C", "Passage B"])
         spoken = await mockTTS.spokenTexts
-        XCTAssertEqual(spoken, ["Passage A", "Passage B", "Passage B", "Passage C"])
+        XCTAssertEqual(spoken, ["Passage A", "Passage B", "Passage C", "Passage B"])
 
-        // Finish C naturally
+        // Finish B naturally
         await mockTTS.setSpeaking(false)
         for _ in 0..<20 {
             if !orchestrator.state.isSpeaking { break }
@@ -1194,7 +1207,7 @@ final class HotkeysAndSelectedTextReaderTests: XCTestCase {
         mockObserver.emit(SelectionChangeEvent(trigger: .mouseDrag, allowPasteboardFallback: true))
         try await Task.sleep(nanoseconds: 60_000_000)
         spoken = await mockTTS.spokenTexts
-        XCTAssertEqual(spoken, ["Passage A", "Passage B", "Passage B", "Passage C"])
+        XCTAssertEqual(spoken, ["Passage A", "Passage B", "Passage C", "Passage B"])
         await orchestrator.handlePrimaryHotkey()
         XCTAssertFalse(orchestrator.state.isListening)
 
@@ -1291,12 +1304,213 @@ final class HotkeysAndSelectedTextReaderTests: XCTestCase {
         spoken = await mockTTS.spokenTexts
         XCTAssertEqual(spoken, ["Passage A", "Passage B"], "Auto-Read aborted selection must also be dropped on re-enable")
 
-        // Deliberate mouse re-drag of B after > 1.5s cooldown is allowed
+        // Dragging or multi-clicking still-selected B after > 1.5s must NOT re-read B
         clock.advance(by: 2.0)
         mockObserver.emit(SelectionChangeEvent(trigger: .mouseDrag, allowPasteboardFallback: true))
-        await waitForSpoken(["Passage A", "Passage B", "Passage B"])
+        try await Task.sleep(nanoseconds: 60_000_000)
         spoken = await mockTTS.spokenTexts
-        XCTAssertEqual(spoken, ["Passage A", "Passage B", "Passage B"])
+        XCTAssertEqual(spoken, ["Passage A", "Passage B"])
+
+        clock.advance(by: 10.0)
+        mockObserver.emit(SelectionChangeEvent(trigger: .mouseMultiClick, allowPasteboardFallback: true))
+        try await Task.sleep(nanoseconds: 60_000_000)
+        spoken = await mockTTS.spokenTexts
+        XCTAssertEqual(spoken, ["Passage A", "Passage B"])
+    }
+
+    func testReadSelectionSignatureNormalizationAndMatchingEdgeCases() {
+        // Empty, whitespace-only, and NBSP-only texts return nil
+        XCTAssertNil(ReadSelectionSignature(appName: "Safari", text: ""))
+        XCTAssertNil(ReadSelectionSignature(appName: "Safari", text: "   \t\r\n  "))
+        XCTAssertNil(ReadSelectionSignature(appName: "Safari", text: "\u{00A0}\u{202F}\u{2007}"))
+        XCTAssertNil(ReadSelectionSignature(result: .empty(appName: "Safari")))
+
+        // CRLF, CR, tabs, repeated spaces, and special spaces normalize identically
+        let sAX = ReadSelectionSignature(appName: " Safari ", text: "Hello\u{00A0}world!\r\nSecond\tline.")
+        let sClip = ReadSelectionSignature(appName: "Safari", text: "  Hello   world!\rSecond\u{202F}\u{2007}line.\n")
+        XCTAssertNotNil(sAX)
+        XCTAssertNotNil(sClip)
+        XCTAssertEqual(sAX, sClip)
+        XCTAssertEqual(sAX?.normalizedText, "Hello world! Second line.")
+        XCTAssertEqual(sAX?.appName, "Safari")
+        XCTAssertTrue(sAX!.matches(sClip!))
+
+        // Empty appName matches non-empty appName symmetrically
+        let sEmptyApp = ReadSelectionSignature(appName: "", text: "Hello world! Second line.")
+        XCTAssertNotNil(sEmptyApp)
+        XCTAssertTrue(sAX!.matches(sEmptyApp!))
+        XCTAssertTrue(sEmptyApp!.matches(sAX!))
+
+        // Distinct non-empty appNames do not match
+        let sNotes = ReadSelectionSignature(appName: "Notes", text: "Hello world! Second line.")
+        XCTAssertNotNil(sNotes)
+        XCTAssertFalse(sAX!.matches(sNotes!))
+        XCTAssertFalse(sNotes!.matches(sAX!))
+
+        // Case differences do not match
+        let sLower = ReadSelectionSignature(appName: "Safari", text: "hello world! second line.")
+        XCTAssertNotNil(sLower)
+        XCTAssertFalse(sAX!.matches(sLower!))
+    }
+
+    @MainActor
+    func testAutoReadNeverRereadsSameSelectionAcrossTriggersDelaysWhitespaceOrEmptyTransientCaptures() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("skydive-autoread-dedup-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let mockTTS = MockToggleSpeechOutput()
+        let spyCapture = FallbackSpySelectedTextProvider()
+        let mockObserver = MockSelectionObserver()
+        let clock = MutableClock(start: Date(timeIntervalSince1970: 5_000))
+
+        let orchestrator = SkydiveOrchestrator(
+            backend: ReaderDummyBackend(),
+            speechInput: ReaderDummySpeechInput(),
+            speechOutput: mockTTS,
+            selectedTextCapture: spyCapture,
+            screenCapture: nil,
+            selectionObserver: mockObserver,
+            flightRecorder: InteractionFlightRecorder(rootDirectory: tmp),
+            benchmarksDirectory: tmp,
+            nowProvider: { clock.now }
+        )
+
+        func waitForSpoken(_ expected: [String]) async {
+            for _ in 0..<40 {
+                let current = await mockTTS.spokenTexts
+                if current == expected { return }
+                try? await Task.sleep(nanoseconds: 20_000_000)
+            }
+        }
+
+        // Initial read via hotkey with multiline text (keeps line breaks verbatim for TTS pause splitting)
+        let originalMultiline = "Heading One\n\nFirst sentence.\nSecond sentence."
+        await spyCapture.setNext(SelectedTextCaptureResult(text: originalMultiline, source: .accessibilityDirect, appName: "Antigravity"))
+        _ = await orchestrator.handleReadSelectedTextHotkey()
+        var spoken = await mockTTS.spokenTexts
+        XCTAssertEqual(spoken, [originalMultiline])
+
+        // Finish naturally
+        await mockTTS.setSpeaking(false)
+        for _ in 0..<20 {
+            if !orchestrator.state.isSpeaking { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertFalse(orchestrator.state.isSpeaking)
+        XCTAssertTrue(orchestrator.state.isAutoReadSelectionEnabled)
+
+        // mouseDrag after 10s -> skipped
+        clock.advance(by: 10.0)
+        mockObserver.emit(SelectionChangeEvent(trigger: .mouseDrag, allowPasteboardFallback: true))
+        try await Task.sleep(nanoseconds: 60_000_000)
+        spoken = await mockTTS.spokenTexts
+        XCTAssertEqual(spoken, [originalMultiline])
+
+        // mouseMultiClick after 60s -> skipped
+        clock.advance(by: 60.0)
+        mockObserver.emit(SelectionChangeEvent(trigger: .mouseMultiClick, allowPasteboardFallback: true))
+        try await Task.sleep(nanoseconds: 60_000_000)
+        spoken = await mockTTS.spokenTexts
+        XCTAssertEqual(spoken, [originalMultiline])
+
+        // AX event with CRLF/NBSP whitespace drift and empty appName -> skipped
+        let driftedText = "Heading\u{00A0}One\r\n  First\t\tsentence.\rSecond\u{202F}sentence."
+        await spyCapture.setNext(SelectedTextCaptureResult(text: driftedText, source: .accessibilityMenuCopyFallback, appName: ""))
+        mockObserver.emit(SelectionChangeEvent(trigger: .accessibilitySelectionChanged, allowPasteboardFallback: false))
+        try await Task.sleep(nanoseconds: 60_000_000)
+        spoken = await mockTTS.spokenTexts
+        XCTAssertEqual(spoken, [originalMultiline])
+
+        // Transient empty capture followed by same selection on mouseDrag -> still skipped
+        await spyCapture.setNext(.empty(appName: "Antigravity"))
+        mockObserver.emit(SelectionChangeEvent(trigger: .mouseDrag, allowPasteboardFallback: true))
+        try await Task.sleep(nanoseconds: 60_000_000)
+
+        await spyCapture.setNext(SelectedTextCaptureResult(text: originalMultiline, source: .accessibilityDirect, appName: "Antigravity"))
+        mockObserver.emit(SelectionChangeEvent(trigger: .mouseDrag, allowPasteboardFallback: true))
+        try await Task.sleep(nanoseconds: 60_000_000)
+        spoken = await mockTTS.spokenTexts
+        XCTAssertEqual(spoken, [originalMultiline])
+
+        // Same text in a different app IS read
+        await spyCapture.setNext(SelectedTextCaptureResult(text: originalMultiline, source: .accessibilityDirect, appName: "Notes"))
+        mockObserver.emit(SelectionChangeEvent(trigger: .mouseDrag, allowPasteboardFallback: true))
+        await waitForSpoken([originalMultiline, originalMultiline])
+        spoken = await mockTTS.spokenTexts
+        XCTAssertEqual(spoken, [originalMultiline, originalMultiline])
+
+        // Switch to text B -> reads B
+        await spyCapture.setNext(SelectedTextCaptureResult(text: "Passage B", source: .accessibilityDirect, appName: "Antigravity"))
+        mockObserver.emit(SelectionChangeEvent(trigger: .mouseDrag, allowPasteboardFallback: true))
+        await waitForSpoken([originalMultiline, originalMultiline, "Passage B"])
+        spoken = await mockTTS.spokenTexts
+        XCTAssertEqual(spoken, [originalMultiline, originalMultiline, "Passage B"])
+
+        // Switch back to text A -> reads A once, then duplicate drag of A is skipped
+        await spyCapture.setNext(SelectedTextCaptureResult(text: originalMultiline, source: .accessibilityDirect, appName: "Antigravity"))
+        mockObserver.emit(SelectionChangeEvent(trigger: .mouseDrag, allowPasteboardFallback: true))
+        await waitForSpoken([originalMultiline, originalMultiline, "Passage B", originalMultiline])
+        spoken = await mockTTS.spokenTexts
+        XCTAssertEqual(spoken, [originalMultiline, originalMultiline, "Passage B", originalMultiline])
+
+        clock.advance(by: 30.0)
+        mockObserver.emit(SelectionChangeEvent(trigger: .mouseDrag, allowPasteboardFallback: true))
+        try await Task.sleep(nanoseconds: 60_000_000)
+        spoken = await mockTTS.spokenTexts
+        XCTAssertEqual(spoken, [originalMultiline, originalMultiline, "Passage B", originalMultiline])
+    }
+
+    @MainActor
+    func testReadSelectedTextHotkeyDefersSelectionObserverUntilInitialCaptureCompletes() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("skydive-defer-observer-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let mockTTS = MockToggleSpeechOutput()
+        let gatedCapture = GatedSelectedTextProvider()
+        let mockObserver = MockSelectionObserver()
+        let orchestrator = SkydiveOrchestrator(
+            backend: ReaderDummyBackend(),
+            speechInput: ReaderDummySpeechInput(),
+            speechOutput: mockTTS,
+            selectedTextCapture: gatedCapture,
+            screenCapture: nil,
+            selectionObserver: mockObserver,
+            flightRecorder: InteractionFlightRecorder(rootDirectory: tmp),
+            benchmarksDirectory: tmp
+        )
+
+        let firstPress = Task { @MainActor in
+            await orchestrator.handleReadSelectedTextHotkey()
+        }
+        await gatedCapture.waitUntilCaptureStarted()
+
+        // Observer must NOT be started while initial capture is still in flight
+        XCTAssertFalse(mockObserver.isObserving)
+        XCTAssertEqual(mockObserver.startCalls, 0)
+
+        // Direct call to handleObservedSelectionChange during initial capture is ignored
+        orchestrator.handleObservedSelectionChange(SelectionChangeEvent(trigger: .mouseDrag, allowPasteboardFallback: true))
+        try await Task.sleep(nanoseconds: 40_000_000)
+        var spoken = await mockTTS.spokenTexts
+        XCTAssertTrue(spoken.isEmpty)
+
+        // Complete initial capture -> observer now starts WITH lastAutoReadSignature populated
+        await gatedCapture.setSubsequentResult(SelectedTextCaptureResult(text: "Initial passage", source: .accessibilityDirect, appName: "Safari"))
+        await gatedCapture.resume(with: SelectedTextCaptureResult(text: "Initial passage", source: .accessibilityDirect, appName: "Safari"))
+        let result = await firstPress.value
+        XCTAssertEqual(result.text, "Initial passage")
+        XCTAssertTrue(mockObserver.isObserving)
+        XCTAssertEqual(mockObserver.startCalls, 1)
+        spoken = await mockTTS.spokenTexts
+        XCTAssertEqual(spoken, ["Initial passage"])
+
+        // Immediate duplicate selection event after capture completes must NOT trigger a second read
+        mockObserver.emit(SelectionChangeEvent(trigger: .mouseDrag, allowPasteboardFallback: true))
+        try await Task.sleep(nanoseconds: 60_000_000)
+        let captureCalls = await gatedCapture.captureCallCount
+        XCTAssertEqual(captureCalls, 2)
+        spoken = await mockTTS.spokenTexts
+        XCTAssertEqual(spoken, ["Initial passage"])
     }
 
     @MainActor
@@ -1824,10 +2038,20 @@ private struct ReaderDummySpeechInput: SpeechInputBackend {
 
 private actor GatedSelectedTextProvider: SelectedTextCaptureProvider {
     private var started = false
+    private(set) var captureCallCount = 0
+    private var subsequentResult: SelectedTextCaptureResult?
     private var startWaiters: [CheckedContinuation<Void, Never>] = []
     private var captureContinuation: CheckedContinuation<SelectedTextCaptureResult, Never>?
 
+    func setSubsequentResult(_ result: SelectedTextCaptureResult) {
+        subsequentResult = result
+    }
+
     func captureSelectedText() async -> SelectedTextCaptureResult {
+        captureCallCount += 1
+        if started, let subsequentResult {
+            return subsequentResult
+        }
         started = true
         let waiters = startWaiters
         startWaiters.removeAll()

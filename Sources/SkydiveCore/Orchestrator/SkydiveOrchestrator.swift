@@ -412,10 +412,9 @@ public final class SkydiveOrchestrator {
     private var activeReadCaptureTask: Task<SelectedTextCaptureResult, Never>?
     private var activeAutoReadProbeTask: Task<Void, Never>?
     private var autoReadProbeGeneration: UInt64 = 0
-    private var lastAutoReadSignature: (appName: String, text: String)?
-    private var lastAutoReadAt: Date = .distantPast
-    private var activeReadingSelectionSignature: (appName: String, text: String)?
-    private var droppedAbortedSelectionSignature: (appName: String, text: String)?
+    private var lastAutoReadSignature: ReadSelectionSignature?
+    private var activeReadingSelectionSignature: ReadSelectionSignature?
+    private var droppedAbortedSelectionSignature: ReadSelectionSignature?
     private var activeSpeechOwnerEpoch: UInt64?
     private var pendingStopSpeechOutputEpoch: UInt64?
     private var readingEpoch: UInt64 = 0
@@ -2940,14 +2939,6 @@ public final class SkydiveOrchestrator {
         selectionObserver?.stopObserving()
     }
 
-    private func selectionSignatureMatches(
-        _ lhs: (appName: String, text: String),
-        appName: String,
-        text: String
-    ) -> Bool {
-        lhs.text == text && (lhs.appName == appName || lhs.appName.isEmpty || appName.isEmpty)
-    }
-
     @discardableResult
     private func invalidateReadingSessionSynchronously() -> UInt64 {
         let wasReadingActive = state.isSpeaking || isSpeakingPhase || isReadingStartupInFlight
@@ -3124,7 +3115,7 @@ public final class SkydiveOrchestrator {
         _ text: String,
         headline: String,
         expectedEpoch: UInt64? = nil,
-        selectionSignature: (appName: String, text: String)? = nil
+        selectionSignature: ReadSelectionSignature? = nil
     ) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -3225,10 +3216,12 @@ public final class SkydiveOrchestrator {
 
     /// Handles live text-selection events while Auto-Read Selection Mode is armed.
     /// Captures the new selection (respecting `event.allowPasteboardFallback`) and interrupts any
-    /// ongoing speech to read the new selection immediately. Empty/duplicate selections and events
-    /// during dictation or processing are ignored safely without interrupting playback.
+    /// ongoing speech to read the new selection immediately. Empty selections, duplicates matching
+    /// the last auto-read signature (regardless of trigger or elapsed time), and events during
+    /// initial capture, dictation, or processing are ignored safely without interrupting playback.
     public func handleObservedSelectionChange(_ event: SelectionChangeEvent) {
         guard state.isAutoReadSelectionEnabled,
+              activeReadCaptureTask == nil,
               !state.isListening,
               !fsmContext.micActive,
               !state.isProcessing
@@ -3256,6 +3249,7 @@ public final class SkydiveOrchestrator {
             self.activeAutoReadProbeTask = nil
 
             guard self.state.isAutoReadSelectionEnabled,
+                  self.activeReadCaptureTask == nil,
                   !self.state.isListening,
                   !self.fsmContext.micActive,
                   !self.state.isProcessing
@@ -3264,23 +3258,15 @@ public final class SkydiveOrchestrator {
             }
 
             let trimmed = captured.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else {
+            guard !trimmed.isEmpty, let signature = ReadSelectionSignature(result: captured) else {
                 return
             }
 
-            if let prev = self.lastAutoReadSignature,
-               prev.appName == captured.appName,
-               prev.text == trimmed
-            {
-                let isCurrentlySpeaking = self.state.isSpeaking || self.isSpeakingPhase || self.isReadingStartupInFlight
-                let isWithinCooldown = self.nowProvider().timeIntervalSince(self.lastAutoReadAt) < 1.5
-                if event.trigger == .accessibilitySelectionChanged || isCurrentlySpeaking || isWithinCooldown {
-                    return
-                }
+            if let prev = self.lastAutoReadSignature, prev.matches(signature) {
+                return
             }
 
-            self.lastAutoReadSignature = (captured.appName, trimmed)
-            self.lastAutoReadAt = self.nowProvider()
+            self.lastAutoReadSignature = signature
             self.readingEpoch &+= 1
             let myEpoch = self.readingEpoch
 
@@ -3303,7 +3289,7 @@ public final class SkydiveOrchestrator {
                 trimmed,
                 headline: headline,
                 expectedEpoch: myEpoch,
-                selectionSignature: (captured.appName, trimmed)
+                selectionSignature: signature
             )
         }
     }
@@ -3346,7 +3332,6 @@ public final class SkydiveOrchestrator {
 
         state.isAutoReadSelectionEnabled = true
         lastAutoReadSignature = nil
-        startSelectionObserverIfNeeded()
 
         let captureStartNs = DispatchTime.now().uptimeNanoseconds
         let captureProvider = self.selectedTextCapture
@@ -3363,8 +3348,9 @@ public final class SkydiveOrchestrator {
             return .empty()
         }
         let trimmed = captured.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
+        guard !trimmed.isEmpty, let signature = ReadSelectionSignature(result: captured) else {
             droppedAbortedSelectionSignature = nil
+            startSelectionObserverIfNeeded()
             state.lastOverlayMessage = "Reading mode active — highlight text to read"
             SkydiveRuntimeLogger.shared.info(
                 "reader",
@@ -3377,11 +3363,11 @@ public final class SkydiveOrchestrator {
         }
 
         if let dropped = droppedAbortedSelectionSignature,
-           selectionSignatureMatches(dropped, appName: captured.appName, text: trimmed)
+           dropped.matches(signature)
         {
             droppedAbortedSelectionSignature = nil
-            lastAutoReadSignature = (captured.appName, trimmed)
-            lastAutoReadAt = nowProvider()
+            lastAutoReadSignature = signature
+            startSelectionObserverIfNeeded()
             state.lastOverlayMessage = "Reading mode active — highlight text to read"
             SkydiveRuntimeLogger.shared.info(
                 "reader",
@@ -3398,8 +3384,8 @@ public final class SkydiveOrchestrator {
         }
 
         droppedAbortedSelectionSignature = nil
-        lastAutoReadSignature = (captured.appName, trimmed)
-        lastAutoReadAt = nowProvider()
+        lastAutoReadSignature = signature
+        startSelectionObserverIfNeeded()
         let headline = captured.appName.isEmpty
             ? "Reading selected text"
             : "Reading selection (\(captured.appName))"
@@ -3418,7 +3404,7 @@ public final class SkydiveOrchestrator {
             trimmed,
             headline: headline,
             expectedEpoch: myEpoch,
-            selectionSignature: (captured.appName, trimmed)
+            selectionSignature: signature
         )
         return captured
     }
