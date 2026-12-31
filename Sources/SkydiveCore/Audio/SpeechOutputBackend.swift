@@ -211,8 +211,10 @@ public final class AVSpeechOutputBackend: NSObject, MainActorSynchronouslyStoppa
     private let synthesizer = AVSpeechSynthesizer()
     private var speakingState = false
     private var activeUtterance: AVSpeechUtterance?
+    private var finalUtteranceID: ObjectIdentifier?
     private let preferredVoiceIdentifier: String?
     private var currentRate: Float
+    private var currentSpeed: Float = SpeechOutputPreferences.defaultSpeed
 
     public init(
         preferredVoiceIdentifier: String? = nil,
@@ -227,10 +229,34 @@ public final class AVSpeechOutputBackend: NSObject, MainActorSynchronouslyStoppa
 
     public func applyVoicePreferences(voice: String, speed: Float) async {
         let clamped = SpeechOutputPreferences.clampSpeed(speed)
+        self.currentSpeed = clamped
         let mapped = AVSpeechUtteranceDefaultSpeechRate * (clamped / SpeechOutputPreferences.defaultSpeed)
         self.currentRate = max(AVSpeechUtteranceMinimumSpeechRate, min(AVSpeechUtteranceMaximumSpeechRate, mapped))
         let formattedSpeed = String(format: "%.2fx", clamped)
         self.nameBox.set("macOS AVSpeechSynthesizer (\(formattedSpeed))")
+    }
+
+    /// Builds structure-aware `AVSpeechUtterance` entries with `postUtteranceDelay` scaled by `speed`.
+    public static func buildUtterances(
+        for text: String,
+        speed: Float,
+        rate: Float,
+        voice: AVSpeechSynthesisVoice?
+    ) -> [AVSpeechUtterance] {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let chunks = AudioSignalProcessor.splitForSpokenChunksWithPauses(
+            trimmed,
+            maxCharacters: 400,
+            firstChunkTargetCharacters: nil
+        )
+        return chunks.map { chunk in
+            let utterance = AVSpeechUtterance(string: chunk.text)
+            utterance.rate = rate
+            utterance.voice = voice
+            utterance.postUtteranceDelay = chunk.pauseAfterSeconds(atSpeed: speed)
+            return utterance
+        }
     }
 
     public var isSpeaking: Bool {
@@ -243,26 +269,37 @@ public final class AVSpeechOutputBackend: NSObject, MainActorSynchronouslyStoppa
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
-        if activeUtterance != nil || speakingState || synthesizer.isSpeaking || synthesizer.isPaused {
+        if activeUtterance != nil || finalUtteranceID != nil || speakingState || synthesizer.isSpeaking || synthesizer.isPaused {
             synthesizer.stopSpeaking(at: .immediate)
         }
 
-        let utterance = AVSpeechUtterance(string: trimmed)
-        utterance.rate = rate ?? currentRate
+        let resolvedVoice: AVSpeechSynthesisVoice?
         if let preferredVoiceIdentifier, let voice = AVSpeechSynthesisVoice(identifier: preferredVoiceIdentifier) {
-            utterance.voice = voice
-        } else if let enhanced = Self.pickBestEnglishVoice() {
-            utterance.voice = enhanced
+            resolvedVoice = voice
+        } else {
+            resolvedVoice = Self.pickBestEnglishVoice()
         }
 
-        activeUtterance = utterance
+        let utterances = Self.buildUtterances(
+            for: trimmed,
+            speed: currentSpeed,
+            rate: rate ?? currentRate,
+            voice: resolvedVoice
+        )
+        guard let last = utterances.last else { return }
+
+        activeUtterance = last
+        finalUtteranceID = ObjectIdentifier(last)
         speakingState = true
-        synthesizer.speak(utterance)
+        for utterance in utterances {
+            synthesizer.speak(utterance)
+        }
     }
 
     public func stopSynchronouslyForImmediateAbort() {
-        let shouldStop = activeUtterance != nil || speakingState || synthesizer.isSpeaking || synthesizer.isPaused
+        let shouldStop = activeUtterance != nil || finalUtteranceID != nil || speakingState || synthesizer.isSpeaking || synthesizer.isPaused
         activeUtterance = nil
+        finalUtteranceID = nil
         speakingState = false
         if shouldStop {
             synthesizer.stopSpeaking(at: .immediate)
@@ -287,8 +324,9 @@ public final class AVSpeechOutputBackend: NSObject, MainActorSynchronouslyStoppa
     public nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
         let finishedID = ObjectIdentifier(utterance)
         Task { @MainActor [weak self] in
-            guard let self, self.activeUtterance.map(ObjectIdentifier.init) == finishedID else { return }
+            guard let self, self.finalUtteranceID == finishedID else { return }
             self.activeUtterance = nil
+            self.finalUtteranceID = nil
             self.speakingState = false
         }
     }
@@ -296,8 +334,9 @@ public final class AVSpeechOutputBackend: NSObject, MainActorSynchronouslyStoppa
     public nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
         let cancelledID = ObjectIdentifier(utterance)
         Task { @MainActor [weak self] in
-            guard let self, self.activeUtterance.map(ObjectIdentifier.init) == cancelledID else { return }
+            guard let self, self.finalUtteranceID == cancelledID else { return }
             self.activeUtterance = nil
+            self.finalUtteranceID = nil
             self.speakingState = false
         }
     }
@@ -322,6 +361,7 @@ public final class LocalHTTPNeuralTTSBackend: NSObject, MainActorSynchronouslySt
     private let fallback: AVSpeechOutputBackend
     private let chunkSynthesizer: (@Sendable (String, String, Float) async -> Data?)?
     private let chunkPlayer: (@MainActor (Data, UInt64) async -> Void)?
+    private let pauseHandler: (@MainActor (Double, UInt64) async -> Void)?
     private var player: AVAudioPlayer?
     private var preparedNextPlayer: AVAudioPlayer?
     private var activeNextSynthTask: Task<Data?, Never>?
@@ -357,6 +397,7 @@ public final class LocalHTTPNeuralTTSBackend: NSObject, MainActorSynchronouslySt
         self.fallback = fallback
         self.chunkSynthesizer = nil
         self.chunkPlayer = nil
+        self.pauseHandler = nil
         self.nameBox = LockedNameBox(Self.formatBackendName(voice: normalizedVoice, speed: clampedSpeed, endpointURL: endpointURL))
         super.init()
     }
@@ -371,7 +412,8 @@ public final class LocalHTTPNeuralTTSBackend: NSObject, MainActorSynchronouslySt
         firstChunkTargetCharacters: Int = 60,
         fallback: AVSpeechOutputBackend = AVSpeechOutputBackend(),
         testChunkSynthesizer: (@Sendable (String, String, Float) async -> Data?)?,
-        testChunkPlayer: (@MainActor (Data, UInt64) async -> Void)?
+        testChunkPlayer: (@MainActor (Data, UInt64) async -> Void)?,
+        testPauseHandler: (@MainActor (Double, UInt64) async -> Void)? = nil
     ) {
         self.endpointURL = endpointURL
         self.model = model
@@ -385,6 +427,7 @@ public final class LocalHTTPNeuralTTSBackend: NSObject, MainActorSynchronouslySt
         self.fallback = fallback
         self.chunkSynthesizer = testChunkSynthesizer
         self.chunkPlayer = testChunkPlayer
+        self.pauseHandler = testPauseHandler
         self.nameBox = LockedNameBox(Self.formatBackendName(voice: normalizedVoice, speed: clampedSpeed, endpointURL: endpointURL))
         super.init()
     }
@@ -436,7 +479,7 @@ public final class LocalHTTPNeuralTTSBackend: NSObject, MainActorSynchronouslySt
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
-        let chunks = AudioSignalProcessor.splitForSpokenChunks(
+        let chunks = AudioSignalProcessor.splitForSpokenChunksWithPauses(
             trimmed,
             maxCharacters: maxChunkCharacters,
             firstChunkTargetCharacters: firstChunkTargetCharacters
@@ -492,7 +535,7 @@ public final class LocalHTTPNeuralTTSBackend: NSObject, MainActorSynchronouslySt
             }
 
             // Pipeline synthesis of chunk i+1 while chunk i is playing, eagerly preparing its AVAudioPlayer.
-            let firstSynthTask = makeSynthTask(for: chunks[0])
+            let firstSynthTask = makeSynthTask(for: chunks[0].text)
             self.activeNextSynthTask = firstSynthTask
             var nextPrepTask: Task<Data?, Never>? = nil
             var nextSynthTask: Task<Data?, Never>? = firstSynthTask
@@ -531,7 +574,7 @@ public final class LocalHTTPNeuralTTSBackend: NSObject, MainActorSynchronouslySt
                 }
 
                 if idx + 1 < chunks.count {
-                    let upcoming = chunks[idx + 1]
+                    let upcoming = chunks[idx + 1].text
                     let synthTask = makeSynthTask(for: upcoming)
                     nextSynthTask = synthTask
                     self.activeNextSynthTask = synthTask
@@ -575,7 +618,7 @@ public final class LocalHTTPNeuralTTSBackend: NSObject, MainActorSynchronouslySt
                             "tts",
                             String(
                                 format: "http_tts_first_chunk chunks=%d chunk0Chars=%d ttfaMs=%.1f",
-                                chunks.count, chunks[0].count, ttfaMs
+                                chunks.count, chunks[0].text.count, ttfaMs
                             )
                         )
                     }
@@ -584,6 +627,27 @@ public final class LocalHTTPNeuralTTSBackend: NSObject, MainActorSynchronouslySt
                         await customPlayer(wavData, myGen)
                     } else {
                         await self.playWAVAndWait(wavData, preparedPlayer: prebuiltPlayer, generation: myGen)
+                    }
+                    guard !Task.isCancelled, self.playbackGeneration == myGen else {
+                        nextPrepTask?.cancel()
+                        nextSynthTask?.cancel()
+                        return
+                    }
+                    if idx + 1 < chunks.count {
+                        let pauseSeconds = chunks[idx].pauseAfterSeconds(atSpeed: speed)
+                        if pauseSeconds > 0.005 {
+                            if let customPause = self.pauseHandler {
+                                await customPause(pauseSeconds, myGen)
+                            } else {
+                                let ns = UInt64(max(0.0, pauseSeconds) * 1_000_000_000.0)
+                                try? await Task.sleep(nanoseconds: ns)
+                            }
+                            guard !Task.isCancelled, self.playbackGeneration == myGen else {
+                                nextPrepTask?.cancel()
+                                nextSynthTask?.cancel()
+                                return
+                            }
+                        }
                     }
                 } else {
                     prebuiltPlayer?.stop()
@@ -596,7 +660,7 @@ public final class LocalHTTPNeuralTTSBackend: NSObject, MainActorSynchronouslySt
                     guard !Task.isCancelled, self.playbackGeneration == myGen else {
                         return
                     }
-                    let remaining = chunks[idx...].joined(separator: " ")
+                    let remaining = SpokenTextChunk.joinPreservingBoundaries(chunks[idx...])
                     await self.fallback.speak(remaining, rate: rate)
                     return
                 }
@@ -841,6 +905,7 @@ public final class Supertonic3NativeANESpeechOutputBackend: NSObject, MainActorS
     private let engineController: any Supertonic3ANEEngineControlling
     private let fallback: AVSpeechOutputBackend
     private let chunkPlayer: (@MainActor (Data, UInt64) async -> Void)?
+    private let pauseHandler: (@MainActor (Double, UInt64) async -> Void)?
     private var player: AVAudioPlayer?
     private var preparedNextPlayer: AVAudioPlayer?
     private var activeNextSynthTask: Task<Supertonic3WAVSynthesisResult?, Never>?
@@ -871,7 +936,8 @@ public final class Supertonic3NativeANESpeechOutputBackend: NSObject, MainActorS
         fallback: AVSpeechOutputBackend = AVSpeechOutputBackend(),
         idleUnloadSeconds: TimeInterval? = SkydiveMemoryPolicy.default.ttsIdleUnloadSeconds,
         engineController: any Supertonic3ANEEngineControlling,
-        testChunkPlayer: (@MainActor (Data, UInt64) async -> Void)? = nil
+        testChunkPlayer: (@MainActor (Data, UInt64) async -> Void)? = nil,
+        testPauseHandler: (@MainActor (Double, UInt64) async -> Void)? = nil
     ) {
         self.configuration = configuration
         self.idleUnloadSeconds = idleUnloadSeconds.map { max(0.05, $0) }
@@ -881,6 +947,7 @@ public final class Supertonic3NativeANESpeechOutputBackend: NSObject, MainActorS
         self.engineController = engineController
         self.fallback = fallback
         self.chunkPlayer = testChunkPlayer
+        self.pauseHandler = testPauseHandler
         super.init()
     }
 
@@ -959,7 +1026,7 @@ public final class Supertonic3NativeANESpeechOutputBackend: NSObject, MainActorS
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
-        let chunks = AudioSignalProcessor.splitForSpokenChunks(
+        let chunks = AudioSignalProcessor.splitForSpokenChunksWithPauses(
             trimmed,
             maxCharacters: configuration.maxChunkCharacters,
             firstChunkTargetCharacters: configuration.firstChunkTargetCharacters
@@ -997,7 +1064,7 @@ public final class Supertonic3NativeANESpeechOutputBackend: NSObject, MainActorS
             }
 
             let firstSynthTask = Task.detached(priority: .userInitiated) {
-                await controller.synthesizeWAVWithTelemetry(text: chunks[0], voice: targetVoice, speed: targetSpeed)
+                await controller.synthesizeWAVWithTelemetry(text: chunks[0].text, voice: targetVoice, speed: targetSpeed)
             }
             self.activeNextSynthTask = firstSynthTask
             var nextPrepTask: Task<Supertonic3WAVSynthesisResult?, Never>? = nil
@@ -1037,7 +1104,7 @@ public final class Supertonic3NativeANESpeechOutputBackend: NSObject, MainActorS
                 }
 
                 if idx + 1 < chunks.count {
-                    let upcoming = chunks[idx + 1]
+                    let upcoming = chunks[idx + 1].text
                     let synthTask = Task.detached(priority: .userInitiated) {
                         await controller.synthesizeWAVWithTelemetry(text: upcoming, voice: targetVoice, speed: targetSpeed)
                     }
@@ -1084,7 +1151,7 @@ public final class Supertonic3NativeANESpeechOutputBackend: NSObject, MainActorS
                             String(
                                 format: "supertonic3_first_chunk chunks=%d chunk0Chars=%d bucket=%@ coldLoad=%@ loadMs=%.1f synthMs=%.1f ttfaMs=%.1f",
                                 chunks.count,
-                                chunks[0].count,
+                                chunks[0].text.count,
                                 synthResult.bucketName,
                                 synthResult.wasColdLoad ? "true" : "false",
                                 synthResult.modelLoadMs,
@@ -1099,6 +1166,27 @@ public final class Supertonic3NativeANESpeechOutputBackend: NSObject, MainActorS
                     } else {
                         await self.playWAVAndWait(synthResult.wavData, preparedPlayer: prebuiltPlayer, generation: myGen)
                     }
+                    guard !Task.isCancelled, self.playbackGeneration == myGen else {
+                        nextPrepTask?.cancel()
+                        nextSynthTask?.cancel()
+                        return
+                    }
+                    if idx + 1 < chunks.count {
+                        let pauseSeconds = chunks[idx].pauseAfterSeconds(atSpeed: targetSpeed)
+                        if pauseSeconds > 0.005 {
+                            if let customPause = self.pauseHandler {
+                                await customPause(pauseSeconds, myGen)
+                            } else {
+                                let ns = UInt64(max(0.0, pauseSeconds) * 1_000_000_000.0)
+                                try? await Task.sleep(nanoseconds: ns)
+                            }
+                            guard !Task.isCancelled, self.playbackGeneration == myGen else {
+                                nextPrepTask?.cancel()
+                                nextSynthTask?.cancel()
+                                return
+                            }
+                        }
+                    }
                 } else {
                     prebuiltPlayer?.stop()
                     nextPrepTask?.cancel()
@@ -1110,7 +1198,7 @@ public final class Supertonic3NativeANESpeechOutputBackend: NSObject, MainActorS
                     guard !Task.isCancelled, self.playbackGeneration == myGen else {
                         return
                     }
-                    let remaining = chunks[idx...].joined(separator: " ")
+                    let remaining = SpokenTextChunk.joinPreservingBoundaries(chunks[idx...])
                     await self.fallback.speak(remaining, rate: rate)
                     return
                 }

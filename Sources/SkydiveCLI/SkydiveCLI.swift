@@ -203,6 +203,7 @@ struct SkydiveCLI {
         var source: ReadingSourceKind = .allSessionsOverview
         var style: ReadingStyleKind = .conciseSummary
         var conversationID: String?
+        var directText: String?
         var printOnly = false
 
         var idx = 0
@@ -216,6 +217,11 @@ struct SkydiveCLI {
                 style = .verbatimExcerpt
             case "--print-only":
                 printOnly = true
+            case "--text":
+                if idx + 1 < args.count {
+                    directText = args[idx + 1]
+                    idx += 1
+                }
             case "--session":
                 if idx + 1 < args.count {
                     conversationID = args[idx + 1]
@@ -226,6 +232,21 @@ struct SkydiveCLI {
                 break
             }
             idx += 1
+        }
+
+        if let directText {
+            let trimmed = directText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            print("[Direct Text]")
+            print(trimmed)
+            if !printOnly {
+                let speaker = await MainActor.run { SpeechOutputBackendFactory.makeDefault() }
+                await speaker.speak(trimmed, rate: nil)
+                while await speaker.isSpeaking {
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                }
+            }
+            return
         }
 
         let backend = CompositeStochasticBackend.makeDefaultMacOSStack()
@@ -4705,8 +4726,8 @@ struct SkydiveCLI {
           sessions                            List Antigravity conversations (ConversationService + local brain)
           clean "<raw speech>"                Remove fillers & refine speech for clarity/coherency
           route [--mode guided|live] "<text>" Dry-run stochastic intent router & safety guardrails
-          read [--selection|--terminal|--session <id>] [--verbatim] [--print-only]
-                                              Synthesize and speak (or print) a natural briefing
+          read [--selection|--terminal|--session <id>|--text "<text>"] [--verbatim] [--print-only]
+                                              Synthesize and speak (or print) a natural briefing or text
           focus <windowID> [tabIndex]         Raise & select a Terminal/IDE window
           dictate [--submit] "<raw speech>"   Refine speech and inject at the active macOS cursor
           transcribe <wav> [--context "..."]  Transcribe a WAV file via the active local ANE STT engine (Cohere 2 Nano / Whisper / Qwen3-ASR)

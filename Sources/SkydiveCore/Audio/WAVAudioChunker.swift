@@ -1296,123 +1296,431 @@ public enum AudioSignalProcessor {
         maxCharacters: Int = 114,
         firstChunkTargetCharacters: Int? = 52
     ) -> [String] {
-        // 1. Preserve paragraph/line boundaries while collapsing intra-line whitespace.
-        let normalizedLineEndings = text
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
-        let paragraphs = normalizedLineEndings
-            .components(separatedBy: "\n")
-            .map { line in
-                line.replacingOccurrences(of: #"[ \t]+"#, with: " ", options: .regularExpression)
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-            .filter { !$0.isEmpty }
-        guard !paragraphs.isEmpty else { return [] }
+        splitForSpokenChunksWithPauses(
+            text,
+            maxCharacters: maxCharacters,
+            firstChunkTargetCharacters: firstChunkTargetCharacters
+        ).map(\.text)
+    }
+
+    /// Structure-aware spoken chunker preserving titles/headings, paragraph breaks, and list items
+    /// while attaching natural pause boundaries after each chunk. Never merges across structural
+    /// boundaries, keeping every chunk strictly `<= maxCharacters` (min 40) and marking the final
+    /// chunk with `.endOfText`.
+    public static func splitForSpokenChunksWithPauses(
+        _ text: String,
+        maxCharacters: Int = 114,
+        firstChunkTargetCharacters: Int? = 52
+    ) -> [SpokenTextChunk] {
+        let blocks = parseSpokenBlocks(text)
+        guard !blocks.isEmpty else { return [] }
 
         let steadyLimit = max(40, maxCharacters)
         let firstTarget = firstChunkTargetCharacters.map { max(24, min($0, steadyLimit)) }
 
-        // 2. Segment each paragraph into sentences without breaking decimals, versions, IPs, or abbreviations.
-        var sentences: [String] = []
-        for paragraph in paragraphs {
-            sentences.append(contentsOf: splitParagraphIntoSentences(paragraph))
-        }
-        guard !sentences.isEmpty else { return [] }
+        var output: [SpokenTextChunk] = []
 
-        var chunks: [String] = []
-        var remaining: [String] = []
+        for (blockIdx, block) in blocks.enumerated() {
+            let sentences = splitParagraphIntoSentences(block.text)
+            guard !sentences.isEmpty else { continue }
 
-        // 3. Fast-First-Chunk (Chunk 0): prioritize lowest TTFA + natural prosody without packing Sentence 2.
-        var firstSentence = sentences[0]
-        var idx = 1
-        let tinyMergeLimit = firstTarget ?? steadyLimit
-        while firstSentence.count < 16 && idx < sentences.count {
-            let candidate = firstSentence + " " + sentences[idx]
-            if candidate.count <= tinyMergeLimit {
-                firstSentence = candidate
-                idx += 1
+            let isLastBlock = (blockIdx == blocks.count - 1)
+            let trailingBoundary: SpokenChunkBoundary
+            if isLastBlock {
+                trailingBoundary = .endOfText
+            } else if block.isHeading {
+                trailingBoundary = .heading
+            } else if block.followedByBlankLine {
+                trailingBoundary = .paragraph
             } else {
-                break
+                trailingBoundary = .lineBreak
             }
-        }
-        if idx < sentences.count {
-            remaining.append(contentsOf: sentences[idx...])
-        }
 
-        if firstSentence.count <= steadyLimit {
-            if let target = firstTarget, firstSentence.count > target {
-                let allowComma = firstSentence.count > max(target + 24, 80)
-                if let split = splitAtClauseBoundary(
-                    firstSentence,
-                    minPrefixLength: 24,
-                    maxPrefixLength: target,
-                    allowComma: allowComma
-                ) {
-                    chunks.append(split.prefix)
-                    if !split.remainder.isEmpty {
-                        remaining.insert(split.remainder, at: 0)
+            let isFirstBlock = output.isEmpty
+            var blockPieces: [(text: String, boundary: SpokenChunkBoundary)] = []
+            var remainingSentences: [String] = []
+
+            if isFirstBlock {
+                // Fast-First-Chunk (Chunk 0): prioritize lowest TTFA + natural prosody within this block only.
+                var firstSentence = sentences[0]
+                var idx = 1
+                let tinyMergeLimit = firstTarget ?? steadyLimit
+                while firstSentence.count < 16 && idx < sentences.count {
+                    let candidate = firstSentence + " " + sentences[idx]
+                    if candidate.count <= tinyMergeLimit {
+                        firstSentence = candidate
+                        idx += 1
+                    } else {
+                        break
+                    }
+                }
+                if idx < sentences.count {
+                    remainingSentences.append(contentsOf: sentences[idx...])
+                }
+
+                if firstSentence.count <= steadyLimit {
+                    if let target = firstTarget, firstSentence.count > target {
+                        let allowComma = firstSentence.count > max(target + 24, 80)
+                        if let split = splitAtClauseBoundary(
+                            firstSentence,
+                            minPrefixLength: 24,
+                            maxPrefixLength: target,
+                            allowComma: allowComma
+                        ) {
+                            blockPieces.append((text: split.prefix, boundary: .continuation))
+                            if !split.remainder.isEmpty {
+                                remainingSentences.insert(split.remainder, at: 0)
+                            }
+                        } else {
+                            blockPieces.append((text: firstSentence, boundary: .sentence))
+                        }
+                    } else {
+                        blockPieces.append((text: firstSentence, boundary: .sentence))
                     }
                 } else {
-                    chunks.append(firstSentence)
+                    let split: (prefix: String, remainder: String)
+                    if let target = firstTarget,
+                       let fastClause = splitAtClauseBoundary(
+                           firstSentence,
+                           minPrefixLength: 24,
+                           maxPrefixLength: target,
+                           allowComma: true
+                       )
+                    {
+                        split = fastClause
+                    } else if let steadyClause = splitAtClauseBoundary(
+                        firstSentence,
+                        minPrefixLength: 24,
+                        maxPrefixLength: steadyLimit,
+                        allowComma: true
+                    ) {
+                        split = steadyClause
+                    } else {
+                        split = splitAtWordOrHardLimit(firstSentence, maxCharacters: steadyLimit)
+                    }
+                    blockPieces.append((text: split.prefix, boundary: .continuation))
+                    if !split.remainder.isEmpty {
+                        remainingSentences.insert(split.remainder, at: 0)
+                    }
                 }
             } else {
-                chunks.append(firstSentence)
+                remainingSentences = sentences
             }
-        } else {
-            let split: (prefix: String, remainder: String)
-            if let target = firstTarget,
-               let fastClause = splitAtClauseBoundary(
-                   firstSentence,
-                   minPrefixLength: 24,
-                   maxPrefixLength: target,
-                   allowComma: true
-               )
-            {
-                split = fastClause
-            } else if let steadyClause = splitAtClauseBoundary(
-                firstSentence,
-                minPrefixLength: 24,
-                maxPrefixLength: steadyLimit,
-                allowComma: true
-            ) {
-                split = steadyClause
-            } else {
-                split = splitAtWordOrHardLimit(firstSentence, maxCharacters: steadyLimit)
+
+            // Pipelined steady chunks strictly within this block.
+            var buffer = ""
+            var bufferBoundary: SpokenChunkBoundary = .sentence
+            for item in remainingSentences {
+                let trimmed = item.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+
+                if trimmed.count > steadyLimit {
+                    if !buffer.isEmpty {
+                        blockPieces.append((text: buffer, boundary: bufferBoundary))
+                        buffer = ""
+                    }
+                    let slices = splitOversizedSegment(trimmed, maxCharacters: steadyLimit)
+                    for (sliceIdx, slice) in slices.enumerated() {
+                        let isLastSlice = (sliceIdx == slices.count - 1)
+                        blockPieces.append((text: slice, boundary: isLastSlice ? .sentence : .continuation))
+                    }
+                    continue
+                }
+
+                if buffer.isEmpty {
+                    buffer = trimmed
+                    bufferBoundary = .sentence
+                } else if buffer.count + 1 + trimmed.count <= steadyLimit {
+                    buffer += " " + trimmed
+                    bufferBoundary = .sentence
+                } else {
+                    blockPieces.append((text: buffer, boundary: bufferBoundary))
+                    buffer = trimmed
+                    bufferBoundary = .sentence
+                }
             }
-            chunks.append(split.prefix)
-            if !split.remainder.isEmpty {
-                remaining.insert(split.remainder, at: 0)
+            if !buffer.isEmpty {
+                blockPieces.append((text: buffer, boundary: bufferBoundary))
+            }
+
+            guard !blockPieces.isEmpty else { continue }
+            for pieceIdx in blockPieces.indices {
+                let isLastInBlock = (pieceIdx == blockPieces.count - 1)
+                let resolvedBoundary = isLastInBlock ? trailingBoundary : blockPieces[pieceIdx].boundary
+                output.append(
+                    SpokenTextChunk(
+                        text: blockPieces[pieceIdx].text,
+                        boundaryAfter: resolvedBoundary
+                    )
+                )
             }
         }
 
-        // 4. Pipelined steady chunks (Chunk 1..N): pack up to `steadyLimit`, splitting any oversized item strictly <= steadyLimit.
-        var buffer = ""
-        for item in remaining {
-            let trimmed = item.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
+        if let lastIndex = output.indices.last, output[lastIndex].boundaryAfter != .endOfText {
+            output[lastIndex] = SpokenTextChunk(
+                text: output[lastIndex].text,
+                boundaryAfter: .endOfText
+            )
+        }
+        return output
+    }
 
-            if trimmed.count > steadyLimit {
-                if !buffer.isEmpty {
-                    chunks.append(buffer)
-                    buffer = ""
+    private struct SpokenBlock {
+        var text: String
+        var isHeading: Bool
+        var isListItem: Bool
+        var followedByBlankLine: Bool
+        var didMergeLines: Bool
+    }
+
+    private static func parseSpokenBlocks(_ text: String) -> [SpokenBlock] {
+        let normalizedLineEndings = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let rawLines = normalizedLineEndings.components(separatedBy: "\n")
+
+        var blocks: [SpokenBlock] = []
+        var sawBlankLineSinceLastBlock = false
+
+        for rawLine in rawLines {
+            var line = rawLine
+                .replacingOccurrences(of: #"[ \t]+"#, with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+
+            if line.isEmpty {
+                if !blocks.isEmpty {
+                    blocks[blocks.count - 1].followedByBlankLine = true
                 }
-                chunks.append(contentsOf: splitOversizedSegment(trimmed, maxCharacters: steadyLimit))
+                sawBlankLineSinceLastBlock = true
                 continue
             }
 
-            if buffer.isEmpty {
-                buffer = trimmed
-            } else if buffer.count + 1 + trimmed.count <= steadyLimit {
-                buffer += " " + trimmed
-            } else {
-                chunks.append(buffer)
-                buffer = trimmed
+            // Strip leading blockquote markers (`> `, `> > `).
+            while line.hasPrefix(">") {
+                line = String(line.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if line.isEmpty {
+                if !blocks.isEmpty {
+                    blocks[blocks.count - 1].followedByBlankLine = true
+                }
+                sawBlankLineSinceLastBlock = true
+                continue
+            }
+
+            // Detect Setext heading underline (`===` or `---`) immediately following a single line.
+            if let setextKind = classifyHorizontalOrSetextLine(line) {
+                if !sawBlankLineSinceLastBlock,
+                   let lastIdx = blocks.indices.last,
+                   !blocks[lastIdx].isHeading,
+                   !blocks[lastIdx].isListItem,
+                   !blocks[lastIdx].didMergeLines,
+                   (setextKind == .equals || setextKind == .hyphens)
+                {
+                    blocks[lastIdx].isHeading = true
+                    blocks[lastIdx].followedByBlankLine = true
+                } else if !blocks.isEmpty {
+                    blocks[blocks.count - 1].followedByBlankLine = true
+                }
+                sawBlankLineSinceLastBlock = true
+                continue
+            }
+
+            // Markdown ATX heading (`# Title` .. `###### Title`, optional trailing `###`).
+            if let headingText = stripMarkdownATXHeading(line) {
+                let cleaned = stripInlineMarkdownBold(headingText)
+                if !cleaned.isEmpty {
+                    if !blocks.isEmpty {
+                        blocks[blocks.count - 1].followedByBlankLine = true
+                    }
+                    blocks.append(
+                        SpokenBlock(
+                            text: cleaned,
+                            isHeading: true,
+                            isListItem: false,
+                            followedByBlankLine: false,
+                            didMergeLines: false
+                        )
+                    )
+                    sawBlankLineSinceLastBlock = false
+                }
+                continue
+            }
+
+            // Bullet or numbered list item (never merged with neighboring lines).
+            if let bulletText = stripBulletListMarker(line) {
+                let cleaned = stripInlineMarkdownBold(bulletText)
+                if !cleaned.isEmpty {
+                    blocks.append(
+                        SpokenBlock(
+                            text: cleaned,
+                            isHeading: false,
+                            isListItem: true,
+                            followedByBlankLine: false,
+                            didMergeLines: false
+                        )
+                    )
+                    sawBlankLineSinceLastBlock = false
+                }
+                continue
+            }
+
+            let isNumbered = isNumberedListItem(line)
+            let cleaned = stripInlineMarkdownBold(line)
+            guard !cleaned.isEmpty else { continue }
+
+            // Soft-wrapped prose unwrapping: merge only consecutive non-heading, non-list lines
+            // with no blank line between them when line 1 clearly continues onto line 2.
+            if !isNumbered,
+               !sawBlankLineSinceLastBlock,
+               let lastIdx = blocks.indices.last,
+               !blocks[lastIdx].isHeading,
+               !blocks[lastIdx].isListItem,
+               shouldMergeSoftWrappedLine(previousLine: blocks[lastIdx].text, nextLine: cleaned)
+            {
+                blocks[lastIdx].text += " " + cleaned
+                blocks[lastIdx].didMergeLines = true
+                continue
+            }
+
+            blocks.append(
+                SpokenBlock(
+                    text: cleaned,
+                    isHeading: false,
+                    isListItem: isNumbered,
+                    followedByBlankLine: false,
+                    didMergeLines: false
+                )
+            )
+            sawBlankLineSinceLastBlock = false
+        }
+
+        // Plain-text standalone title heuristic (for Safari/PDF/Notes selections without `#`).
+        guard blocks.count > 1 else { return blocks }
+        for idx in 0..<(blocks.count - 1) {
+            if blocks[idx].isHeading || blocks[idx].isListItem || blocks[idx].didMergeLines {
+                continue
+            }
+            if isLikelyStandaloneHeading(blocks[idx], nextBlock: blocks[idx + 1]) {
+                blocks[idx].isHeading = true
             }
         }
-        if !buffer.isEmpty {
-            chunks.append(buffer)
+        return blocks
+    }
+
+    private enum RuleLineKind {
+        case equals
+        case hyphens
+        case other
+    }
+
+    private static func classifyHorizontalOrSetextLine(_ line: String) -> RuleLineKind? {
+        let compact = line.filter { !$0.isWhitespace }
+        guard compact.count >= 3, let first = compact.first else { return nil }
+        guard first == "-" || first == "=" || first == "*" || first == "_" else { return nil }
+        guard compact.allSatisfy({ $0 == first }) else { return nil }
+        if first == "=" { return .equals }
+        if first == "-" { return .hyphens }
+        return .other
+    }
+
+    private static func stripMarkdownATXHeading(_ line: String) -> String? {
+        let chars = Array(line)
+        var hashCount = 0
+        while hashCount < chars.count && chars[hashCount] == "#" {
+            hashCount += 1
         }
-        return chunks
+        guard (1...6).contains(hashCount),
+              hashCount < chars.count,
+              chars[hashCount].isWhitespace
+        else {
+            return nil
+        }
+        var content = String(chars[hashCount...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        // Strip optional trailing ATX closing hashes when preceded by whitespace.
+        if let range = content.range(of: #"\s+#+$"#, options: .regularExpression) {
+            content.removeSubrange(range)
+            content = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return content.isEmpty ? nil : content
+    }
+
+    private static func stripBulletListMarker(_ line: String) -> String? {
+        let prefixes = ["- ", "* ", "+ ", "• ", "◦ ", "▪ "]
+        for prefix in prefixes where line.hasPrefix(prefix) {
+            let rest = String(line.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            return rest.isEmpty ? nil : rest
+        }
+        return nil
+    }
+
+    private static func isNumberedListItem(_ line: String) -> Bool {
+        line.range(of: #"^\d+[.)]\s+\S"#, options: .regularExpression) != nil
+    }
+
+    private static func stripInlineMarkdownBold(_ line: String) -> String {
+        guard line.contains("**") else { return line }
+        return line.replacingOccurrences(
+            of: #"\*\*(?=\S)(.+?)(?<=\S)\*\*"#,
+            with: "$1",
+            options: .regularExpression
+        )
+    }
+
+    private static func endsWithSentenceOrHeaderPunctuation(_ text: String) -> Bool {
+        guard let last = text.last else { return false }
+        return last == ":" || last == "." || last == "!" || last == "?" || last == "\u{2026}"
+    }
+
+    private static func shouldMergeSoftWrappedLine(previousLine: String, nextLine: String) -> Bool {
+        guard let prevLast = previousLine.last, let nextFirst = nextLine.first else {
+            return false
+        }
+        if endsWithSentenceOrHeaderPunctuation(previousLine) {
+            return false
+        }
+        return prevLast == "," || prevLast == ";" || nextFirst.isLowercase
+    }
+
+    private static func isLikelyStandaloneHeading(_ block: SpokenBlock, nextBlock: SpokenBlock) -> Bool {
+        let text = block.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, text.count <= 90 else { return false }
+
+        let words = text.split(whereSeparator: { $0.isWhitespace })
+        guard !words.isEmpty, words.count <= 12 else { return false }
+
+        let letters = text.filter(\.isLetter)
+        guard !letters.isEmpty else { return false }
+
+        guard let last = text.last else { return false }
+        let disallowedEndings: Set<Character> = [".", "!", "?", "\u{2026}", ",", ";"]
+        if disallowedEndings.contains(last) {
+            return false
+        }
+
+        if last == ":" {
+            return true
+        }
+        if block.followedByBlankLine {
+            return true
+        }
+        if letters.count >= 2 && letters.allSatisfy(\.isUppercase) {
+            return true
+        }
+        return isBodyProseBlock(nextBlock)
+    }
+
+    private static func isBodyProseBlock(_ block: SpokenBlock) -> Bool {
+        if block.isHeading || block.isListItem {
+            return false
+        }
+        let text = block.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.count > 90 {
+            return true
+        }
+        if let last = text.last, last == "." || last == "!" || last == "?" || last == "\u{2026}" {
+            return true
+        }
+        return splitParagraphIntoSentences(text).count >= 2
     }
 
     private static let spokenAbbreviations: Set<String> = [
@@ -1628,6 +1936,89 @@ public enum AudioSignalProcessor {
         }
         if !cursor.isEmpty {
             result.append(cursor)
+        }
+        return result
+    }
+}
+
+/// Structural boundary following a spoken chunk, determining the natural pause duration inserted
+/// before the next chunk plays.
+public enum SpokenChunkBoundary: String, Sendable, Equatable, Codable {
+    /// Mid-sentence clause or word split (seamless, no extra pause).
+    case continuation
+    /// Sentence break across chunks within the same paragraph.
+    case sentence
+    /// Explicit line break or list-item separation.
+    case lineBreak
+    /// Blank-line paragraph break.
+    case paragraph
+    /// Heading or standalone title.
+    case heading
+    /// Final chunk of the spoken text (no trailing wait).
+    case endOfText
+}
+
+/// Base pause durations (at 1.0x speed) and speed-scaling policy for Reading Mode TTS.
+public enum SpokenPausePolicy {
+    public static let continuationSeconds: Double = 0.0
+    public static let sentenceSeconds: Double = 0.14
+    public static let lineBreakSeconds: Double = 0.30
+    public static let paragraphSeconds: Double = 0.50
+    public static let headingSeconds: Double = 0.62
+    public static let endOfTextSeconds: Double = 0.0
+
+    public static func basePauseSeconds(for boundary: SpokenChunkBoundary) -> Double {
+        switch boundary {
+        case .continuation: return continuationSeconds
+        case .sentence: return sentenceSeconds
+        case .lineBreak: return lineBreakSeconds
+        case .paragraph: return paragraphSeconds
+        case .heading: return headingSeconds
+        case .endOfText: return endOfTextSeconds
+        }
+    }
+
+    public static func effectivePauseSeconds(baseSeconds: Double, speed: Float) -> Double {
+        guard baseSeconds.isFinite, baseSeconds > 0 else { return 0.0 }
+        let clampedSpeed = SpeechOutputPreferences.clampSpeed(speed)
+        let scale = min(1.5, max(0.5, 1.0 / Double(clampedSpeed)))
+        return baseSeconds * scale
+    }
+}
+
+/// A single synthesized speech chunk paired with its trailing structural pause boundary.
+public struct SpokenTextChunk: Sendable, Equatable {
+    public let text: String
+    public let boundaryAfter: SpokenChunkBoundary
+    public let basePauseAfterSeconds: Double
+
+    public init(text: String, boundaryAfter: SpokenChunkBoundary) {
+        self.text = text
+        self.boundaryAfter = boundaryAfter
+        self.basePauseAfterSeconds = SpokenPausePolicy.basePauseSeconds(for: boundaryAfter)
+    }
+
+    public func pauseAfterSeconds(atSpeed speed: Float) -> Double {
+        SpokenPausePolicy.effectivePauseSeconds(baseSeconds: basePauseAfterSeconds, speed: speed)
+    }
+
+    /// Joins remaining chunks using separators that preserve heading/paragraph/line boundaries
+    /// when falling back mid-stream to `AVSpeechOutputBackend`.
+    public static func joinPreservingBoundaries(_ chunks: ArraySlice<SpokenTextChunk>) -> String {
+        guard !chunks.isEmpty else { return "" }
+        var result = ""
+        for (offset, chunk) in chunks.enumerated() {
+            result += chunk.text
+            if offset < chunks.count - 1 {
+                switch chunk.boundaryAfter {
+                case .heading, .paragraph:
+                    result += "\n\n"
+                case .lineBreak:
+                    result += "\n"
+                case .sentence, .continuation, .endOfText:
+                    result += " "
+                }
+            }
         }
         return result
     }

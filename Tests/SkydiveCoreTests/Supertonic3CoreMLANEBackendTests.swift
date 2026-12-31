@@ -377,12 +377,10 @@ final class Supertonic3CoreMLANEBackendTests: XCTestCase {
         let hiChunks = AudioSignalProcessor.splitForSpokenChunks(hiStub)
         XCTAssertEqual(hiChunks.first, "Hi. Welcome back to Skydive reading mode.")
 
-        // 9. Multi-line bullet list without periods preserves line boundaries
+        // 9. Multi-line bullet list without periods preserves individual line boundaries
         let bullets = "First bullet item\nSecond bullet item\nThird bullet item"
         let bulletChunks = AudioSignalProcessor.splitForSpokenChunks(bullets)
-        XCTAssertEqual(bulletChunks.first, "First bullet item")
-        XCTAssertEqual(bulletChunks.count, 2)
-        XCTAssertEqual(bulletChunks[1], "Second bullet item Third bullet item")
+        XCTAssertEqual(bulletChunks, ["First bullet item", "Second bullet item", "Third bullet item"])
 
         // 10. Decimals, versions, IPs, filenames, and abbreviations do NOT spuriously split
         let techSentence = "Dr. Smith tested v0.5.4 at 127.0.0.1 with 3.14 seconds e.g. inside foo.swift today."
@@ -601,6 +599,313 @@ final class Supertonic3CoreMLANEBackendTests: XCTestCase {
         let stops = await spy.stopCount
         XCTAssertEqual(stops, 1)
         XCTAssertFalse(orch.state.isSpeaking)
+    }
+
+    // MARK: - Natural Reading Mode Pauses (Chunker, Speed Scaling, Backends & Abort)
+
+    func testSpokenChunksWithPausesStructureAndBoundaries() {
+        // 1. Empty, whitespace, and divider-only inputs return []
+        XCTAssertTrue(AudioSignalProcessor.splitForSpokenChunksWithPauses("").isEmpty)
+        XCTAssertTrue(AudioSignalProcessor.splitForSpokenChunksWithPauses("   \n\t\r\n  ").isEmpty)
+        XCTAssertTrue(AudioSignalProcessor.splitForSpokenChunksWithPauses("---\n***\n___\n>   ").isEmpty)
+
+        // 2. Markdown ATX headings (with closing ###), Setext headings, inline **bold** cleanup
+        //    without breaking math, and blockquote stripping.
+        let markdown = """
+        # Welcome Title ##
+
+        > **Important note:** calculate 2 * 3 = 6 before proceeding.
+
+        Setext Heading
+        ===
+
+        Subheading
+        ---
+
+        Final paragraph here.
+        """
+        let mdChunks = AudioSignalProcessor.splitForSpokenChunksWithPauses(markdown)
+        XCTAssertEqual(mdChunks.map(\.text), [
+            "Welcome Title",
+            "Important note: calculate 2 * 3 = 6 before proceeding.",
+            "Setext Heading",
+            "Subheading",
+            "Final paragraph here.",
+        ])
+        XCTAssertEqual(mdChunks.map(\.boundaryAfter), [
+            .heading,
+            .paragraph,
+            .heading,
+            .heading,
+            .endOfText,
+        ])
+
+        // 3. Plain-text Safari/PDF article: standalone title + blank line + multi-sentence paragraph
+        //    + colon subtitle + bullet list + numbered list + final paragraph.
+        let article = """
+        Architecture Overview
+
+        First sentence introduces the system cleanly. Second sentence explains why pauses matter for listening.
+
+        Key Highlights:
+        - Distinct pause after headings
+        - Crisp beat between bullets
+        1. First numbered step
+        2. Second numbered step
+
+        Final closing line.
+        """
+        let artChunks = AudioSignalProcessor.splitForSpokenChunksWithPauses(article, maxCharacters: 114, firstChunkTargetCharacters: 52)
+        XCTAssertEqual(artChunks.first?.text, "Architecture Overview")
+        XCTAssertEqual(artChunks.first?.boundaryAfter, .heading)
+        XCTAssertTrue(artChunks.allSatisfy { !$0.text.isEmpty && $0.text.count <= 114 })
+        XCTAssertEqual(artChunks.last?.text, "Final closing line.")
+        XCTAssertEqual(artChunks.last?.boundaryAfter, .endOfText)
+
+        let byText = Dictionary(uniqueKeysWithValues: artChunks.map { ($0.text, $0.boundaryAfter) })
+        XCTAssertEqual(byText["Key Highlights:"], .heading)
+        XCTAssertEqual(byText["Distinct pause after headings"], .lineBreak)
+        XCTAssertEqual(byText["Crisp beat between bullets"], .lineBreak)
+        XCTAssertEqual(byText["1. First numbered step"], .lineBreak)
+        XCTAssertEqual(byText["2. Second numbered step"], .paragraph)
+        // Paragraph break before Key Highlights
+        let secondSentenceChunk = artChunks.first(where: { $0.text.contains("Second sentence") })
+        XCTAssertEqual(secondSentenceChunk?.boundaryAfter, .paragraph)
+
+        // 4. Plain-text ALL CAPS heading immediately followed by body line
+        let allCaps = "ABSTRACT\nThis study evaluates reading cadence across technical documents."
+        let allCapsChunks = AudioSignalProcessor.splitForSpokenChunksWithPauses(allCaps)
+        XCTAssertEqual(allCapsChunks.map(\.text), [
+            "ABSTRACT",
+            "This study evaluates reading cadence across technical documents.",
+        ])
+        XCTAssertEqual(allCapsChunks.map(\.boundaryAfter), [.heading, .endOfText])
+
+        // 5. Soft-wrapped PDF prose merges seamlessly without spurious .lineBreak pauses
+        let softWrapped = "This sentence wraps across\ntwo lines seamlessly.\n\nAnd after a comma,\nNext line continues."
+        let wrappedChunks = AudioSignalProcessor.splitForSpokenChunksWithPauses(softWrapped, maxCharacters: 140, firstChunkTargetCharacters: nil)
+        XCTAssertFalse(wrappedChunks.contains(where: { $0.boundaryAfter == .lineBreak }))
+        XCTAssertEqual(wrappedChunks.map(\.text), [
+            "This sentence wraps across two lines seamlessly.",
+            "And after a comma, Next line continues.",
+        ])
+        XCTAssertEqual(wrappedChunks.map(\.boundaryAfter), [.paragraph, .endOfText])
+
+        // 6. Intra-sentence clause split on long first sentence gets .continuation (0.0s pause)
+        let longClause = "First clause wraps up cleanly here; the second clause adds much more explanation about what comes next in the flow."
+        let clauseChunks = AudioSignalProcessor.splitForSpokenChunksWithPauses(longClause)
+        XCTAssertEqual(clauseChunks.first?.boundaryAfter, .continuation)
+        XCTAssertEqual(clauseChunks.first?.pauseAfterSeconds(atSpeed: 1.0), 0.0)
+        XCTAssertEqual(clauseChunks.last?.boundaryAfter, .endOfText)
+
+        // 7. Short heading followed by blank line NEVER merges with the next paragraph
+        let shortHeading = "Note\n\nWelcome back to Skydive reading mode."
+        let shortHeadingChunks = AudioSignalProcessor.splitForSpokenChunksWithPauses(shortHeading)
+        XCTAssertEqual(shortHeadingChunks.map(\.text), ["Note", "Welcome back to Skydive reading mode."])
+        XCTAssertEqual(shortHeadingChunks.map(\.boundaryAfter), [.heading, .endOfText])
+
+        // 8. joinPreservingBoundaries keeps structural separators for fallback
+        let joined = SpokenTextChunk.joinPreservingBoundaries(shortHeadingChunks[...])
+        XCTAssertEqual(joined, "Note\n\nWelcome back to Skydive reading mode.")
+        let bulletsOnly = AudioSignalProcessor.splitForSpokenChunksWithPauses("- Alpha\n- Beta")
+        XCTAssertEqual(SpokenTextChunk.joinPreservingBoundaries(bulletsOnly[...]), "Alpha\nBeta")
+    }
+
+    func testSpokenPausePolicySpeedScalingEdgeCases() {
+        XCTAssertEqual(SpokenPausePolicy.basePauseSeconds(for: .continuation), 0.0)
+        XCTAssertEqual(SpokenPausePolicy.basePauseSeconds(for: .sentence), 0.14)
+        XCTAssertEqual(SpokenPausePolicy.basePauseSeconds(for: .lineBreak), 0.30)
+        XCTAssertEqual(SpokenPausePolicy.basePauseSeconds(for: .paragraph), 0.50)
+        XCTAssertEqual(SpokenPausePolicy.basePauseSeconds(for: .heading), 0.62)
+        XCTAssertEqual(SpokenPausePolicy.basePauseSeconds(for: .endOfText), 0.0)
+
+        // Speed clamping: 0.5x scales by capped 1.5x, 2.0x scales by 0.5x, 1.0x is 1.0x
+        XCTAssertEqual(SpokenPausePolicy.effectivePauseSeconds(baseSeconds: 0.50, speed: 0.5), 0.75, accuracy: 1e-6)
+        XCTAssertEqual(SpokenPausePolicy.effectivePauseSeconds(baseSeconds: 0.50, speed: 1.0), 0.50, accuracy: 1e-6)
+        XCTAssertEqual(SpokenPausePolicy.effectivePauseSeconds(baseSeconds: 0.50, speed: 1.05), 0.50 / 1.05, accuracy: 1e-5)
+        XCTAssertEqual(SpokenPausePolicy.effectivePauseSeconds(baseSeconds: 0.50, speed: 1.5), 0.50 / 1.5, accuracy: 1e-5)
+        XCTAssertEqual(SpokenPausePolicy.effectivePauseSeconds(baseSeconds: 0.50, speed: 2.0), 0.25, accuracy: 1e-6)
+
+        // Invalid speeds fall back to default 1.05x (or clamp to [0.5, 2.0])
+        let defaultScaled = SpokenPausePolicy.effectivePauseSeconds(baseSeconds: 0.50, speed: SpeechOutputPreferences.defaultSpeed)
+        XCTAssertEqual(SpokenPausePolicy.effectivePauseSeconds(baseSeconds: 0.50, speed: .nan), defaultScaled, accuracy: 1e-6)
+        XCTAssertEqual(SpokenPausePolicy.effectivePauseSeconds(baseSeconds: 0.50, speed: .infinity), defaultScaled, accuracy: 1e-6)
+        XCTAssertEqual(SpokenPausePolicy.effectivePauseSeconds(baseSeconds: 0.50, speed: -5.0), 0.75, accuracy: 1e-6)
+        XCTAssertEqual(SpokenPausePolicy.effectivePauseSeconds(baseSeconds: 0.50, speed: 0.0), 0.75, accuracy: 1e-6)
+
+        // Invalid base pauses return 0.0
+        for badBase in [0.0, -1.0, .nan, .infinity, -.infinity] {
+            XCTAssertEqual(SpokenPausePolicy.effectivePauseSeconds(baseSeconds: badBase, speed: 1.0), 0.0)
+        }
+    }
+
+    @MainActor
+    func testSupertonic3AndHTTPBackendsExecuteNaturalPausesAndAbortDuringPause() async throws {
+        let sample = """
+        # Title One
+
+        First paragraph body here.
+
+        - Bullet A
+        - Bullet B
+        """
+        let expectedChunks = AudioSignalProcessor.splitForSpokenChunksWithPauses(sample, maxCharacters: 114, firstChunkTargetCharacters: 52)
+        let speed: Float = 1.0
+        let expectedPauses = expectedChunks.dropLast().map { $0.pauseAfterSeconds(atSpeed: speed) }.filter { $0 > 0.005 }
+        XCTAssertEqual(expectedPauses.count, 3)
+
+        let dummyWAV = PCM16WAVEncoder.encodeMonoWAV(samples: [Float](repeating: 0.0, count: 441), sampleRate: 44_100)
+
+        // 1. Supertonic3NativeANESpeechOutputBackend executes exact pauses (none after final chunk)
+        let aneSpy = SpySupertonicEngineController()
+        let aneEvents = PlaybackPauseEventLog()
+        let aneCfg = Supertonic3ANEConfiguration(modelDirectory: "/nonexistent/supertonic-3-ane", speed: speed)
+        let aneBackend = Supertonic3NativeANESpeechOutputBackend(
+            configuration: aneCfg,
+            engineController: aneSpy,
+            testChunkPlayer: { _, _ in
+                aneEvents.recordPlay()
+            },
+            testPauseHandler: { seconds, _ in
+                aneEvents.recordPause(seconds)
+            }
+        )
+        await aneBackend.speak(sample, rate: speed)
+        for _ in 0..<50 {
+            if aneEvents.playCount >= expectedChunks.count { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        try await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertEqual(aneEvents.playCount, expectedChunks.count)
+        XCTAssertEqual(aneEvents.pauses.count, expectedPauses.count)
+        for (actual, expected) in zip(aneEvents.pauses, expectedPauses) {
+            XCTAssertEqual(actual, expected, accuracy: 1e-6)
+        }
+
+        // Abort while waiting inside a pause prevents subsequent chunks from playing
+        let aneAbortEvents = PlaybackPauseEventLog()
+        var anePauseGate: CheckedContinuation<Void, Never>?
+        let aneAbortBackend = Supertonic3NativeANESpeechOutputBackend(
+            configuration: aneCfg,
+            engineController: aneSpy,
+            testChunkPlayer: { _, _ in
+                aneAbortEvents.recordPlay()
+            },
+            testPauseHandler: { seconds, _ in
+                aneAbortEvents.recordPause(seconds)
+                await withCheckedContinuation { cont in
+                    anePauseGate = cont
+                }
+            }
+        )
+        await aneAbortBackend.speak(sample, rate: speed)
+        for _ in 0..<50 {
+            if anePauseGate != nil { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(aneAbortEvents.playCount, 1)
+        aneAbortBackend.stopSynchronouslyForImmediateAbort()
+        anePauseGate?.resume()
+        anePauseGate = nil
+        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertEqual(aneAbortEvents.playCount, 1, "Abort during pause must not play chunk 2")
+
+        // 2. LocalHTTPNeuralTTSBackend executes exact pauses and aborts cleanly during pause
+        let httpEvents = PlaybackPauseEventLog()
+        let httpBackend = LocalHTTPNeuralTTSBackend(
+            speed: speed,
+            maxChunkCharacters: 114,
+            firstChunkTargetCharacters: 52,
+            testChunkSynthesizer: { _, _, _ in dummyWAV },
+            testChunkPlayer: { _, _ in
+                httpEvents.recordPlay()
+            },
+            testPauseHandler: { seconds, _ in
+                httpEvents.recordPause(seconds)
+            }
+        )
+        await httpBackend.speak(sample, rate: speed)
+        for _ in 0..<50 {
+            if httpEvents.playCount >= expectedChunks.count { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        try await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertEqual(httpEvents.playCount, expectedChunks.count)
+        XCTAssertEqual(httpEvents.pauses.count, expectedPauses.count)
+        for (actual, expected) in zip(httpEvents.pauses, expectedPauses) {
+            XCTAssertEqual(actual, expected, accuracy: 1e-6)
+        }
+
+        let httpAbortEvents = PlaybackPauseEventLog()
+        var httpPauseGate: CheckedContinuation<Void, Never>?
+        let httpAbortBackend = LocalHTTPNeuralTTSBackend(
+            speed: speed,
+            maxChunkCharacters: 114,
+            firstChunkTargetCharacters: 52,
+            testChunkSynthesizer: { _, _, _ in dummyWAV },
+            testChunkPlayer: { _, _ in
+                httpAbortEvents.recordPlay()
+            },
+            testPauseHandler: { seconds, _ in
+                httpAbortEvents.recordPause(seconds)
+                await withCheckedContinuation { cont in
+                    httpPauseGate = cont
+                }
+            }
+        )
+        await httpAbortBackend.speak(sample, rate: speed)
+        for _ in 0..<50 {
+            if httpPauseGate != nil { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(httpAbortEvents.playCount, 1)
+        httpAbortBackend.stopSynchronouslyForImmediateAbort()
+        httpPauseGate?.resume()
+        httpPauseGate = nil
+        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertEqual(httpAbortEvents.playCount, 1, "Abort during HTTP pause must not play chunk 2")
+    }
+
+    @MainActor
+    func testAVSpeechOutputBackendBuildUtterancesSetsPostUtteranceDelay() {
+        XCTAssertTrue(AVSpeechOutputBackend.buildUtterances(for: "   \n ", speed: 1.0, rate: 0.5, voice: nil).isEmpty)
+
+        let text = """
+        # Section Title
+
+        Paragraph one ends cleanly.
+
+        - Item one
+        - Item two
+        """
+        let utterances = AVSpeechOutputBackend.buildUtterances(for: text, speed: 1.0, rate: 0.5, voice: nil)
+        XCTAssertEqual(utterances.map(\.speechString), [
+            "Section Title",
+            "Paragraph one ends cleanly.",
+            "Item one",
+            "Item two",
+        ])
+        XCTAssertEqual(utterances[0].postUtteranceDelay, SpokenPausePolicy.headingSeconds, accuracy: 1e-6)
+        XCTAssertEqual(utterances[1].postUtteranceDelay, SpokenPausePolicy.paragraphSeconds, accuracy: 1e-6)
+        XCTAssertEqual(utterances[2].postUtteranceDelay, SpokenPausePolicy.lineBreakSeconds, accuracy: 1e-6)
+        XCTAssertEqual(utterances[3].postUtteranceDelay, 0.0, accuracy: 1e-6)
+        XCTAssertGreaterThan(utterances[0].postUtteranceDelay, utterances[1].postUtteranceDelay)
+        XCTAssertGreaterThan(utterances[1].postUtteranceDelay, utterances[2].postUtteranceDelay)
+        XCTAssertGreaterThan(utterances[2].postUtteranceDelay, utterances[3].postUtteranceDelay)
+    }
+}
+
+@MainActor
+private final class PlaybackPauseEventLog {
+    private(set) var playCount = 0
+    private(set) var pauses: [Double] = []
+
+    func recordPlay() {
+        playCount += 1
+    }
+
+    func recordPause(_ seconds: Double) {
+        pauses.append(seconds)
     }
 }
 
