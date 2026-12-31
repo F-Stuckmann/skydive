@@ -100,6 +100,8 @@ public struct SkydiveStateSnapshot: Sendable, Equatable {
     public var whisperGPUAccelerationEnabled: Bool
     public var windowContextLLMEnabled: Bool
     public var captureSystemAudioForFlagging: Bool
+    public var musicEchoCancellationEnabled: Bool
+    public var musicEchoCancellationAvailable: Bool
     public var memoryPressureLevel: SkydiveMemoryPressureLevel
     public var memoryUsage: SkydiveMemoryUsageSnapshot?
     public var lastTurnPerfSummary: String?
@@ -141,6 +143,8 @@ public struct SkydiveStateSnapshot: Sendable, Equatable {
         whisperGPUAccelerationEnabled: Bool = false,
         windowContextLLMEnabled: Bool = true,
         captureSystemAudioForFlagging: Bool = true,
+        musicEchoCancellationEnabled: Bool = true,
+        musicEchoCancellationAvailable: Bool = false,
         memoryPressureLevel: SkydiveMemoryPressureLevel = .normal,
         memoryUsage: SkydiveMemoryUsageSnapshot? = nil,
         lastTurnPerfSummary: String? = nil
@@ -181,6 +185,8 @@ public struct SkydiveStateSnapshot: Sendable, Equatable {
         self.whisperGPUAccelerationEnabled = whisperGPUAccelerationEnabled
         self.windowContextLLMEnabled = windowContextLLMEnabled
         self.captureSystemAudioForFlagging = captureSystemAudioForFlagging
+        self.musicEchoCancellationEnabled = musicEchoCancellationEnabled
+        self.musicEchoCancellationAvailable = musicEchoCancellationAvailable
         self.memoryPressureLevel = memoryPressureLevel
         self.memoryUsage = memoryUsage
         self.lastTurnPerfSummary = lastTurnPerfSummary
@@ -444,6 +450,8 @@ public final class SkydiveOrchestrator {
         initialWhisperGPUAccelerationEnabled: Bool = false,
         initialWindowContextLLMEnabled: Bool = true,
         initialCaptureSystemAudioForFlagging: Bool = SystemAudioFlaggingPreference.isEnabled(),
+        initialMusicEchoCancellationEnabled: Bool = MusicEchoCancellationPreference.isEnabled(),
+        initialMusicEchoCancellationAvailable: Bool = SonoraAEC3DynamicKernel.isLibraryAvailable(),
         initialSpeechVoice: String = SpeechOutputPreferences.defaultVoice,
         initialSpeechSpeed: Float = SpeechOutputPreferences.defaultSpeed,
         initialAvailableSpeechVoices: [SpeechVoiceOption] = SpeechVoiceOption.supertonicDefaults,
@@ -526,6 +534,8 @@ public final class SkydiveOrchestrator {
             whisperGPUAccelerationEnabled: initialWhisperGPUAccelerationEnabled,
             windowContextLLMEnabled: initialWindowContextLLMEnabled,
             captureSystemAudioForFlagging: initialCaptureSystemAudioForFlagging,
+            musicEchoCancellationEnabled: initialMusicEchoCancellationEnabled,
+            musicEchoCancellationAvailable: initialMusicEchoCancellationAvailable,
             memoryPressureLevel: .normal
         )
     }
@@ -616,6 +626,8 @@ public final class SkydiveOrchestrator {
             initialWhisperGPUAccelerationEnabled: whisperComputePref.isGPUAccelerated,
             initialWindowContextLLMEnabled: windowContextLLMEnabled,
             initialCaptureSystemAudioForFlagging: SystemAudioFlaggingPreference.isEnabled(environment: env),
+            initialMusicEchoCancellationEnabled: MusicEchoCancellationPreference.isEnabled(environment: env),
+            initialMusicEchoCancellationAvailable: SonoraAEC3DynamicKernel.isLibraryAvailable(environment: env),
             initialSpeechVoice: speechVoice,
             initialSpeechSpeed: speechSpeed,
             initialAvailableSpeechVoices: availableVoices,
@@ -791,6 +803,24 @@ public final class SkydiveOrchestrator {
         state.deliveryMode = newMode
         state.lastOverlayMessage = "Mode: \(newMode.displayName)"
         SkydiveRuntimeLogger.shared.info("orchestrator", "deliveryMode -> \(newMode.rawValue)")
+    }
+
+    public func setMusicEchoCancellationEnabled(
+        _ enabled: Bool,
+        persistTo defaults: UserDefaults? = SkydivePreferences.sharedStore()
+    ) {
+        state.musicEchoCancellationEnabled = enabled
+        if let defaults {
+            MusicEchoCancellationPreference.persist(enabled, to: defaults)
+        }
+        if !state.musicEchoCancellationAvailable {
+            state.lastOverlayMessage = "Music AEC3 helper library not bundled"
+        } else {
+            state.lastOverlayMessage = enabled
+                ? "Music echo cancellation (AEC3) enabled"
+                : "Music echo cancellation (AEC3) disabled"
+        }
+        SkydiveRuntimeLogger.shared.info("orchestrator", "musicEchoCancellationEnabled -> \(enabled)")
     }
 
     public func setCaptureSystemAudioForFlagging(

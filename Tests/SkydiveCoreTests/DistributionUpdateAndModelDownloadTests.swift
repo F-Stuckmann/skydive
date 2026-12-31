@@ -1275,6 +1275,48 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
         XCTAssertEqual(GitHubPublicParsers.selectLatestStableSemVerTags(from: ["nightly", "v0.4.0-beta.1", "bad"]), [])
     }
 
+    func testMajorMinorGitHubReleasePolicyAndWorkflowEnforcement() throws {
+        // SemanticVersion.isMajorMinorRelease edge cases
+        for valid in ["0.4.0", "0.5.0", "0.6.0", "0.7.0", "1.0.0", "v2.12.0"] {
+            let parsed = try XCTUnwrap(SemanticVersion.parse(valid), "Expected valid SemVer: \(valid)")
+            XCTAssertTrue(parsed.isMajorMinorRelease, "Expected major.minor release: \(valid)")
+        }
+        for invalid in ["0.5.1", "0.5.5", "0.7.1", "1.0.1", "0.7.0-beta.1", "0.7.0-nightly.1", "0.7.0+build.2"] {
+            let parsed = try XCTUnwrap(SemanticVersion.parse(invalid), "Expected valid SemVer: \(invalid)")
+            XCTAssertFalse(parsed.isMajorMinorRelease, "Expected non-major.minor release: \(invalid)")
+        }
+
+        // GitHubPublicParsers.isTrackedMajorMinorReleaseTag edge cases
+        for validTag in ["v0.4.0", "v0.5.0", "v0.6.0", "v0.7.0", "v1.0.0"] {
+            XCTAssertTrue(GitHubPublicParsers.isTrackedMajorMinorReleaseTag(validTag), "Expected tracked tag: \(validTag)")
+        }
+        for invalidTag in ["", "   ", "nightly", "0.7.0", "V0.7.0", "v0.5.1", "v0.5.5", "v0.7.0-rc.1", "v0.7.0+1", "v0.7", "v00.7.0", "v0.07.0", "v0.7.00"] {
+            XCTAssertFalse(GitHubPublicParsers.isTrackedMajorMinorReleaseTag(invalidTag), "Expected rejected tag: \(invalidTag)")
+        }
+
+        // Workflow, release script, and README enforcement
+        let testFileURL = URL(fileURLWithPath: #filePath)
+        let repoRoot = testFileURL.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+
+        let releaseWorkflow = try String(contentsOf: repoRoot.appendingPathComponent(".github/workflows/release.yml"), encoding: .utf8)
+        XCTAssertTrue(releaseWorkflow.contains("- 'v*.*.0'"))
+        XCTAssertFalse(releaseWorkflow.contains("- 'v*'"))
+        XCTAssertTrue(releaseWorkflow.contains(#"r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.0""#))
+        XCTAssertTrue(releaseWorkflow.contains("endsWith(github.ref, '.0')"))
+
+        let releaseScript = try String(contentsOf: repoRoot.appendingPathComponent("scripts/build_release_bundle.sh"), encoding: .utf8)
+        XCTAssertTrue(releaseScript.contains("^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.0$"))
+
+        let readme = try String(contentsOf: repoRoot.appendingPathComponent("README.md"), encoding: .utf8)
+        XCTAssertTrue(readme.contains("## Download & Install (`v0.7.0`)"))
+        XCTAssertTrue(readme.contains("### Direct Downloads (`v0.7.0`)"))
+        XCTAssertTrue(readme.contains("/releases/tag/v0.7.0"))
+        for hiddenVersion in ["v0.5.0", "v0.5.1", "v0.5.2", "v0.5.3", "v0.5.4", "v0.5.5", "v0.6.0"] {
+            XCTAssertFalse(readme.contains("/releases/tag/\(hiddenVersion)"), "README should not advertise \(hiddenVersion)")
+            XCTAssertFalse(readme.contains("/releases/download/\(hiddenVersion)"), "README should not link \(hiddenVersion)")
+        }
+    }
+
     func testLiveGitHubReleaseTransportMultiSourceDiscovery() async throws {
         let repo = "F-Stuckmann/skydive"
         let sha34 = String(repeating: "a", count: 64)

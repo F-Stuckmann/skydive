@@ -6,6 +6,7 @@
 DerivedData/
 dist/
 experiments/
+Helpers/skydive-aec3/target/
 finetune-data/
 __pycache__/
 *.py[cod]

@@ -3,7 +3,7 @@ import Foundation
 /// Build and repository metadata read from the running app bundle's `Info.plist`
 /// (with sensible defaults for CLI / SwiftPM test execution).
 public struct SkydiveBuildInfo: Codable, Sendable, Equatable {
-    public static let defaultVersion = "0.6.0"
+    public static let defaultVersion = "0.7.0"
     public static let defaultGitHubRepository = "F-Stuckmann/skydive"
     public static let defaultBundleIdentifier = "com.skydive.macos"
 
@@ -224,6 +224,45 @@ public enum SkydiveArtifactPaths {
             let candidate = root.appendingPathComponent(legacyRelativePath).path
             if fm.isExecutableFile(atPath: candidate) {
                 return (candidate, .repoCheckout)
+            }
+        }
+
+        return (legacyRelativePath, .missing)
+    }
+
+    /// Canonical search order for bundled/local C-ABI helper dynamic libraries (e.g. `libskydive_aec3.dylib`):
+    /// 1. `<app>/Contents/Helpers/<name>`
+    /// 2. `~/Library/Application Support/Skydive/bin/<name>`
+    /// 3. Repo roots + `legacyRelativePath` (e.g. `.build/libskydive_aec3.dylib`)
+    /// 4. Repo roots + `Helpers/skydive-aec3/target/release/<name>`
+    public static func resolveHelperLibrary(
+        named name: String,
+        legacyRelativePath: String,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        bundle: Bundle = .main
+    ) -> (path: String, source: ArtifactResolutionSource) {
+        let fm = FileManager.default
+
+        if let appBundle = effectiveAppBundle(for: bundle) {
+            let helper = appBundle.bundleURL.appendingPathComponent("Contents/Helpers/\(name)").path
+            if fm.fileExists(atPath: helper) {
+                return (helper, .appBundle)
+            }
+        }
+
+        let userBin = userBinDirectory().appendingPathComponent(name).path
+        if fm.fileExists(atPath: userBin) {
+            return (userBin, .userModelsStore)
+        }
+
+        for root in repoCandidateRoots(environment: environment, bundle: bundle) {
+            let legacy = root.appendingPathComponent(legacyRelativePath).path
+            if fm.fileExists(atPath: legacy) {
+                return (legacy, .repoCheckout)
+            }
+            let cargoRelease = root.appendingPathComponent("Helpers/skydive-aec3/target/release/\(name)").path
+            if fm.fileExists(atPath: cargoRelease) {
+                return (cargoRelease, .repoCheckout)
             }
         }
 

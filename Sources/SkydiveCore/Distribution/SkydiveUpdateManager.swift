@@ -124,6 +124,12 @@ public struct SemanticVersion: Comparable, Codable, Sendable, Equatable, CustomS
         }
         return lhs.prerelease.count < rhs.prerelease.count
     }
+
+    /// Returns `true` when this version is a stable major/minor release (`X.Y.0`)
+    /// with zero patch version, no prerelease identifiers, and no build metadata.
+    public var isMajorMinorRelease: Bool {
+        patch == 0 && prerelease.isEmpty && buildMetadata == nil
+    }
 }
 
 /// Update channel selectable from the Menu Bar, CLI, or `SKYDIVE_UPDATE_CHANNEL`.
@@ -389,6 +395,18 @@ public enum GitHubPublicParsers {
         }
         items.sort { $0.version > $1.version }
         return items.map(\.tag)
+    }
+
+    /// Returns `true` when a git tag is a tracked public major/minor GitHub release tag (`vMAJOR.MINOR.0`).
+    public static func isTrackedMajorMinorReleaseTag(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("v"),
+              let version = SemanticVersion.parse(trimmed),
+              version.isMajorMinorRelease
+        else {
+            return false
+        }
+        return trimmed == "v\(version.major).\(version.minor).0"
     }
 
     /// Selects the preferred macOS Apple Silicon (or universal) `.zip` release bundle filename.

@@ -50,6 +50,7 @@ public struct HysteresisVAD: Sendable {
     private var preRollFrames: [[Float]] = []
     private var preRollSamples: [Float] = []
     private var pendingSubFrameSamples: [Float] = []
+    private var pendingSubFrameControlSamples: [Float] = []
     private var speechBuffer: [Float] = []
     private var estimatedNoiseFloor: Float = 0.0005
     private var noiseFloorWarmupFrames: Int = 0
@@ -249,27 +250,79 @@ public struct HysteresisVAD: Sendable {
     /// When `analysisFrameSeconds` is configured, incoming chunks (e.g. 10.7 ms DirectHAL or 102 ms
     /// VPIO `installTap`) are evaluated in uniform time-based sub-frames for complete frame-size invariance.
     public mutating func processFrames(monoSamples: [Float], sampleRate: Double) -> [VADAction] {
+        processFrames(monoSamples: monoSamples, vadControlSamples: nil, sampleRate: sampleRate)
+    }
+
+    /// Dual-path variant: when `vadControlSamples` is supplied (e.g. `layer2_full` from AEC3),
+    /// Silero VAD scores `vadControlSamples` while `speechBuffer` and `preRollSamples` retain the
+    /// exact un-chopped `monoSamples` (e.g. `layer2_linear`) for optimal ASR accuracy.
+    public mutating func processFrames(
+        monoSamples: [Float],
+        vadControlSamples: [Float]?,
+        sampleRate: Double
+    ) -> [VADAction] {
         guard !monoSamples.isEmpty, sampleRate.isFinite, sampleRate > 0 else { return [] }
 
+        let alignedControl: [Float]?
+        if let ctrl = vadControlSamples, ctrl.count == monoSamples.count {
+            alignedControl = ctrl
+        } else {
+            alignedControl = nil
+        }
+
         guard let subFrameSec = analysisFrameSeconds else {
-            let action = processSingleUnit(monoSamples: monoSamples, sampleRate: sampleRate)
+            let action = processSingleUnit(
+                monoSamples: monoSamples,
+                vadControlSamples: alignedControl,
+                sampleRate: sampleRate
+            )
             return action == .none ? [] : [action]
         }
 
         let subFrameCount = max(1, Int((sampleRate * subFrameSec).rounded()))
         pendingSubFrameSamples.append(contentsOf: monoSamples)
+        if let ctrl = alignedControl {
+            // Keep control buffer length aligned if switching into dual-path mid-stream.
+            if pendingSubFrameControlSamples.count < pendingSubFrameSamples.count - monoSamples.count {
+                pendingSubFrameControlSamples.append(
+                    contentsOf: [Float](
+                        repeating: 0.0,
+                        count: (pendingSubFrameSamples.count - monoSamples.count) - pendingSubFrameControlSamples.count
+                    )
+                )
+            }
+            pendingSubFrameControlSamples.append(contentsOf: ctrl)
+        } else if !pendingSubFrameControlSamples.isEmpty {
+            pendingSubFrameControlSamples.append(contentsOf: monoSamples)
+        }
+
         var actions: [VADAction] = []
         var offset = 0
         while offset + subFrameCount <= pendingSubFrameSamples.count {
             let slice = Array(pendingSubFrameSamples[offset..<(offset + subFrameCount)])
+            let ctrlSlice: [Float]?
+            if offset + subFrameCount <= pendingSubFrameControlSamples.count {
+                ctrlSlice = Array(pendingSubFrameControlSamples[offset..<(offset + subFrameCount)])
+            } else {
+                ctrlSlice = nil
+            }
             offset += subFrameCount
-            let action = processSingleUnit(monoSamples: slice, sampleRate: sampleRate)
+            let action = processSingleUnit(
+                monoSamples: slice,
+                vadControlSamples: ctrlSlice,
+                sampleRate: sampleRate
+            )
             if action != .none {
                 actions.append(action)
             }
         }
         if offset > 0 {
             pendingSubFrameSamples.removeFirst(offset)
+            if pendingSubFrameControlSamples.count >= offset {
+                pendingSubFrameControlSamples.removeFirst(offset)
+            } else {
+                pendingSubFrameControlSamples.removeAll(keepingCapacity: true)
+            }
         }
         return actions
     }
@@ -277,7 +330,7 @@ public struct HysteresisVAD: Sendable {
     public mutating func processFrame(monoSamples: [Float], sampleRate: Double) -> VADAction {
         guard !monoSamples.isEmpty, sampleRate.isFinite, sampleRate > 0 else { return .none }
         guard analysisFrameSeconds != nil else {
-            return processSingleUnit(monoSamples: monoSamples, sampleRate: sampleRate)
+            return processSingleUnit(monoSamples: monoSamples, vadControlSamples: nil, sampleRate: sampleRate)
         }
 
         let actions = processFrames(monoSamples: monoSamples, sampleRate: sampleRate)
@@ -296,7 +349,11 @@ public struct HysteresisVAD: Sendable {
         return .none
     }
 
-    private mutating func processSingleUnit(monoSamples: [Float], sampleRate: Double) -> VADAction {
+    private mutating func processSingleUnit(
+        monoSamples: [Float],
+        vadControlSamples: [Float]?,
+        sampleRate: Double
+    ) -> VADAction {
         let frameDuration = Double(monoSamples.count) / sampleRate
         let rms = Self.computeRMS(monoSamples)
         let useTimePreRoll = (preRollSeconds != nil)
@@ -305,7 +362,8 @@ public struct HysteresisVAD: Sendable {
         let maxOnsetCarrySamples = onsetDurationSeconds.map { max(0, Int(($0 * sampleRate).rounded())) } ?? 0
 
         if let scorer = neuralScorer {
-            let chunk16k = SileroCoreMLSpeechScorer.resampleTo16kHz(monoSamples, from: sampleRate)
+            let vadSource = vadControlSamples ?? monoSamples
+            let chunk16k = SileroCoreMLSpeechScorer.resampleTo16kHz(vadSource, from: sampleRate)
             let prob = scorer.predictSpeechProbability(chunk16k: chunk16k)
             lastSpeechProbability = prob
 
@@ -657,6 +715,7 @@ public struct HysteresisVAD: Sendable {
         if isSpeaking && !pendingSubFrameSamples.isEmpty {
             speechBuffer.append(contentsOf: pendingSubFrameSamples)
             pendingSubFrameSamples.removeAll(keepingCapacity: false)
+            pendingSubFrameControlSamples.removeAll(keepingCapacity: false)
         }
         guard !speechBuffer.isEmpty else {
             reset()
@@ -710,6 +769,7 @@ public struct HysteresisVAD: Sendable {
         preRollFrames.removeAll(keepingCapacity: false)
         preRollSamples.removeAll(keepingCapacity: false)
         pendingSubFrameSamples.removeAll(keepingCapacity: false)
+        pendingSubFrameControlSamples.removeAll(keepingCapacity: false)
         speechBuffer.removeAll(keepingCapacity: false)
         lastCompletionReason = .none
         lastUtteranceHangoverMs = 0.0

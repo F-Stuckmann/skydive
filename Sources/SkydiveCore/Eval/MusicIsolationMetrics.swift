@@ -238,6 +238,56 @@ public struct DualPathVADGateResult: Sendable, Equatable {
 /// speech regions (with pre-roll & hangover + 10 ms fades) from the gentler `sttSignal16k`
 /// stream (raw mic or pure linear AEC3 subtraction) to preserve ASR accuracy during double-talk.
 public enum DualPathVADGate {
+    /// Utterance-level speech gate: runs Silero VAD with onset/release hysteresis on the
+    /// nonlinear-suppressed AEC3 control signal (`vadSignal16k`) without masking or chopping
+    /// any samples of the STT audio stream (`layer2_linear`).
+    public static func hasSustainedSpeech(
+        vadSignal16k: [Float],
+        scorer: any SpeechProbabilityScorer,
+        onsetThreshold: Float = 0.50,
+        releaseThreshold: Float = 0.35,
+        minConsecutiveOnsetFrames: Int = 2,
+        minTotalSpeechFrames: Int = 3
+    ) -> Bool {
+        let chunk = scorer.chunkSampleCount
+        guard chunk > 0, vadSignal16k.count >= chunk else { return false }
+        let frameCount = vadSignal16k.count / chunk
+        scorer.resetState()
+
+        var inSpeech = false
+        var consecutiveOnset = 0
+        var activeCount = 0
+        let requiredTotal = max(1, minTotalSpeechFrames)
+        let requiredOnset = max(1, minConsecutiveOnsetFrames)
+
+        for f in 0..<frameCount {
+            let start = f * chunk
+            let slice = Array(vadSignal16k[start..<(start + chunk)])
+            let prob = scorer.predictSpeechProbability(chunk16k: slice)
+            if inSpeech {
+                if prob >= releaseThreshold {
+                    activeCount += 1
+                    if activeCount >= requiredTotal { return true }
+                } else {
+                    inSpeech = false
+                    consecutiveOnset = 0
+                }
+            } else {
+                if prob >= onsetThreshold {
+                    consecutiveOnset += 1
+                    if consecutiveOnset >= requiredOnset {
+                        inSpeech = true
+                        activeCount += consecutiveOnset
+                        if activeCount >= requiredTotal { return true }
+                    }
+                } else {
+                    consecutiveOnset = 0
+                }
+            }
+        }
+        return activeCount >= requiredTotal
+    }
+
     public static func apply(
         vadSignal16k: [Float],
         sttSignal16k: [Float],

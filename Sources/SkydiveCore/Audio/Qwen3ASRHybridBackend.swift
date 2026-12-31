@@ -829,7 +829,8 @@ private final class Qwen3AudioFrameSink: @unchecked Sendable {
     private let lock = NSLock()
     private let captureBuffer: LosslessAudioCaptureRingBuffer
     private var epoch: UInt64 = 0
-    private var continuation: AsyncStream<(epoch: UInt64, samples: [Float])>.Continuation?
+    private var pendingVADControl: [Float]?
+    private var continuation: AsyncStream<(epoch: UInt64, samples: [Float], vadControl: [Float]?)>.Continuation?
 
     init(captureBuffer: LosslessAudioCaptureRingBuffer) {
         self.captureBuffer = captureBuffer
@@ -837,13 +838,14 @@ private final class Qwen3AudioFrameSink: @unchecked Sendable {
 
     func replace(
         epoch newEpoch: UInt64,
-        continuation newContinuation: AsyncStream<(epoch: UInt64, samples: [Float])>.Continuation?,
+        continuation newContinuation: AsyncStream<(epoch: UInt64, samples: [Float], vadControl: [Float]?)>.Continuation?,
         resetCaptureBuffer: Bool
     ) {
         lock.lock()
         let old = continuation
         epoch = newEpoch
         continuation = newContinuation
+        pendingVADControl = nil
         if resetCaptureBuffer {
             captureBuffer.reset()
         }
@@ -851,17 +853,26 @@ private final class Qwen3AudioFrameSink: @unchecked Sendable {
         old?.finish()
     }
 
+    func setPendingVADControl(_ samples: [Float]) {
+        lock.lock()
+        pendingVADControl = samples
+        lock.unlock()
+    }
+
     func appendAndYield(buffer: AVAudioPCMBuffer) {
         let samples = HysteresisVAD.extractMonoFloatSamples(from: buffer)
         lock.lock()
         let activeEpoch = epoch
         let activeCont = continuation
+        let ctrl = pendingVADControl
+        pendingVADControl = nil
         if activeCont != nil {
             captureBuffer.append(buffer: buffer)
         }
         lock.unlock()
         if let activeCont, !samples.isEmpty {
-            activeCont.yield((epoch: activeEpoch, samples: samples))
+            let alignedCtrl = (ctrl?.count == samples.count) ? ctrl : nil
+            activeCont.yield((epoch: activeEpoch, samples: samples, vadControl: alignedCtrl))
         }
     }
 }
@@ -897,6 +908,7 @@ public actor Qwen3ASRHybridBackend: OfflineCapableSpeechInputBackend {
     private var sessionEpoch: UInt64 = 0
     private var vad = HysteresisVAD.makeLiveDictationVAD(maxUtteranceSeconds: 18.0)
     private var manualRecorder = ManualUtteranceRecorder(silencePeakFloor: 0.0015, maxDurationSeconds: 60.0)
+    private var manualVADControlSamples: [Float] = []
     private var lastSpeechActive = false
 
     private var loadedModels: Qwen3ASRLoadedModels?
@@ -1046,6 +1058,7 @@ public actor Qwen3ASRHybridBackend: OfflineCapableSpeechInputBackend {
         let newEpoch = sessionEpoch
         vad.reset()
         manualRecorder.reset()
+        manualVADControlSamples.removeAll(keepingCapacity: true)
         if lastSpeechActive {
             lastSpeechActive = false
             activeEventHandler?(.vadSpeechDetected(false))
@@ -1074,13 +1087,14 @@ public actor Qwen3ASRHybridBackend: OfflineCapableSpeechInputBackend {
             }
         }
 
-        let (frameStream, frameContinuation) = AsyncStream<(epoch: UInt64, samples: [Float])>.makeStream()
+        let (frameStream, frameContinuation) = AsyncStream<(epoch: UInt64, samples: [Float], vadControl: [Float]?)>.makeStream()
         // Atomically swap frame sink & clear ring buffer while keeping CoreAudio capture hot (0 ms hiccup).
         frameSink.replace(epoch: newEpoch, continuation: frameContinuation, resetCaptureBuffer: true)
         self.audioConsumerTask = Task { [weak self] in
             for await item in frameStream {
                 await self?.processCapturedAudioFrame(
                     item.samples,
+                    vadControl: item.vadControl,
                     sampleRate: VoiceProcessingAudioCapture.targetSampleRate,
                     epoch: item.epoch
                 )
@@ -1263,6 +1277,8 @@ public actor Qwen3ASRHybridBackend: OfflineCapableSpeechInputBackend {
         activeEventHandler = onEvent
         vad.reset()
         manualRecorder.reset()
+        manualVADControlSamples.removeAll(keepingCapacity: true)
+        manualVADControlSamples.removeAll(keepingCapacity: true)
         lastSpeechActive = false
         utterancePerfQueue.removeAll()
 
@@ -1280,12 +1296,13 @@ public actor Qwen3ASRHybridBackend: OfflineCapableSpeechInputBackend {
         }
 
         // Strictly-FIFO AsyncStream for VAD/manual capture (zero unordered Task scheduling!)
-        let (frameStream, frameContinuation) = AsyncStream<(epoch: UInt64, samples: [Float])>.makeStream()
+        let (frameStream, frameContinuation) = AsyncStream<(epoch: UInt64, samples: [Float], vadControl: [Float]?)>.makeStream()
         frameSink.replace(epoch: activeEpoch, continuation: frameContinuation, resetCaptureBuffer: true)
         self.audioConsumerTask = Task { [weak self] in
             for await item in frameStream {
                 await self?.processCapturedAudioFrame(
                     item.samples,
+                    vadControl: item.vadControl,
                     sampleRate: VoiceProcessingAudioCapture.targetSampleRate,
                     epoch: item.epoch
                 )
@@ -1305,6 +1322,9 @@ public actor Qwen3ASRHybridBackend: OfflineCapableSpeechInputBackend {
                 },
                 onSystemOutputSamples: { samples, hostNs in
                     ring.appendSystemOutputFloats(samples, hostTimeNs: hostNs)
+                },
+                onVADControlSamples: { ctrl in
+                    sink.setPendingVADControl(ctrl)
                 },
                 onCaptureError: { [weak self] message in
                     Task { [weak self] in
@@ -1376,7 +1396,16 @@ public actor Qwen3ASRHybridBackend: OfflineCapableSpeechInputBackend {
         var flushedSamples: [Float]?
 
         if activeCaptureMode == .manualToggle {
-            flushedSamples = manualRecorder.flush()
+            let flushed = manualRecorder.flush()
+            if flushed != nil, !manualVADControlSamples.isEmpty, let scorer = vad.neuralScorer,
+               !DualPathVADGate.hasSustainedSpeech(vadSignal16k: manualVADControlSamples, scorer: scorer)
+            {
+                SkydiveRuntimeLogger.shared.info("stt.qwen3", "dual-path utterance gate suppressed speaker-only segment")
+                flushedSamples = nil
+            } else {
+                flushedSamples = flushed
+            }
+            manualVADControlSamples.removeAll(keepingCapacity: true)
         } else {
             flushedSamples = vad.flush()
             // If the user stopped dictation after speaking briefly or quietly before VAD onset triggered,
@@ -1536,11 +1565,18 @@ public actor Qwen3ASRHybridBackend: OfflineCapableSpeechInputBackend {
         }
     }
 
-    private func processCapturedAudioFrame(_ samples: [Float], sampleRate: Double, epoch: UInt64) async {
+    private func processCapturedAudioFrame(_ samples: [Float], vadControl: [Float]? = nil, sampleRate: Double, epoch: UInt64) async {
         guard epoch == sessionEpoch, let handler = activeEventHandler else { return }
         if activeCaptureMode == .manualToggle {
             manualRecorder.append(monoSamples: samples, sampleRate: sampleRate)
-            let speaking = HysteresisVAD.computeRMS(samples) >= 0.004
+            if let vadControl {
+                manualVADControlSamples.append(contentsOf: vadControl)
+                let maxControl = Int(sampleRate * 60.0)
+                if manualVADControlSamples.count > maxControl {
+                    manualVADControlSamples.removeFirst(manualVADControlSamples.count - maxControl)
+                }
+            }
+            let speaking = HysteresisVAD.computeRMS(vadControl ?? samples) >= 0.004
             if speaking != lastSpeechActive {
                 lastSpeechActive = speaking
                 handler(.vadSpeechDetected(speaking))
@@ -1548,7 +1584,7 @@ public actor Qwen3ASRHybridBackend: OfflineCapableSpeechInputBackend {
             return
         }
 
-        let actions = vad.processFrames(monoSamples: samples, sampleRate: sampleRate)
+        let actions = vad.processFrames(monoSamples: samples, vadControlSamples: vadControl, sampleRate: sampleRate)
         for action in actions {
             switch action {
             case .none, .speechContinuing:

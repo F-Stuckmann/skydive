@@ -1009,6 +1009,7 @@ public actor Cohere2NanoANEBackend: OfflineCapableSpeechInputBackend {
     private var sessionEpoch: UInt64 = 0
     private var vad = HysteresisVAD.makeLiveDictationVAD(maxUtteranceSeconds: 30.0)
     private var manualRecorder = ManualUtteranceRecorder(silencePeakFloor: 0.0015, maxDurationSeconds: 60.0)
+    private var manualVADControlSamples: [Float] = []
     private var lastSpeechActive = false
 
     private var activeContextPrompt: String?
@@ -1159,6 +1160,7 @@ public actor Cohere2NanoANEBackend: OfflineCapableSpeechInputBackend {
         utterancePerfQueue.removeAll()
         vad.resetUtterancePreservingNoiseFloor()
         manualRecorder.reset()
+        manualVADControlSamples.removeAll(keepingCapacity: true)
         if lastSpeechActive {
             lastSpeechActive = false
             activeEventHandler?(.vadSpeechDetected(false))
@@ -1176,13 +1178,13 @@ public actor Cohere2NanoANEBackend: OfflineCapableSpeechInputBackend {
             frameSink.replace(epoch: newEpoch, continuation: nil, resetCaptureBuffer: true)
             return
         }
-        let (audioStream, audioCont) = AsyncStream.makeStream(of: (epoch: UInt64, samples: [Float]).self)
+        let (audioStream, audioCont) = AsyncStream.makeStream(of: (epoch: UInt64, samples: [Float], vadControl: [Float]?).self)
         frameSink.replace(epoch: newEpoch, continuation: audioCont, resetCaptureBuffer: true)
         startTranscriptionWorker(expectedEpoch: newEpoch)
         audioConsumerTask = Task { [weak self] in
             for await item in audioStream {
                 guard let self else { break }
-                await self.ingestAudioSamples(item.samples, epoch: item.epoch, onEvent: handler)
+                await self.ingestAudioSamples(item.samples, vadControl: item.vadControl, epoch: item.epoch, onEvent: handler)
             }
         }
     }
@@ -1265,18 +1267,19 @@ public actor Cohere2NanoANEBackend: OfflineCapableSpeechInputBackend {
         activeEventHandler = onEvent
         vad.reset()
         manualRecorder.reset()
+        manualVADControlSamples.removeAll(keepingCapacity: true)
         lastSpeechActive = false
         utterancePerfQueue.removeAll()
         ensureWarmUpTask()
 
-        let (audioStream, audioCont) = AsyncStream.makeStream(of: (epoch: UInt64, samples: [Float]).self)
+        let (audioStream, audioCont) = AsyncStream.makeStream(of: (epoch: UInt64, samples: [Float], vadControl: [Float]?).self)
         frameSink.replace(epoch: startEpoch, continuation: audioCont, resetCaptureBuffer: true)
         startTranscriptionWorker(expectedEpoch: startEpoch)
 
         audioConsumerTask = Task { [weak self] in
             for await item in audioStream {
                 guard let self else { break }
-                await self.ingestAudioSamples(item.samples, epoch: item.epoch, onEvent: onEvent)
+                await self.ingestAudioSamples(item.samples, vadControl: item.vadControl, epoch: item.epoch, onEvent: onEvent)
             }
         }
 
@@ -1293,6 +1296,9 @@ public actor Cohere2NanoANEBackend: OfflineCapableSpeechInputBackend {
                 },
                 onSystemOutputSamples: { samples, hostNs in
                     ring.appendSystemOutputFloats(samples, hostTimeNs: hostNs)
+                },
+                onVADControlSamples: { ctrl in
+                    sink.setPendingVADControl(ctrl)
                 },
                 onCaptureError: { errMsg in onEvent(.error(errMsg)) }
             ) { buffer in
@@ -1337,6 +1343,7 @@ public actor Cohere2NanoANEBackend: OfflineCapableSpeechInputBackend {
             transcriptionWorkerTask = nil
             vad.reset()
             manualRecorder.reset()
+            manualVADControlSamples.removeAll(keepingCapacity: true)
             lastSpeechActive = false
             activeEventHandler = nil
             return
@@ -1348,7 +1355,21 @@ public actor Cohere2NanoANEBackend: OfflineCapableSpeechInputBackend {
         }
 
         if let handler = activeEventHandler {
-            let finalSamples: [Float]? = (activeCaptureMode == .manualToggle) ? manualRecorder.flush() : vad.flush()
+            let finalSamples: [Float]?
+            if activeCaptureMode == .manualToggle {
+                let flushed = manualRecorder.flush()
+                if flushed != nil, !manualVADControlSamples.isEmpty, let scorer = vad.neuralScorer,
+                   !DualPathVADGate.hasSustainedSpeech(vadSignal16k: manualVADControlSamples, scorer: scorer)
+                {
+                    SkydiveRuntimeLogger.shared.info("stt.cohere2", "dual-path utterance gate suppressed speaker-only segment")
+                    finalSamples = nil
+                } else {
+                    finalSamples = flushed
+                }
+                manualVADControlSamples.removeAll(keepingCapacity: true)
+            } else {
+                finalSamples = vad.flush()
+            }
             if let utterance = finalSamples, !utterance.isEmpty {
                 let vadStats = vad.consumeNeuralVADTimingStats()
                 transcriptionContinuation?.yield(PendingCohereUtterance(
@@ -1404,6 +1425,7 @@ public actor Cohere2NanoANEBackend: OfflineCapableSpeechInputBackend {
 
     private func ingestAudioSamples(
         _ samples: [Float],
+        vadControl: [Float]? = nil,
         epoch: UInt64,
         onEvent: @escaping @Sendable (SpeechInputEvent) -> Void
     ) {
@@ -1413,13 +1435,20 @@ public actor Cohere2NanoANEBackend: OfflineCapableSpeechInputBackend {
         switch activeCaptureMode {
         case .manualToggle:
             manualRecorder.append(monoSamples: samples, sampleRate: sampleRate)
-            let isTalking = HysteresisVAD.computeRMS(samples) >= 0.004
+            if let vadControl {
+                manualVADControlSamples.append(contentsOf: vadControl)
+                let maxControl = Int(sampleRate * 60.0)
+                if manualVADControlSamples.count > maxControl {
+                    manualVADControlSamples.removeFirst(manualVADControlSamples.count - maxControl)
+                }
+            }
+            let isTalking = HysteresisVAD.computeRMS(vadControl ?? samples) >= 0.004
             if isTalking != lastSpeechActive {
                 lastSpeechActive = isTalking
                 onEvent(.vadSpeechDetected(isTalking))
             }
         case .continuousVAD:
-            let actions = vad.processFrames(monoSamples: samples, sampleRate: sampleRate)
+            let actions = vad.processFrames(monoSamples: samples, vadControlSamples: vadControl, sampleRate: sampleRate)
             var didComplete = false
             for action in actions {
                 switch action {

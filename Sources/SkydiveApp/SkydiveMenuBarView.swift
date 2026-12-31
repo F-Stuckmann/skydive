@@ -689,7 +689,38 @@ public struct SkydiveMenuBarView: View {
     }
 
     private var systemAudioFlaggingControl: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        let aecEnabled = viewModel.state.musicEchoCancellationEnabled
+        let aecAvailable = viewModel.state.musicEchoCancellationAvailable
+        let badgeText = !aecAvailable ? "Unavailable" : (aecEnabled ? "Active" : "Off")
+        let badgeColor: Color = !aecAvailable ? .orange : (aecEnabled ? .green : .secondary)
+
+        return VStack(alignment: .leading, spacing: 4) {
+            Toggle(
+                isOn: Binding(
+                    get: { viewModel.state.musicEchoCancellationEnabled },
+                    set: { enabled in
+                        viewModel.orchestrator.setMusicEchoCancellationEnabled(enabled)
+                    }
+                )
+            ) {
+                HStack(spacing: 5) {
+                    Text("Music Echo Cancellation (AEC3)")
+                        .font(.system(size: 10.5))
+                    Text(badgeText)
+                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(badgeColor.opacity(0.16), in: Capsule())
+                        .foregroundStyle(badgeColor)
+                }
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+
+            Text("Cancels Mac speaker music via linear AEC3 + utterance VAD gate. Auto-bypassed on Bluetooth.")
+                .font(.system(size: 9.5))
+                .foregroundStyle(.tertiary)
+
             Toggle(
                 isOn: Binding(
                     get: { viewModel.state.captureSystemAudioForFlagging },

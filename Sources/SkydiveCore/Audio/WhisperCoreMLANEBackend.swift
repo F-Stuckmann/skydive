@@ -4211,7 +4211,8 @@ internal final class WhisperAudioFrameSink: @unchecked Sendable {
     private let lock = NSLock()
     private let captureBuffer: LosslessAudioCaptureRingBuffer
     private var epoch: UInt64 = 0
-    private var continuation: AsyncStream<(epoch: UInt64, samples: [Float])>.Continuation?
+    private var pendingVADControl: [Float]?
+    private var continuation: AsyncStream<(epoch: UInt64, samples: [Float], vadControl: [Float]?)>.Continuation?
 
     init(captureBuffer: LosslessAudioCaptureRingBuffer) {
         self.captureBuffer = captureBuffer
@@ -4219,13 +4220,14 @@ internal final class WhisperAudioFrameSink: @unchecked Sendable {
 
     func replace(
         epoch newEpoch: UInt64,
-        continuation newContinuation: AsyncStream<(epoch: UInt64, samples: [Float])>.Continuation?,
+        continuation newContinuation: AsyncStream<(epoch: UInt64, samples: [Float], vadControl: [Float]?)>.Continuation?,
         resetCaptureBuffer: Bool
     ) {
         lock.lock()
         let old = continuation
         epoch = newEpoch
         continuation = newContinuation
+        pendingVADControl = nil
         if resetCaptureBuffer {
             captureBuffer.reset()
         }
@@ -4233,17 +4235,26 @@ internal final class WhisperAudioFrameSink: @unchecked Sendable {
         old?.finish()
     }
 
+    func setPendingVADControl(_ samples: [Float]) {
+        lock.lock()
+        pendingVADControl = samples
+        lock.unlock()
+    }
+
     func appendAndYield(buffer: AVAudioPCMBuffer) {
         let samples = HysteresisVAD.extractMonoFloatSamples(from: buffer)
         lock.lock()
         let activeEpoch = epoch
         let activeCont = continuation
+        let ctrl = pendingVADControl
+        pendingVADControl = nil
         if activeCont != nil {
             captureBuffer.append(buffer: buffer)
         }
         lock.unlock()
         if let activeCont, !samples.isEmpty {
-            activeCont.yield((epoch: activeEpoch, samples: samples))
+            let alignedCtrl = (ctrl?.count == samples.count) ? ctrl : nil
+            activeCont.yield((epoch: activeEpoch, samples: samples, vadControl: alignedCtrl))
         }
     }
 }
@@ -4271,6 +4282,7 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
     private var sessionEpoch: UInt64 = 0
     private var vad = HysteresisVAD.makeLiveDictationVAD(maxUtteranceSeconds: 28.0)
     private var manualRecorder = ManualUtteranceRecorder(silencePeakFloor: 0.0015, maxDurationSeconds: 60.0)
+    private var manualVADControlSamples: [Float] = []
     private var lastSpeechActive = false
     private var sessionIngestedSamples: Int = 0
     private var sessionPeakRMS: Float = 0
@@ -4432,6 +4444,7 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
         utterancePerfQueue.removeAll()
         vad.resetUtterancePreservingNoiseFloor()
         manualRecorder.reset()
+        manualVADControlSamples.removeAll(keepingCapacity: true)
         sessionIngestedSamples = 0
         sessionPeakRMS = 0
         sessionRejectedSegments = 0
@@ -4455,13 +4468,13 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
             return
         }
 
-        let (audioStream, audioCont) = AsyncStream.makeStream(of: (epoch: UInt64, samples: [Float]).self)
+        let (audioStream, audioCont) = AsyncStream.makeStream(of: (epoch: UInt64, samples: [Float], vadControl: [Float]?).self)
         frameSink.replace(epoch: newEpoch, continuation: audioCont, resetCaptureBuffer: true)
         startTranscriptionWorker(expectedEpoch: newEpoch)
         audioConsumerTask = Task { [weak self] in
             for await item in audioStream {
                 guard let self else { break }
-                await self.ingestAudioSamples(item.samples, epoch: item.epoch, onEvent: handler)
+                await self.ingestAudioSamples(item.samples, vadControl: item.vadControl, epoch: item.epoch, onEvent: handler)
             }
         }
     }
@@ -4669,6 +4682,7 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
         activeEventHandler = onEvent
         vad.reset()
         manualRecorder.reset()
+        manualVADControlSamples.removeAll(keepingCapacity: true)
         lastSpeechActive = false
         sessionIngestedSamples = 0
         sessionPeakRMS = 0
@@ -4678,14 +4692,14 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
         // Kick off CoreML ANE load off-actor without delaying mic start (~32 ms DirectHAL).
         ensureWarmUpTask()
 
-        let (audioStream, audioCont) = AsyncStream.makeStream(of: (epoch: UInt64, samples: [Float]).self)
+        let (audioStream, audioCont) = AsyncStream.makeStream(of: (epoch: UInt64, samples: [Float], vadControl: [Float]?).self)
         frameSink.replace(epoch: startEpoch, continuation: audioCont, resetCaptureBuffer: true)
         startTranscriptionWorker(expectedEpoch: startEpoch)
 
         audioConsumerTask = Task { [weak self] in
             for await item in audioStream {
                 guard let self else { break }
-                await self.ingestAudioSamples(item.samples, epoch: item.epoch, onEvent: onEvent)
+                await self.ingestAudioSamples(item.samples, vadControl: item.vadControl, epoch: item.epoch, onEvent: onEvent)
             }
         }
 
@@ -4702,6 +4716,9 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
                 },
                 onSystemOutputSamples: { samples, hostNs in
                     ring.appendSystemOutputFloats(samples, hostTimeNs: hostNs)
+                },
+                onVADControlSamples: { ctrl in
+                    sink.setPendingVADControl(ctrl)
                 },
                 onCaptureError: { errMsg in
                     onEvent(.error(errMsg))
@@ -4765,6 +4782,7 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
             transcriptionWorkerTask = nil
             vad.reset()
             manualRecorder.reset()
+            manualVADControlSamples.removeAll(keepingCapacity: true)
             lastSpeechActive = false
             sessionIngestedSamples = 0
             sessionPeakRMS = 0
@@ -4783,7 +4801,16 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
             let finalSamples: [Float]?
             switch activeCaptureMode {
             case .manualToggle:
-                finalSamples = manualRecorder.flush()
+                let flushed = manualRecorder.flush()
+                if flushed != nil, !manualVADControlSamples.isEmpty, let scorer = vad.neuralScorer,
+                   !DualPathVADGate.hasSustainedSpeech(vadSignal16k: manualVADControlSamples, scorer: scorer)
+                {
+                    SkydiveRuntimeLogger.shared.info("stt.whisper", "dual-path utterance gate suppressed speaker-only segment")
+                    finalSamples = nil
+                } else {
+                    finalSamples = flushed
+                }
+                manualVADControlSamples.removeAll(keepingCapacity: true)
             case .continuousVAD:
                 finalSamples = vad.flush()
             }
@@ -4852,6 +4879,7 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
 
     private func ingestAudioSamples(
         _ samples: [Float],
+        vadControl: [Float]? = nil,
         epoch: UInt64,
         onEvent: @escaping @Sendable (SpeechInputEvent) -> Void
     ) {
@@ -4866,14 +4894,21 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
         switch activeCaptureMode {
         case .manualToggle:
             manualRecorder.append(monoSamples: samples, sampleRate: sampleRate)
-            let isTalking = HysteresisVAD.computeRMS(samples) >= 0.004
+            if let vadControl {
+                manualVADControlSamples.append(contentsOf: vadControl)
+                let maxControl = Int(sampleRate * 60.0)
+                if manualVADControlSamples.count > maxControl {
+                    manualVADControlSamples.removeFirst(manualVADControlSamples.count - maxControl)
+                }
+            }
+            let isTalking = HysteresisVAD.computeRMS(vadControl ?? samples) >= 0.004
             if isTalking != lastSpeechActive {
                 lastSpeechActive = isTalking
                 onEvent(.vadSpeechDetected(isTalking))
             }
 
         case .continuousVAD:
-            let actions = vad.processFrames(monoSamples: samples, sampleRate: sampleRate)
+            let actions = vad.processFrames(monoSamples: samples, vadControlSamples: vadControl, sampleRate: sampleRate)
             var didComplete = false
             for action in actions {
                 switch action {

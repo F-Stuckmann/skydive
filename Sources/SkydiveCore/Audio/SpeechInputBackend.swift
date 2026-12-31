@@ -485,11 +485,14 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
     private let router: AudioInputRouter
     private let canPreinitializeHardwareMic: @Sendable () -> Bool
     private let systemAudioTapFactory: @Sendable () -> any SystemAudioCapturing
+    private let dualPathAEC: DualPathEchoCanceller
     private let systemTapQueue = DispatchQueue(label: "com.skydive.audio.system-tap-ctl", qos: .utility)
     private var activeSystemAudioTap: (any SystemAudioCapturing)?
     private var activeCaptureSystemAudio: Bool = false
+    private var activeMusicAECEnabled: Bool = false
     private var activeOnRawMicSamples: (@Sendable ([Float], Double, UInt64) -> Void)?
     private var activeOnSystemOutputSamples: (@Sendable ([Float], UInt64) -> Void)?
+    private var activeOnVADControlSamples: (@Sendable ([Float]) -> Void)?
     private var lastOutputDeviceName: String?
     private var lastOutputTransport: String?
     private var engine: AVAudioEngine?
@@ -518,11 +521,13 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
         canPreinitializeHardwareMic: @escaping @Sendable () -> Bool = {
             AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
         },
-        systemAudioTapFactory: @escaping @Sendable () -> any SystemAudioCapturing = { CoreAudioSystemAudioTap() }
+        systemAudioTapFactory: @escaping @Sendable () -> any SystemAudioCapturing = { CoreAudioSystemAudioTap() },
+        aecKernelFactory: @escaping @Sendable () -> any DualPathAECKernel = { SonoraAEC3DynamicKernel() }
     ) {
         self.router = router
         self.canPreinitializeHardwareMic = canPreinitializeHardwareMic
         self.systemAudioTapFactory = systemAudioTapFactory
+        self.dualPathAEC = DualPathEchoCanceller(kernel: aecKernelFactory())
     }
 
     deinit {
@@ -582,8 +587,9 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
         let outName = lastOutputDeviceName
         let outTransport = lastOutputTransport
         lock.unlock()
+        let mode = dualPathAEC.didApplyAECInCurrentSession ? "dual_path_aec3_linear" : "raw"
         return CapturedAudioDiagnostics(
-            audioProcessingMode: "raw",
+            audioProcessingMode: mode,
             outputDeviceName: outName,
             outputTransport: outTransport,
             systemOutputPeakDBFS: nil,
@@ -757,8 +763,10 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
         outputFormat: AVAudioFormat = VoiceProcessingAudioCapture.targetFormat,
         requireEchoCancellation: Bool = false,
         captureSystemAudioForFlagging: Bool = SystemAudioFlaggingPreference.isEnabled(),
+        musicEchoCancellationEnabled: Bool = MusicEchoCancellationPreference.isEnabled(),
         onRawMicSamples: (@Sendable ([Float], Double, UInt64) -> Void)? = nil,
         onSystemOutputSamples: (@Sendable ([Float], UInt64) -> Void)? = nil,
+        onVADControlSamples: (@Sendable ([Float]) -> Void)? = nil,
         onCaptureError: (@Sendable (String) -> Void)? = nil,
         onBuffer: @escaping @Sendable (AVAudioPCMBuffer) -> Void
     ) throws {
@@ -787,29 +795,72 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
         activeOutputFormat = outputFormat
         standbyOutputFormat = outputFormat
         activeCaptureSystemAudio = captureSystemAudioForFlagging
+        activeMusicAECEnabled = musicEchoCancellationEnabled
         activeOnRawMicSamples = onRawMicSamples
         activeOnSystemOutputSamples = onSystemOutputSamples
+        activeOnVADControlSamples = onVADControlSamples
         activeOnCaptureError = onCaptureError
         _lastStartUsedStandby = false
-
-        let wrappedOnBuffer: @Sendable (AVAudioPCMBuffer) -> Void
-        if let rawSink = onRawMicSamples {
-            wrappedOnBuffer = { buffer in
-                let rawSamples = HysteresisVAD.extractMonoFloatSamples(from: buffer)
-                if !rawSamples.isEmpty {
-                    rawSink(rawSamples, buffer.format.sampleRate, AudioHostClock.nowNanoseconds())
-                }
-                onBuffer(buffer)
-            }
-        } else {
-            wrappedOnBuffer = onBuffer
-        }
-        activeOnBuffer = wrappedOnBuffer
 
         let decision = router.resolveFastRoutingDecision()
         let outDev = router.cachedDefaultOutputDevice()
         lastOutputDeviceName = outDev?.name
         lastOutputTransport = outDev?.transport.rawValue
+
+        let effectiveTransport = outDev?.transport ?? decision.bypassedHeadset?.transport
+        dualPathAEC.configureSession(
+            enabled: musicEchoCancellationEnabled,
+            outputTransport: effectiveTransport
+        )
+        let aec = dualPathAEC
+        let is16kTarget = abs(outputFormat.sampleRate - Self.targetSampleRate) < 1.0 && outputFormat.channelCount == 1
+        let shouldRunAEC = musicEchoCancellationEnabled
+            && !(effectiveTransport?.isBluetooth ?? false)
+            && aec.isKernelAvailable
+            && is16kTarget
+
+        let wrappedOnBuffer: @Sendable (AVAudioPCMBuffer) -> Void
+        if shouldRunAEC || onRawMicSamples != nil {
+            let fmt = outputFormat
+            wrappedOnBuffer = { buffer in
+                let rawSamples = HysteresisVAD.extractMonoFloatSamples(from: buffer)
+                guard !rawSamples.isEmpty else { return }
+                let hostNs = AudioHostClock.nowNanoseconds()
+                onRawMicSamples?(rawSamples, buffer.format.sampleRate, hostNs)
+
+                guard shouldRunAEC else {
+                    onBuffer(buffer)
+                    return
+                }
+                let processed = aec.processMicSamples(rawSamples)
+                guard !processed.sttSamples.isEmpty else { return }
+                if !processed.aecApplied {
+                    onBuffer(buffer)
+                    return
+                }
+                guard let outBuf = AVAudioPCMBuffer(
+                    pcmFormat: fmt,
+                    frameCapacity: AVAudioFrameCount(processed.sttSamples.count)
+                ),
+                      let dst = outBuf.floatChannelData?[0]
+                else {
+                    return
+                }
+                outBuf.frameLength = AVAudioFrameCount(processed.sttSamples.count)
+                processed.sttSamples.withUnsafeBufferPointer { src in
+                    if let base = src.baseAddress {
+                        dst.update(from: base, count: processed.sttSamples.count)
+                    }
+                }
+                if let vadCtrl = processed.vadControlSamples {
+                    onVADControlSamples?(vadCtrl)
+                }
+                onBuffer(outBuf)
+            }
+        } else {
+            wrappedOnBuffer = onBuffer
+        }
+        activeOnBuffer = wrappedOnBuffer
         do {
             try startBuffersInternalLocked(
                 outputFormat: outputFormat,
@@ -870,8 +921,14 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
             }
         }
 
-        if captureSystemAudioForFlagging, let sysSink = onSystemOutputSamples {
-            tapToStart = (generation: generation, callback: sysSink)
+        let needSystemTap = (captureSystemAudioForFlagging && onSystemOutputSamples != nil) || shouldRunAEC
+        if needSystemTap {
+            let sysSink = onSystemOutputSamples
+            let tapAEC = shouldRunAEC ? aec : nil
+            tapToStart = (generation: generation, callback: { samples, hostNs in
+                tapAEC?.pushRenderSamples(samples)
+                sysSink?(samples, hostNs)
+            })
         }
 
         let startMs = max(0.0, (CFAbsoluteTimeGetCurrent() - tStart0) * 1000.0)
@@ -1298,6 +1355,7 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
         lock.unlock()
 
         tapToStop?.stop()
+        dualPathAEC.reset()
     }
 
     private func stopLocked() {
@@ -1310,10 +1368,12 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
         isCaptureExpectedActive = false
         activeRequireEchoCancellation = false
         activeCaptureSystemAudio = false
+        activeMusicAECEnabled = false
         activeOutputFormat = nil
         activeOnBuffer = nil
         activeOnRawMicSamples = nil
         activeOnSystemOutputSamples = nil
+        activeOnVADControlSamples = nil
         activeOnCaptureError = nil
         let tap = activeSystemAudioTap
         activeSystemAudioTap = nil

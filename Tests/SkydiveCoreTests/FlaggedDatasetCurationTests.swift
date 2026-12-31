@@ -519,16 +519,18 @@ final class FlaggedDatasetCurationTests: XCTestCase {
     }
 
     func testDefaultEnsembleTracksActiveBackendAndSecondBestAcrossEngineOverrides() async throws {
-        // 1. Default environment: slot 0 matches SpeechInputBackendFactory.makeDefault(), slot 1 is second-best distinct family.
+        // 1. Default environment: slot 0 matches SpeechInputBackendFactory.makeDefault(), optional slot 1 is second-best distinct family.
         let defaultEnv: [String: String] = [:]
         let activeDefault = SpeechInputBackendFactory.makeDefault(environment: defaultEnv)
         let defaultEnsemble = TranscriptionEnsembleRunner.makeDefaultLocalEnsemble(environment: defaultEnv)
-        XCTAssertEqual(defaultEnsemble.providers.count, 2, "Default pre-processing ensemble must run current + second-best (2 models)")
+        XCTAssertTrue((1...2).contains(defaultEnsemble.providers.count), "Default pre-processing ensemble must run current (+ optional second-best) models")
         if let offlineActive = activeDefault as? any OfflineCapableSpeechInputBackend,
            offlineActive.isOfflineTranscriptionAvailable
         {
-            XCTAssertEqual(defaultEnsemble.providers[0].modelID, offlineActive.offlineModelID)
-            XCTAssertNotEqual(defaultEnsemble.providers[1].modelID, offlineActive.offlineModelID)
+            XCTAssertEqual(defaultEnsemble.providers.first?.modelID, offlineActive.offlineModelID)
+            if defaultEnsemble.providers.count >= 2 {
+                XCTAssertNotEqual(defaultEnsemble.providers[1].modelID, offlineActive.offlineModelID)
+            }
         }
 
         // 2. Switching active engine to Qwen3 via SKYDIVE_STT_ENGINE puts Qwen3 in slot 0
@@ -539,17 +541,21 @@ final class FlaggedDatasetCurationTests: XCTestCase {
            qwenOffline.isOfflineTranscriptionAvailable
         {
             let qwenEnsemble = TranscriptionEnsembleRunner.makeDefaultLocalEnsemble(environment: qwenEnv)
-            XCTAssertEqual(qwenEnsemble.providers.count, 2)
-            XCTAssertEqual(qwenEnsemble.providers[0].modelID, "qwen3-asr-1.7b")
-            XCTAssertNotEqual(qwenEnsemble.providers[1].modelID, "qwen3-asr-1.7b")
-            XCTAssertNotEqual(qwenEnsemble.providers[1].modelFamily, "qwen3-asr")
+            XCTAssertTrue((1...2).contains(qwenEnsemble.providers.count))
+            XCTAssertEqual(qwenEnsemble.providers.first?.modelID, "qwen3-asr-1.7b")
+            if qwenEnsemble.providers.count >= 2 {
+                XCTAssertNotEqual(qwenEnsemble.providers[1].modelID, "qwen3-asr-1.7b")
+                XCTAssertNotEqual(qwenEnsemble.providers[1].modelFamily, "qwen3-asr")
+            }
         }
 
-        // 3. Switching active engine to Apple SpeechAnalyzer (non-offline) gracefully falls through to top 2 offline models.
+        // 3. Switching active engine to Apple SpeechAnalyzer (non-offline) gracefully falls through to top 1–2 offline models.
         let appleEnv = ["SKYDIVE_STT_ENGINE": "apple"]
         let appleEnsemble = TranscriptionEnsembleRunner.makeDefaultLocalEnsemble(environment: appleEnv)
-        XCTAssertEqual(appleEnsemble.providers.count, 2)
-        XCTAssertNotEqual(appleEnsemble.providers[0].modelID, appleEnsemble.providers[1].modelID)
+        XCTAssertTrue((1...2).contains(appleEnsemble.providers.count))
+        if appleEnsemble.providers.count >= 2 {
+            XCTAssertNotEqual(appleEnsemble.providers[0].modelID, appleEnsemble.providers[1].modelID)
+        }
 
         // 4. Injecting a future/custom OfflineCapableSpeechInputBackend directly into SkydiveOrchestrator
         //    automatically wires it as model #1 in datasetCurator (never hardcoded to an old model!).

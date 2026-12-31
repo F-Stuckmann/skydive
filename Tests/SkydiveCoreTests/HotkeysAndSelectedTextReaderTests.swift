@@ -3,17 +3,20 @@ import XCTest
 @testable import SkydiveCore
 
 final class HotkeysAndSelectedTextReaderTests: XCTestCase {
-    // MARK: - Version 0.6.0
+    // MARK: - Version Consistency
 
-    func testVersionBumpedTo0_6_0() throws {
-        XCTAssertEqual(SkydiveBuildInfo.defaultVersion, "0.6.0")
+    func testVersionMatchesVersionFile() throws {
         let repoRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
         let versionText = try String(contentsOf: repoRoot.appendingPathComponent("VERSION"), encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        XCTAssertEqual(versionText, "0.6.0")
+        XCTAssertFalse(versionText.isEmpty)
+        XCTAssertEqual(SkydiveBuildInfo.defaultVersion, versionText)
+        let parsed = try XCTUnwrap(SemanticVersion.parse(versionText))
+        XCTAssertTrue(parsed.isMajorMinorRelease, "VERSION must be a major.minor release (X.Y.0), got \(versionText)")
+        XCTAssertTrue(GitHubPublicParsers.isTrackedMajorMinorReleaseTag("v\(versionText)"))
     }
 
     // MARK: - All-Action Configurable Hotkeys & Matcher

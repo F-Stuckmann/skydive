@@ -16,6 +16,7 @@ RELEASE_BUNDLE="0"
 SIGN_IDENTITY="local"
 GITHUB_REPO="${SKYDIVE_GITHUB_REPO:-F-Stuckmann/skydive}"
 SKIP_METAL_HELPER="0"
+SKIP_AEC3_HELPER="0"
 VERSION_OVERRIDE=""
 BUILD_NUMBER="${SKYDIVE_BUILD_NUMBER:-2}"
 COMMIT_OVERRIDE=""
@@ -81,6 +82,10 @@ while [[ $# -gt 0 ]]; do
       SKIP_METAL_HELPER="1"
       shift
       ;;
+    --skip-aec3-helper)
+      SKIP_AEC3_HELPER="1"
+      shift
+      ;;
     *)
       echo "Unknown option: $1" >&2
       exit 1
@@ -93,7 +98,7 @@ if [[ -z "${VERSION}" && -f "${REPO_ROOT}/VERSION" ]]; then
   VERSION="$(tr -d '[:space:]' < "${REPO_ROOT}/VERSION")"
 fi
 if [[ -z "${VERSION}" ]]; then
-  VERSION="0.6.0"
+  VERSION="0.7.0"
 fi
 VERSION="${VERSION#v}"
 
@@ -188,6 +193,33 @@ if [[ "${SKIP_METAL_HELPER}" == "0" && -f "${METAL_HELPER_SRC}" ]]; then
   fi
 fi
 
+# Compile & bundle dual-path sonora-aec3 C-ABI dynamic library (0% GPU/ANE music echo cancellation)
+AEC3_HELPER_OUT="${HELPERS_DIR}/libskydive_aec3.dylib"
+AEC3_CRATE_TOML="${REPO_ROOT}/Helpers/skydive-aec3/Cargo.toml"
+if [[ "${SKIP_AEC3_HELPER}" == "0" && -f "${AEC3_CRATE_TOML}" ]]; then
+  if command -v cargo >/dev/null 2>&1; then
+    echo "Building sonora-aec3 helper libskydive_aec3.dylib..."
+    if [[ -z "${CI:-}" ]] && command -v macq >/dev/null 2>&1; then
+      macq "${MACQ_LANE}" --harness antigravity --label "skydive_aec3_dylib" -- cargo build --release --manifest-path "${AEC3_CRATE_TOML}"
+    else
+      cargo build --release --manifest-path "${AEC3_CRATE_TOML}"
+    fi
+    AEC3_BUILT="${REPO_ROOT}/Helpers/skydive-aec3/target/release/libskydive_aec3.dylib"
+    if [[ -f "${AEC3_BUILT}" ]]; then
+      rm -f "${AEC3_HELPER_OUT}"
+      cp -f "${AEC3_BUILT}" "${AEC3_HELPER_OUT}"
+      chmod +x "${AEC3_HELPER_OUT}"
+      if [[ "${RELEASE_BUNDLE}" == "0" ]]; then
+        mkdir -p "${REPO_ROOT}/.build"
+        cp -f "${AEC3_BUILT}" "${REPO_ROOT}/.build/libskydive_aec3.dylib"
+        chmod +x "${REPO_ROOT}/.build/libskydive_aec3.dylib"
+      fi
+    fi
+  else
+    echo "Warning: cargo not found; skipping libskydive_aec3.dylib (Music AEC3 will degrade to passthrough)." >&2
+  fi
+fi
+
 REPO_ROOT_PLIST_ENTRY=""
 if [[ "${RELEASE_BUNDLE}" == "0" ]]; then
   REPO_ROOT_PLIST_ENTRY="    <key>SkydiveRepoRoot</key>
@@ -231,7 +263,7 @@ ${REPO_ROOT_PLIST_ENTRY}
     <key>NSMicrophoneUsageDescription</key>
     <string>Skydive records your voice locally when you press Fn + Space to dictate text at your cursor.</string>
     <key>NSAudioCaptureUsageDescription</key>
-    <string>Skydive optionally captures synchronized system speaker audio during dictation so flagged clips retain playback reference for offline music isolation evaluation.</string>
+    <string>Skydive captures synchronized macOS speaker audio during dictation for Music Echo Cancellation (AEC3) and optional flagged clip evaluation.</string>
     <key>NSSpeechRecognitionUsageDescription</key>
     <string>Skydive uses on-device Apple Speech recognition as an automatic local fallback for dictation.</string>
     <key>NSAppleEventsUsageDescription</key>
@@ -247,6 +279,9 @@ if [[ "${SIGN_IDENTITY}" == "adhoc" ]]; then
   if [[ -x "${METAL_HELPER_OUT}" ]]; then
     codesign --force --sign - "${METAL_HELPER_OUT}"
   fi
+  if [[ -f "${AEC3_HELPER_OUT}" ]]; then
+    codesign --force --sign - "${AEC3_HELPER_OUT}"
+  fi
   codesign --force --sign - "${MACOS_DIR}/skydive"
   codesign --force --deep --sign - --identifier "${BUNDLE_ID}" "${STAGED_APP}"
   SIGNED_DESC="adhoc"
@@ -260,6 +295,9 @@ elif [[ "${SIGN_IDENTITY}" == "local" ]]; then
   if [[ -x "${METAL_HELPER_OUT}" ]]; then
     codesign --force --sign "${CERT_SHA1}" "${METAL_HELPER_OUT}"
   fi
+  if [[ -f "${AEC3_HELPER_OUT}" ]]; then
+    codesign --force --sign "${CERT_SHA1}" "${AEC3_HELPER_OUT}"
+  fi
   codesign --force --sign "${CERT_SHA1}" "${MACOS_DIR}/skydive"
   codesign --force --deep \
     --sign "${CERT_SHA1}" \
@@ -271,6 +309,9 @@ else
   # Explicit Developer ID or custom keychain identity
   if [[ -x "${METAL_HELPER_OUT}" ]]; then
     codesign --force --options runtime --timestamp --sign "${SIGN_IDENTITY}" "${METAL_HELPER_OUT}"
+  fi
+  if [[ -f "${AEC3_HELPER_OUT}" ]]; then
+    codesign --force --options runtime --timestamp --sign "${SIGN_IDENTITY}" "${AEC3_HELPER_OUT}"
   fi
   codesign --force --options runtime --timestamp --sign "${SIGN_IDENTITY}" "${MACOS_DIR}/skydive"
   codesign --force --deep --options runtime --timestamp \

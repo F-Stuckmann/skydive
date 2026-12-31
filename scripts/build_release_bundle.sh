@@ -48,9 +48,16 @@ if [[ -z "${VERSION}" && -f "${REPO_ROOT}/VERSION" ]]; then
   VERSION="$(tr -d '[:space:]' < "${REPO_ROOT}/VERSION")"
 fi
 if [[ -z "${VERSION}" ]]; then
-  VERSION="0.6.0"
+  VERSION="0.7.0"
 fi
 VERSION="${VERSION#v}"
+
+if [[ "${NIGHTLY}" == "0" ]]; then
+  if [[ ! "${VERSION}" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.0$ ]]; then
+    echo "Error: GitHub releases only track major and minor versions (X.Y.0); got '${VERSION}'." >&2
+    exit 1
+  fi
+fi
 
 if [[ "${NIGHTLY}" == "1" ]]; then
   RELEASE_DIR="${REPO_ROOT}/dist/release/nightly"

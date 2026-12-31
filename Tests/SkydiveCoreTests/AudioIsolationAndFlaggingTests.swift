@@ -546,6 +546,230 @@ final class AudioIsolationAndFlaggingTests: XCTestCase {
         XCTAssertEqual(gate.maskedSamples[6 * chunk], 0.4, accuracy: 1e-6)
         // Outro frames [11..15] strictly zeroed (8 + 2 = 10 last kept frame)
         XCTAssertTrue(gate.maskedSamples[(11 * chunk)..<(nFrames * chunk)].allSatisfy { $0 == 0.0 })
+
+        // Utterance-level gate edge cases
+        XCTAssertFalse(DualPathVADGate.hasSustainedSpeech(vadSignal16k: [], scorer: MockSpeechScorerSequence(probs: [])))
+        XCTAssertFalse(DualPathVADGate.hasSustainedSpeech(vadSignal16k: tenFrames, scorer: MockSpeechScorerSequence(probs: spikeProbs), minConsecutiveOnsetFrames: 2, minTotalSpeechFrames: 3))
+        XCTAssertTrue(DualPathVADGate.hasSustainedSpeech(vadSignal16k: vadDummy, scorer: MockSpeechScorerSequence(probs: probs), minConsecutiveOnsetFrames: 2, minTotalSpeechFrames: 3))
+    }
+
+    // MARK: - 9. v0.7.0 Dual-Path Layer 2 Integration Edge Cases
+
+    func testVersionIs070() {
+        XCTAssertEqual(SkydiveBuildInfo.defaultVersion, "0.7.0")
+    }
+
+    func testMusicEchoCancellationPreferenceParsingAndPersistence() {
+        let suiteName = "com.skydive.tests.musicaec.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Default true
+        XCTAssertTrue(MusicEchoCancellationPreference.isEnabled(from: defaults, environment: [:]))
+        MusicEchoCancellationPreference.persist(false, to: defaults)
+        XCTAssertFalse(MusicEchoCancellationPreference.isEnabled(from: defaults, environment: [:]))
+        // Env overrides persisted
+        XCTAssertTrue(MusicEchoCancellationPreference.isEnabled(from: defaults, environment: [MusicEchoCancellationPreference.environmentKey: "1"]))
+        XCTAssertFalse(MusicEchoCancellationPreference.isEnabled(from: defaults, environment: [MusicEchoCancellationPreference.environmentKey: "off"]))
+        // Invalid env falls back to persisted
+        XCTAssertFalse(MusicEchoCancellationPreference.isEnabled(from: defaults, environment: [MusicEchoCancellationPreference.environmentKey: "maybe"]))
+    }
+
+    func testLiveSonoraAEC3DynamicKernelLoadsAndCancelsEcho() {
+        let dylibPath = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent(".build/libskydive_aec3.dylib").path
+        let kernel = SonoraAEC3DynamicKernel(explicitLibraryPath: dylibPath)
+        XCTAssertTrue(kernel.isAvailable, "Expected .build/libskydive_aec3.dylib to load cleanly")
+
+        // Empty input & non-multiple-of-64 boundary
+        XCTAssertEqual(kernel.process64Aligned(mic: [], farend: []).linearSamples, [])
+        let odd: [Float] = [0.1, 0.2, 0.3]
+        XCTAssertEqual(kernel.process64Aligned(mic: odd, farend: odd).linearSamples, odd)
+
+        // NaN/Inf sanitization
+        var dirty = [Float](repeating: 0.1, count: 128)
+        dirty[5] = .nan
+        dirty[12] = .infinity
+        dirty[33] = -.infinity
+        let dirtyOut = kernel.process64Aligned(mic: dirty, farend: dirty)
+        XCTAssertEqual(dirtyOut.linearSamples.count, 128)
+        XCTAssertEqual(dirtyOut.fullSamples.count, 128)
+        XCTAssertTrue(dirtyOut.linearSamples.allSatisfy { $0.isFinite && abs($0) <= 1.0 })
+        XCTAssertTrue(dirtyOut.fullSamples.allSatisfy { $0.isFinite && abs($0) <= 1.0 })
+
+        // Synthetic delayed far-end echo cancellation across 2 s
+        kernel.reset()
+        var rng: UInt64 = 0xDEAD_BEEF_CAFE_BABE
+        let total = 32_000
+        let refSig: [Float] = (0..<total).map { _ in
+            rng = rng &* 6364136223846793005 &+ 1442695040888963407
+            return Float(Int64(bitPattern: rng) >> 40) / Float(1 << 23) * 0.25
+        }
+        let delaySamples = 320 // 20 ms
+        let micEcho = [Float](repeating: 0.0, count: delaySamples) + refSig[0..<(total - delaySamples)].map { $0 * 0.7 }
+        let res = kernel.process64Aligned(mic: Array(micEcho), farend: refSig)
+        XCTAssertEqual(res.linearSamples.count, total)
+        XCTAssertEqual(res.fullSamples.count, total)
+
+        // Measure tail energy reduction (after filter converges)
+        let tailIn = micEcho[(total / 2)..<total].reduce(0.0) { $0 + Double($1 * $1) }
+        let tailFull = res.fullSamples[(total / 2)..<total].reduce(0.0) { $0 + Double($1 * $1) }
+        let tailLin = res.linearSamples[(total / 2)..<total].reduce(0.0) { $0 + Double($1 * $1) }
+        XCTAssertLessThan(tailLin, tailIn, "Linear AEC3 must attenuate synthetic echo energy")
+        XCTAssertLessThan(tailFull, tailIn * 0.25, "Full AEC3 must strongly suppress far-end-only echo")
+    }
+
+    func testDualPathEchoCancellerBypassAndChunkAlignmentEdgeCases() {
+        let nowBox = LockedDateBox(Date(timeIntervalSince1970: 100.0))
+        let mockKernel = MockDualPathAECKernel(isAvailable: true)
+        let aec = DualPathEchoCanceller(kernel: mockKernel, nowProvider: { nowBox.value.timeIntervalSince1970 })
+
+        // 1. Disabled -> bit-exact passthrough
+        aec.configureSession(enabled: false, outputTransport: .builtIn)
+        let sig = [Float](repeating: 0.3, count: 170)
+        aec.pushRenderSamples(sig)
+        let offOut = aec.processMicSamples(sig)
+        XCTAssertFalse(offOut.aecApplied)
+        XCTAssertNil(offOut.vadControlSamples)
+        XCTAssertEqual(offOut.sttSamples, sig)
+        XCTAssertEqual(mockKernel.processCalls, 0)
+
+        // 2. Bluetooth output -> auto-bypassed even when enabled + loud render
+        aec.configureSession(enabled: true, outputTransport: .bluetooth)
+        XCTAssertTrue(aec.isBluetoothBypassed)
+        aec.pushRenderSamples(sig)
+        let btOut = aec.processMicSamples(sig)
+        XCTAssertFalse(btOut.aecApplied)
+        XCTAssertNil(btOut.vadControlSamples)
+        XCTAssertEqual(btOut.sttSamples, sig)
+        XCTAssertEqual(mockKernel.processCalls, 0)
+
+        // 3. Built-in output with silent speaker (< -60 dBFS) -> bit-exact passthrough
+        aec.configureSession(enabled: true, outputTransport: .builtIn)
+        XCTAssertFalse(aec.isBluetoothBypassed)
+        aec.pushRenderSamples([Float](repeating: 0.0001, count: 170))
+        let silentOut = aec.processMicSamples(sig)
+        XCTAssertFalse(silentOut.aecApplied)
+        XCTAssertNil(silentOut.vadControlSamples)
+        XCTAssertEqual(silentOut.sttSamples, sig)
+        XCTAssertEqual(mockKernel.processCalls, 0)
+
+        // 4. Built-in output with audible speaker -> activates dual-path & handles non-64 chunk (170 samples -> 128 + 42 carry)
+        aec.pushRenderSamples([Float](repeating: 0.2, count: 200))
+        let r1 = aec.processMicSamples([Float](repeating: 0.3, count: 170))
+        XCTAssertTrue(r1.aecApplied)
+        XCTAssertEqual(r1.sttSamples.count, 128)
+        XCTAssertEqual(r1.vadControlSamples?.count, 128)
+        XCTAssertTrue(aec.didApplyAECInCurrentSession)
+        // Linear output (0.3 - 0.1 = 0.2) differs from full VAD control (0.03)
+        XCTAssertEqual(r1.sttSamples[0], 0.2, accuracy: 1e-5)
+        XCTAssertEqual(r1.vadControlSamples?[0] ?? 0, 0.03, accuracy: 1e-5)
+
+        // Next 22 samples complete the 64-sample carry (42 + 22 = 64)!
+        let r2 = aec.processMicSamples([Float](repeating: 0.3, count: 22))
+        XCTAssertTrue(r2.aecApplied)
+        XCTAssertEqual(r2.sttSamples.count, 64)
+        XCTAssertEqual(r2.vadControlSamples?.count, 64)
+
+        // After > 1.0 s silence hold, returns cleanly to passthrough
+        nowBox.value = nowBox.value.addingTimeInterval(1.5)
+        let rAfter = aec.processMicSamples(sig)
+        XCTAssertFalse(rAfter.aecApplied)
+        XCTAssertEqual(rAfter.sttSamples, sig)
+    }
+
+    func testHysteresisVADDualPathScoresControlStreamAndEmitsLinearStream() {
+        let chunk = 512
+        // Use a mock scorer that returns 0.9 when mean abs(chunk) > 0.2 and 0.05 otherwise.
+        final class AmplitudeScorer: SpeechProbabilityScorer, @unchecked Sendable {
+            let name = "amp-vad"
+            let chunkSampleCount = 512
+            func predictSpeechProbability(chunk16k: [Float]) -> Float {
+                let m = chunk16k.reduce(0.0) { $0 + abs($1) } / Float(max(1, chunk16k.count))
+                return m > 0.2 ? 0.90 : 0.05
+            }
+            func resetState() {}
+        }
+
+        // Case A: linear (monoSamples) is loud (0.4), but control (layer2_full) cancelled far-end (0.01) -> NO trigger!
+        var vadA = HysteresisVAD(
+            hangoverSeconds: 0.10,
+            maxUtteranceSeconds: 5.0,
+            analysisFrameSeconds: 0.032,
+            onsetDurationSeconds: 0.064,
+            preRollSeconds: 0.032,
+            neuralScorer: AmplitudeScorer(),
+            neuralOnsetThreshold: 0.50,
+            neuralReleaseThreshold: 0.35
+        )
+        let farEndOnly = vadA.processFrames(
+            monoSamples: [Float](repeating: 0.4, count: 8 * chunk),
+            vadControlSamples: [Float](repeating: 0.01, count: 8 * chunk),
+            sampleRate: 16_000
+        )
+        XCTAssertTrue(farEndOnly.isEmpty, "Far-end-only audio suppressed by layer2_full must not trigger VAD")
+
+        // Case B: control triggers speech (0.3), emitted utterance MUST contain exact linear values (0.42), NOT control (0.3)!
+        var vadB = HysteresisVAD(
+            hangoverSeconds: 0.064,
+            maxUtteranceSeconds: 5.0,
+            analysisFrameSeconds: 0.032,
+            onsetDurationSeconds: 0.064,
+            preRollSeconds: 0.032,
+            neuralScorer: AmplitudeScorer(),
+            neuralOnsetThreshold: 0.50,
+            neuralReleaseThreshold: 0.35
+        )
+        let actions1 = vadB.processFrames(
+            monoSamples: [Float](repeating: 0.42, count: 6 * chunk),
+            vadControlSamples: [Float](repeating: 0.30, count: 6 * chunk),
+            sampleRate: 16_000
+        )
+        XCTAssertTrue(actions1.contains(.speechStarted))
+        let actions2 = vadB.processFrames(
+            monoSamples: [Float](repeating: 0.0, count: 6 * chunk),
+            vadControlSamples: [Float](repeating: 0.0, count: 6 * chunk),
+            sampleRate: 16_000
+        )
+        var completedSamples: [Float]?
+        for a in actions2 {
+            if case .utteranceComplete(let s) = a { completedSamples = s }
+        }
+        guard let emitted = completedSamples else {
+            return XCTFail("Expected utteranceComplete from dual-path HysteresisVAD")
+        }
+        XCTAssertTrue(emitted.contains(where: { abs($0 - 0.42) < 1e-5 }), "Emitted utterance must carry exact linear STT samples")
+        XCTAssertFalse(emitted.contains(where: { abs($0 - 0.30) < 1e-5 }), "Emitted utterance must NOT leak vadControl samples")
+    }
+}
+
+private final class MockDualPathAECKernel: DualPathAECKernel, @unchecked Sendable {
+    let isAvailable: Bool
+    private let lock = NSLock()
+    var processCalls = 0
+    var resetCalls = 0
+
+    init(isAvailable: Bool = true) {
+        self.isAvailable = isAvailable
+    }
+
+    func reset() {
+        lock.lock()
+        resetCalls += 1
+        lock.unlock()
+    }
+
+    func process64Aligned(mic: [Float], farend: [Float]) -> DualPathAECBlockOutput {
+        lock.lock()
+        processCalls += 1
+        lock.unlock()
+        // Linear output attenuates slightly to stay distinguishable from raw mic; full suppresses aggressively.
+        let linear = mic.enumerated().map { idx, m in
+            let r = idx < farend.count ? farend[idx] : 0.0
+            return m - r * 0.5
+        }
+        let full = mic.map { $0 * 0.1 }
+        return DualPathAECBlockOutput(linearSamples: linear, fullSamples: full, erleDB: 12.0, delayMs: 24)
     }
 }
 
