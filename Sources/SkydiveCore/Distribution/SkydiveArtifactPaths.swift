@@ -3,7 +3,7 @@ import Foundation
 /// Build and repository metadata read from the running app bundle's `Info.plist`
 /// (with sensible defaults for CLI / SwiftPM test execution).
 public struct SkydiveBuildInfo: Codable, Sendable, Equatable {
-    public static let defaultVersion = "0.4.0"
+    public static let defaultVersion = "0.5.0"
     public static let defaultGitHubRepository = "F-Stuckmann/skydive"
     public static let defaultBundleIdentifier = "com.skydive.macos"
 
@@ -370,6 +370,13 @@ public enum SkydiveArtifactPaths {
         case "experiments/models/silero-vad-coreml":
             return resolveModelArtifact(
                 modelRelativeSubpath: "silero-vad-coreml",
+                legacyRelativePath: relativePath,
+                environment: environment,
+                bundle: bundle
+            )
+        case "experiments/models/supertonic-3-ane":
+            return resolveModelArtifact(
+                modelRelativeSubpath: "supertonic-3-ane",
                 legacyRelativePath: relativePath,
                 environment: environment,
                 bundle: bundle

@@ -1752,6 +1752,25 @@ public struct SkydiveUpdateManager: Sendable {
                         )
                     )
                 }
+                if !forceReinstall {
+                    let isAhead = await isLocalBuildAheadOfRemoteHead(
+                        remoteSHA: manifest.fullCommit ?? manifest.commit,
+                        remoteVersionHint: manifest.version
+                    )
+                    if isAhead {
+                        return UpdateCheckResult(
+                            channel: .head,
+                            currentVersion: buildInfo.version,
+                            currentCommit: buildInfo.gitCommit,
+                            strategy: .upToDate(
+                                channel: .head,
+                                currentVersion: buildInfo.version,
+                                latestVersion: manifest.commit,
+                                detail: "Local dev build (\(buildInfo.displayVersionWithCommit)) is ahead of GitHub Head (\(manifest.commit))"
+                            )
+                        )
+                    }
+                }
                 return makeNightlyArchiveResult(manifest: manifest)
             }
 
@@ -1768,6 +1787,25 @@ public struct SkydiveUpdateManager: Sendable {
                             detail: "Up to date (Head \(headCommit.shortSHA))"
                         )
                     )
+                }
+                if !forceReinstall {
+                    let isAhead = await isLocalBuildAheadOfRemoteHead(
+                        remoteSHA: headCommit.sha,
+                        remoteVersionHint: nightlyManifest?.version
+                    )
+                    if isAhead {
+                        return UpdateCheckResult(
+                            channel: .head,
+                            currentVersion: buildInfo.version,
+                            currentCommit: buildInfo.gitCommit,
+                            strategy: .upToDate(
+                                channel: .head,
+                                currentVersion: buildInfo.version,
+                                latestVersion: headCommit.shortSHA,
+                                detail: "Local dev build (\(buildInfo.displayVersionWithCommit)) is ahead of GitHub Head (\(headCommit.shortSHA))"
+                            )
+                        )
+                    }
                 }
 
                 if await shell.isSwiftToolchainAvailable(),
@@ -1798,6 +1836,35 @@ public struct SkydiveUpdateManager: Sendable {
 
             throw SkydiveUpdateError.noUpdateSourceAvailable("Could not resolve Head (Nightly) from GitHub.")
         }
+    }
+
+    public func isLocalBuildAheadOfRemoteHead(
+        remoteSHA: String,
+        remoteVersionHint: String?
+    ) async -> Bool {
+        if let remoteHint = remoteVersionHint,
+           let remoteSemVer = SemanticVersion.parse(remoteHint),
+           let currentSemVer = SemanticVersion.parse(buildInfo.version),
+           currentSemVer > remoteSemVer
+        {
+            return true
+        }
+        if let repoRoot = buildInfo.repoRootPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !repoRoot.isEmpty,
+           FileManager.default.fileExists(atPath: repoRoot),
+           let localSHA = GitCommitMatcher.normalize(buildInfo.gitCommit),
+           let remoteNorm = GitCommitMatcher.normalize(remoteSHA)
+        {
+            if let res = try? await shell.run(
+                executable: "/usr/bin/git",
+                arguments: ["-C", repoRoot, "merge-base", "--is-ancestor", remoteNorm, localSHA],
+                currentDirectory: nil,
+                environment: nil
+            ), res.exitCode == 0 {
+                return true
+            }
+        }
+        return false
     }
 
     public func performUpdate(

@@ -48,7 +48,7 @@ if [[ -z "${VERSION}" && -f "${REPO_ROOT}/VERSION" ]]; then
   VERSION="$(tr -d '[:space:]' < "${REPO_ROOT}/VERSION")"
 fi
 if [[ -z "${VERSION}" ]]; then
-  VERSION="0.2.0"
+  VERSION="0.5.0"
 fi
 VERSION="${VERSION#v}"
 
@@ -187,7 +187,8 @@ fi
 
 for OTHER_APP in "/Applications/Skydive.app" "${HOME}/Applications/Skydive.app"; do
   if [[ "${OTHER_APP}" != "${TARGET_APP}" && -d "${OTHER_APP}" ]]; then
-    echo "Warning: Another Skydive.app exists at ${OTHER_APP}. Remove duplicates so macOS permissions apply to ${TARGET_APP}." >&2
+    rm -rf "${OTHER_APP}"
+    echo "Removed duplicate Skydive.app at ${OTHER_APP} (canonical install: ${TARGET_APP})"
   fi
 done
 
@@ -195,7 +196,7 @@ mkdir -p "${HOME}/.local/bin"
 ln -sf "${TARGET_APP}/Contents/MacOS/skydive" "${HOME}/.local/bin/skydive"
 
 echo ""
-echo "=== Downloading default local models (Cohere 2 Nano Pure-ANE + Qwen3-1.7B-4bit + Silero VAD) ==="
+echo "=== Downloading default local models (Cohere 2 Nano Pure-ANE + Qwen3-1.7B-4bit + Supertonic 3 TTS ANE + Silero VAD) ==="
 "${TARGET_APP}/Contents/MacOS/skydive" models download --default
 
 echo ""

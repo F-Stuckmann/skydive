@@ -217,10 +217,10 @@ public enum SmallFootprintModelCatalog {
                 ),
                 ModalityModelRecommendation(
                     modality: .voice,
-                    recommendedModelID: "AVSpeechSynthesizer / Kokoro-82M-4bit",
-                    estimatedMemoryMB: 90,
-                    residencyPolicy: "0 MB (AVSpeech) or 90 MB (Kokoro-82M)",
-                    notes: "Instant barge-in playback with developer acronym/flag pronunciation lexicon."
+                    recommendedModelID: "Supertonic 3 TTS (Pure ANE · 0% GPU)",
+                    estimatedMemoryMB: 220,
+                    residencyPolicy: "lazy-loaded on speak (~197 MB disk, 0% GPU)",
+                    notes: "Native in-process 8-step unrolled CoreML V2 flow-matching TTS (~207x RTFx) with instant barge-in."
                 ),
             ]
 
@@ -256,10 +256,10 @@ public enum SmallFootprintModelCatalog {
                 ),
                 ModalityModelRecommendation(
                     modality: .voice,
-                    recommendedModelID: "mlx-community/Kokoro-82M-bf16",
-                    estimatedMemoryMB: 180,
-                    residencyPolicy: "resident",
-                    notes: "Natural neural TTS with instant barge-in."
+                    recommendedModelID: "Supertonic 3 TTS (Pure ANE · 0% GPU)",
+                    estimatedMemoryMB: 220,
+                    residencyPolicy: "lazy-loaded on speak (~197 MB disk, 0% GPU)",
+                    notes: "Native in-process 8-step unrolled CoreML V2 flow-matching TTS (~207x RTFx) with instant barge-in."
                 ),
             ]
         }
@@ -455,6 +455,12 @@ public enum SkydiveMemoryBudgetMode: String, Codable, Sendable, CaseIterable, Eq
                         notes: "File-backed embed_fp16 mmap (-593 MB dirty RAM); unloads immediately after Context LLM run or 45 s idle"
                     ),
                     SystemMemoryComponentBudget(
+                        name: "Supertonic 3 TTS (Pure ANE · 0% GPU)",
+                        activeMB: 220,
+                        idleMB: 0,
+                        notes: "Native in-process CoreML V2 TTS (~197 MB disk, 207x RTFx); lazy-loaded on speak"
+                    ),
+                    SystemMemoryComponentBudget(
                         name: "SkydiveApp + CoreAudio + Silero VAD + Vision OCR + Ring Buffer",
                         activeMB: 280,
                         idleMB: 280,
@@ -478,6 +484,12 @@ public enum SkydiveMemoryBudgetMode: String, Codable, Sendable, CaseIterable, Eq
                         activeMB: 2560,
                         idleMB: 2560,
                         notes: "Persistent warm stdio LLM engines for instant latency"
+                    ),
+                    SystemMemoryComponentBudget(
+                        name: "Supertonic 3 TTS (Pure ANE · 0% GPU)",
+                        activeMB: 220,
+                        idleMB: 0,
+                        notes: "Native in-process CoreML V2 TTS (~197 MB disk, 207x RTFx); lazy-loaded on speak"
                     ),
                     SystemMemoryComponentBudget(
                         name: "SkydiveApp + CoreAudio + Silero VAD + Vision OCR + Ring Buffer",

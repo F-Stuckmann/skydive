@@ -40,19 +40,66 @@ public struct SkydiveHotkeyConfiguration: Codable, Sendable, Equatable {
     public var keyboardOverrides: [KeyboardHotkeyOverride]
     public var enablePerKeyboardOverrides: Bool
     public var syncWithKarabiner: Bool
+    public var readSelectedTextChord: HotkeyChord
+    public var readSelectedTextOptionSide: HotkeyModifierSide?
+    public var toggleInteractionModeChord: HotkeyChord
+    public var toggleInteractionModeOptionSide: HotkeyModifierSide?
+    public var flagLastInteractionChord: HotkeyChord
+    public var flagLastInteractionOptionSide: HotkeyModifierSide?
 
     public init(
         defaultPrimaryChord: HotkeyChord = .fnSpace,
         defaultOptionSide: HotkeyModifierSide? = nil,
         keyboardOverrides: [KeyboardHotkeyOverride] = Self.defaultKeyboardOverrides,
         enablePerKeyboardOverrides: Bool = true,
-        syncWithKarabiner: Bool = true
+        syncWithKarabiner: Bool = true,
+        readSelectedTextChord: HotkeyChord = .optionShiftR,
+        readSelectedTextOptionSide: HotkeyModifierSide? = nil,
+        toggleInteractionModeChord: HotkeyChord = .optionShiftSpace,
+        toggleInteractionModeOptionSide: HotkeyModifierSide? = nil,
+        flagLastInteractionChord: HotkeyChord = .optionShiftF,
+        flagLastInteractionOptionSide: HotkeyModifierSide? = nil
     ) {
         self.defaultPrimaryChord = defaultPrimaryChord
         self.defaultOptionSide = defaultOptionSide
         self.keyboardOverrides = keyboardOverrides
         self.enablePerKeyboardOverrides = enablePerKeyboardOverrides
         self.syncWithKarabiner = syncWithKarabiner
+        self.readSelectedTextChord = readSelectedTextChord
+        self.readSelectedTextOptionSide = readSelectedTextOptionSide
+        self.toggleInteractionModeChord = toggleInteractionModeChord
+        self.toggleInteractionModeOptionSide = toggleInteractionModeOptionSide
+        self.flagLastInteractionChord = flagLastInteractionChord
+        self.flagLastInteractionOptionSide = flagLastInteractionOptionSide
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case defaultPrimaryChord
+        case defaultOptionSide
+        case keyboardOverrides
+        case enablePerKeyboardOverrides
+        case syncWithKarabiner
+        case readSelectedTextChord
+        case readSelectedTextOptionSide
+        case toggleInteractionModeChord
+        case toggleInteractionModeOptionSide
+        case flagLastInteractionChord
+        case flagLastInteractionOptionSide
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.defaultPrimaryChord = try c.decodeIfPresent(HotkeyChord.self, forKey: .defaultPrimaryChord) ?? .fnSpace
+        self.defaultOptionSide = try c.decodeIfPresent(HotkeyModifierSide.self, forKey: .defaultOptionSide)
+        self.keyboardOverrides = try c.decodeIfPresent([KeyboardHotkeyOverride].self, forKey: .keyboardOverrides) ?? Self.defaultKeyboardOverrides
+        self.enablePerKeyboardOverrides = try c.decodeIfPresent(Bool.self, forKey: .enablePerKeyboardOverrides) ?? true
+        self.syncWithKarabiner = try c.decodeIfPresent(Bool.self, forKey: .syncWithKarabiner) ?? true
+        self.readSelectedTextChord = try c.decodeIfPresent(HotkeyChord.self, forKey: .readSelectedTextChord) ?? .optionShiftR
+        self.readSelectedTextOptionSide = try c.decodeIfPresent(HotkeyModifierSide.self, forKey: .readSelectedTextOptionSide)
+        self.toggleInteractionModeChord = try c.decodeIfPresent(HotkeyChord.self, forKey: .toggleInteractionModeChord) ?? .optionShiftSpace
+        self.toggleInteractionModeOptionSide = try c.decodeIfPresent(HotkeyModifierSide.self, forKey: .toggleInteractionModeOptionSide)
+        self.flagLastInteractionChord = try c.decodeIfPresent(HotkeyChord.self, forKey: .flagLastInteractionChord) ?? .optionShiftF
+        self.flagLastInteractionOptionSide = try c.decodeIfPresent(HotkeyModifierSide.self, forKey: .flagLastInteractionOptionSide)
     }
 
     public static let defaultKeyboardOverrides: [KeyboardHotkeyOverride] = [
@@ -65,6 +112,114 @@ public struct SkydiveHotkeyConfiguration: Codable, Sendable, Equatable {
     ]
 
     public static let `default` = SkydiveHotkeyConfiguration()
+
+    /// Normalizes `optionSide` so multi-modifier chords (e.g. `Option + Shift + R`) match both Left and Right Option.
+    public static func normalizedOptionSide(
+        for modifiers: HotkeyModifiers,
+        rawSide: HotkeyModifierSide?
+    ) -> HotkeyModifierSide? {
+        modifiers == [.option] ? rawSide : nil
+    }
+
+    /// Returns the currently configured chord for `action`.
+    public func chord(for action: SkydiveHotkeyTrigger) -> HotkeyChord {
+        switch action {
+        case .primaryVoiceToggle: return defaultPrimaryChord
+        case .readSelectedText: return readSelectedTextChord
+        case .toggleInteractionMode: return toggleInteractionModeChord
+        case .flagLastInteraction: return flagLastInteractionChord
+        case .abortCurrentInsertion: return action.defaultChord
+        }
+    }
+
+    /// Returns the required Option key side for `action` (non-nil only for single-modifier Option chords).
+    public func optionSide(for action: SkydiveHotkeyTrigger) -> HotkeyModifierSide? {
+        switch action {
+        case .primaryVoiceToggle: return defaultOptionSide
+        case .readSelectedText: return readSelectedTextOptionSide
+        case .toggleInteractionMode: return toggleInteractionModeOptionSide
+        case .flagLastInteraction: return flagLastInteractionOptionSide
+        case .abortCurrentInsertion: return nil
+        }
+    }
+
+    /// Human-readable label for `action`.
+    public func displayShortcut(for action: SkydiveHotkeyTrigger) -> String {
+        let c = chord(for: action)
+        return HotkeyKeyCodeCatalog.formatChord(
+            keyCode: c.keyCode,
+            modifiers: c.modifiers,
+            optionSide: optionSide(for: action)
+        )
+    }
+
+    /// True if `action` has been changed from its built-in default chord.
+    public func isCustomized(action: SkydiveHotkeyTrigger) -> Bool {
+        let current = chord(for: action)
+        let def = action.defaultChord
+        return current.keyCode != def.keyCode
+            || current.modifiers != def.modifiers
+            || optionSide(for: action) != nil
+    }
+
+    /// Detects whether `(chord, optionSide)` collides with another configurable action.
+    public func conflictingAction(
+        for chord: HotkeyChord,
+        optionSide: HotkeyModifierSide?,
+        excluding action: SkydiveHotkeyTrigger
+    ) -> SkydiveHotkeyTrigger? {
+        let normalizedSide = Self.normalizedOptionSide(for: chord.modifiers, rawSide: optionSide)
+        for other in SkydiveHotkeyTrigger.configurableActions where other != action {
+            let otherChord = self.chord(for: other)
+            guard otherChord.keyCode == chord.keyCode,
+                  otherChord.modifiers == chord.modifiers
+            else { continue }
+            let otherSide = Self.normalizedOptionSide(for: otherChord.modifiers, rawSide: self.optionSide(for: other))
+            if otherSide == nil || normalizedSide == nil || otherSide == normalizedSide {
+                return other
+            }
+        }
+        return nil
+    }
+
+    /// Updates the global chord for any configurable action.
+    public mutating func setChord(
+        _ chord: HotkeyChord,
+        optionSide: HotkeyModifierSide? = nil,
+        for action: SkydiveHotkeyTrigger
+    ) {
+        let normalizedSide = Self.normalizedOptionSide(for: chord.modifiers, rawSide: optionSide)
+        let normalizedChord = HotkeyChord(
+            keyCode: chord.keyCode,
+            modifiers: chord.modifiers,
+            displayName: HotkeyKeyCodeCatalog.formatChord(
+                keyCode: chord.keyCode,
+                modifiers: chord.modifiers,
+                optionSide: normalizedSide
+            )
+        )
+        switch action {
+        case .primaryVoiceToggle:
+            defaultPrimaryChord = normalizedChord
+            defaultOptionSide = normalizedSide
+        case .readSelectedText:
+            readSelectedTextChord = normalizedChord
+            readSelectedTextOptionSide = normalizedSide
+        case .toggleInteractionMode:
+            toggleInteractionModeChord = normalizedChord
+            toggleInteractionModeOptionSide = normalizedSide
+        case .flagLastInteraction:
+            flagLastInteractionChord = normalizedChord
+            flagLastInteractionOptionSide = normalizedSide
+        case .abortCurrentInsertion:
+            break
+        }
+    }
+
+    /// Reverts a single configurable action back to its built-in default chord.
+    public mutating func resetChord(for action: SkydiveHotkeyTrigger) {
+        setChord(action.defaultChord, optionSide: nil, for: action)
+    }
 
     /// Looks up the active override for a specific keyboard (if enabled and configured).
     public func override(for device: KeyboardDeviceIdentifier) -> KeyboardHotkeyOverride? {
@@ -109,8 +264,10 @@ public struct SkydiveHotkeyConfiguration: Codable, Sendable, Equatable {
     }
 
     /// Builds the ordered list of `GlobalHotkeyEventMatcher.Binding` entries for `CGEventTap`.
-    /// Device-scoped overrides are checked first; keyboards with an explicit override are excluded
-    /// from the global fallback when their physical `sourceDevice` is directly observed.
+    /// Device-scoped primary overrides are checked first; keyboards with an explicit override are excluded
+    /// from the global primary fallback when their physical `sourceDevice` is directly observed.
+    /// Global secondary action bindings (`readSelectedText`, `toggleInteractionMode`, `flagLastInteraction`)
+    /// are appended afterwards so every action is handled through one canonical matcher.
     public func buildBindings() -> [GlobalHotkeyEventMatcher.Binding] {
         var result: [GlobalHotkeyEventMatcher.Binding] = []
         var overriddenDevices: Set<KeyboardDeviceIdentifier> = []
@@ -129,7 +286,7 @@ public struct SkydiveHotkeyConfiguration: Codable, Sendable, Equatable {
             }
         }
 
-        // Global fallback (always handles Apple keyboards with default Fn+Space, and Karabiner-translated
+        // Global primary fallback (handles Apple keyboards with default Fn+Space, and Karabiner-translated
         // events whose sourceDevice is nil because Karabiner funnels through its virtual keyboard).
         result.append(
             GlobalHotkeyEventMatcher.Binding(
@@ -140,6 +297,22 @@ public struct SkydiveHotkeyConfiguration: Codable, Sendable, Equatable {
                 requiredOptionSide: defaultOptionSide
             )
         )
+
+        // Configurable global action bindings (reader mode, mode toggle, flag last interaction).
+        for action in [
+            SkydiveHotkeyTrigger.readSelectedText,
+            SkydiveHotkeyTrigger.toggleInteractionMode,
+            SkydiveHotkeyTrigger.flagLastInteraction,
+        ] {
+            result.append(
+                GlobalHotkeyEventMatcher.Binding(
+                    chord: chord(for: action),
+                    action: action,
+                    requiredDevice: nil,
+                    requiredOptionSide: optionSide(for: action)
+                )
+            )
+        }
 
         return result
     }

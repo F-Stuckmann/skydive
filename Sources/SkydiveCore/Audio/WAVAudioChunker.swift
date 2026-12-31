@@ -1226,70 +1226,350 @@ public enum AudioSignalProcessor {
         return out
     }
 
-    /// Splits spoken replies into roughly `maxCharacters` (~180 char) sentence/paragraph chunks
-    /// so playback starts immediately on the first chunk while the next chunk synthesizes in parallel.
-    public static func splitForSpokenChunks(_ text: String, maxCharacters: Int = 180) -> [String] {
-        let normalized = text
-            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalized.isEmpty else { return [] }
-        let limit = max(40, maxCharacters)
-        if normalized.count <= limit {
-            return [normalized]
-        }
-
-        // Split on sentence punctuation boundaries first.
-        var sentences: [String] = []
-        var current = ""
-        for ch in normalized {
-            current.append(ch)
-            if ch == "." || ch == "!" || ch == "?" {
-                let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty { sentences.append(trimmed) }
-                current = ""
+    /// Splits spoken replies into sentence-aware chunks with a fast, compact Chunk 0 for minimal
+    /// time-to-first-audio (TTFA) while packing subsequent chunks up to `maxCharacters` so pipelined
+    /// synthesis keeps pace with playback. Default `maxCharacters = 114` keeps every chunk strictly
+    /// inside Supertonic 3's prewarmed `t128_l128` bucket (accounting for `<xx>...</xx>` tags + `.`),
+    /// and default `firstChunkTargetCharacters = 52` targets the ultra-fast `t64_l64` bucket.
+    public static func splitForSpokenChunks(
+        _ text: String,
+        maxCharacters: Int = 114,
+        firstChunkTargetCharacters: Int? = 52
+    ) -> [String] {
+        // 1. Preserve paragraph/line boundaries while collapsing intra-line whitespace.
+        let normalizedLineEndings = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let paragraphs = normalizedLineEndings
+            .components(separatedBy: "\n")
+            .map { line in
+                line.replacingOccurrences(of: #"[ \t]+"#, with: " ", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
             }
+            .filter { !$0.isEmpty }
+        guard !paragraphs.isEmpty else { return [] }
+
+        let steadyLimit = max(40, maxCharacters)
+        let firstTarget = firstChunkTargetCharacters.map { max(24, min($0, steadyLimit)) }
+
+        // 2. Segment each paragraph into sentences without breaking decimals, versions, IPs, or abbreviations.
+        var sentences: [String] = []
+        for paragraph in paragraphs {
+            sentences.append(contentsOf: splitParagraphIntoSentences(paragraph))
         }
-        let remainder = current.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !remainder.isEmpty { sentences.append(remainder) }
+        guard !sentences.isEmpty else { return [] }
 
         var chunks: [String] = []
+        var remaining: [String] = []
+
+        // 3. Fast-First-Chunk (Chunk 0): prioritize lowest TTFA + natural prosody without packing Sentence 2.
+        var firstSentence = sentences[0]
+        var idx = 1
+        let tinyMergeLimit = firstTarget ?? steadyLimit
+        while firstSentence.count < 16 && idx < sentences.count {
+            let candidate = firstSentence + " " + sentences[idx]
+            if candidate.count <= tinyMergeLimit {
+                firstSentence = candidate
+                idx += 1
+            } else {
+                break
+            }
+        }
+        if idx < sentences.count {
+            remaining.append(contentsOf: sentences[idx...])
+        }
+
+        if firstSentence.count <= steadyLimit {
+            if let target = firstTarget, firstSentence.count > target {
+                let allowComma = firstSentence.count > max(target + 24, 80)
+                if let split = splitAtClauseBoundary(
+                    firstSentence,
+                    minPrefixLength: 24,
+                    maxPrefixLength: target,
+                    allowComma: allowComma
+                ) {
+                    chunks.append(split.prefix)
+                    if !split.remainder.isEmpty {
+                        remaining.insert(split.remainder, at: 0)
+                    }
+                } else {
+                    chunks.append(firstSentence)
+                }
+            } else {
+                chunks.append(firstSentence)
+            }
+        } else {
+            let split: (prefix: String, remainder: String)
+            if let target = firstTarget,
+               let fastClause = splitAtClauseBoundary(
+                   firstSentence,
+                   minPrefixLength: 24,
+                   maxPrefixLength: target,
+                   allowComma: true
+               )
+            {
+                split = fastClause
+            } else if let steadyClause = splitAtClauseBoundary(
+                firstSentence,
+                minPrefixLength: 24,
+                maxPrefixLength: steadyLimit,
+                allowComma: true
+            ) {
+                split = steadyClause
+            } else {
+                split = splitAtWordOrHardLimit(firstSentence, maxCharacters: steadyLimit)
+            }
+            chunks.append(split.prefix)
+            if !split.remainder.isEmpty {
+                remaining.insert(split.remainder, at: 0)
+            }
+        }
+
+        // 4. Pipelined steady chunks (Chunk 1..N): pack up to `steadyLimit`, splitting any oversized item strictly <= steadyLimit.
         var buffer = ""
-        for sentence in sentences {
-            if sentence.count > limit {
+        for item in remaining {
+            let trimmed = item.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+
+            if trimmed.count > steadyLimit {
                 if !buffer.isEmpty {
                     chunks.append(buffer)
                     buffer = ""
                 }
-                // Word-wrap overly long single sentence.
-                var wordBuf = ""
-                for word in sentence.split(separator: " ") {
-                    let w = String(word)
-                    if wordBuf.isEmpty {
-                        wordBuf = w
-                    } else if wordBuf.count + 1 + w.count <= limit {
-                        wordBuf += " " + w
-                    } else {
-                        chunks.append(wordBuf)
-                        wordBuf = w
-                    }
-                }
-                if !wordBuf.isEmpty { chunks.append(wordBuf) }
+                chunks.append(contentsOf: splitOversizedSegment(trimmed, maxCharacters: steadyLimit))
                 continue
             }
 
             if buffer.isEmpty {
-                buffer = sentence
-            } else if buffer.count + 1 + sentence.count <= limit {
-                buffer += " " + sentence
+                buffer = trimmed
+            } else if buffer.count + 1 + trimmed.count <= steadyLimit {
+                buffer += " " + trimmed
             } else {
                 chunks.append(buffer)
-                buffer = sentence
+                buffer = trimmed
             }
         }
         if !buffer.isEmpty {
             chunks.append(buffer)
         }
         return chunks
+    }
+
+    private static let spokenAbbreviations: Set<String> = [
+        "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "vs", "etc",
+        "e.g", "i.e", "eg", "ie", "fig", "no", "inc", "ltd", "approx", "dept", "est",
+    ]
+
+    private static func splitParagraphIntoSentences(_ paragraph: String) -> [String] {
+        var sentences: [String] = []
+        let chars = Array(paragraph)
+        var start = 0
+        var i = 0
+
+        func isClosingWrapper(_ ch: Character) -> Bool {
+            ch == "\"" || ch == "'" || ch == "\u{201D}" || ch == "\u{2019}" || ch == ")" || ch == "]"
+        }
+
+        func isOpeningWrapper(_ ch: Character) -> Bool {
+            ch == "\"" || ch == "'" || ch == "\u{201C}" || ch == "\u{2018}" || ch == "(" || ch == "["
+        }
+
+        func isTerminal(_ ch: Character) -> Bool {
+            ch == "." || ch == "!" || ch == "?" || ch == "\u{2026}"
+        }
+
+        while i < chars.count {
+            let ch = chars[i]
+            guard isTerminal(ch) else {
+                i += 1
+                continue
+            }
+
+            // Consume consecutive terminal punctuation (e.g. "...", "?!", "!!").
+            var end = i + 1
+            while end < chars.count && isTerminal(chars[end]) {
+                end += 1
+            }
+            let punctuationRun = String(chars[i..<end])
+            let hasOnlyPeriods = punctuationRun.allSatisfy { $0 == "." }
+
+            // For period(s), require end-of-paragraph or whitespace afterwards (avoids 3.14, v0.5.4, 127.0.0.1, foo.swift).
+            var trailingEnd = end
+            while trailingEnd < chars.count && isClosingWrapper(chars[trailingEnd]) {
+                trailingEnd += 1
+            }
+
+            let atParagraphEnd = trailingEnd >= chars.count
+            let followedByWhitespace = trailingEnd < chars.count && chars[trailingEnd].isWhitespace
+            guard atParagraphEnd || followedByWhitespace else {
+                i = trailingEnd
+                continue
+            }
+
+            // Suppress splits on single-letter initials and common abbreviations when more text follows.
+            if hasOnlyPeriods && punctuationRun.count == 1 && !atParagraphEnd {
+                var tokenStart = i
+                while tokenStart > start && !chars[tokenStart - 1].isWhitespace {
+                    tokenStart -= 1
+                }
+                while tokenStart < i && isOpeningWrapper(chars[tokenStart]) {
+                    tokenStart += 1
+                }
+                let precedingToken = String(chars[tokenStart..<i]).lowercased()
+                if (precedingToken.count == 1 && precedingToken.first?.isLetter == true)
+                    || spokenAbbreviations.contains(precedingToken)
+                {
+                    i = trailingEnd
+                    continue
+                }
+            }
+
+            let piece = String(chars[start..<trailingEnd]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !piece.isEmpty {
+                sentences.append(piece)
+            }
+            var nextStart = trailingEnd
+            while nextStart < chars.count && chars[nextStart].isWhitespace {
+                nextStart += 1
+            }
+            start = nextStart
+            i = nextStart
+        }
+
+        if start < chars.count {
+            let tail = String(chars[start...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !tail.isEmpty {
+                sentences.append(tail)
+            }
+        }
+        return sentences
+    }
+
+    private static func splitAtClauseBoundary(
+        _ text: String,
+        minPrefixLength: Int,
+        maxPrefixLength: Int,
+        allowComma: Bool
+    ) -> (prefix: String, remainder: String)? {
+        guard maxPrefixLength >= minPrefixLength else { return nil }
+        let chars = Array(text)
+
+        func rightmostStrongDelimiter() -> (prefix: String, remainder: String)? {
+            var best: (prefix: String, remainder: String)?
+            var i = 0
+            while i < chars.count {
+                let ch = chars[i]
+                var splitCandidate: (prefix: String, remainder: String)?
+                if ch == ";" || ch == ":" {
+                    // Only treat ':' or ';' as clause boundary when followed by whitespace (avoid URLs / times like 12:30).
+                    if i + 1 < chars.count && chars[i + 1].isWhitespace {
+                        let p = String(chars[0...i]).trimmingCharacters(in: .whitespacesAndNewlines)
+                        let r = String(chars[(i + 1)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                        splitCandidate = (p, r)
+                    }
+                } else if ch == "\u{2014}" || ch == "\u{2013}" { // em-dash / en-dash
+                    let p = String(chars[0..<i]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let r = String(chars[(i + 1)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    splitCandidate = (p, r)
+                } else if ch == "-",
+                          i > 0, i + 1 < chars.count,
+                          chars[i - 1].isWhitespace, chars[i + 1].isWhitespace
+                {
+                    let p = String(chars[0..<i]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let r = String(chars[(i + 1)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    splitCandidate = (p, r)
+                }
+
+                if let cand = splitCandidate,
+                   !cand.remainder.isEmpty,
+                   cand.prefix.count >= minPrefixLength,
+                   cand.prefix.count <= maxPrefixLength
+                {
+                    best = cand
+                } else if let cand = splitCandidate, cand.prefix.count > maxPrefixLength {
+                    break
+                }
+                i += 1
+            }
+            return best
+        }
+
+        if let strong = rightmostStrongDelimiter() {
+            return strong
+        }
+
+        guard allowComma else { return nil }
+        var bestComma: (prefix: String, remainder: String)?
+        var i = 0
+        while i < chars.count {
+            if chars[i] == ",", i + 1 < chars.count, chars[i + 1].isWhitespace {
+                let p = String(chars[0...i]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let r = String(chars[(i + 1)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !r.isEmpty && p.count >= minPrefixLength && p.count <= maxPrefixLength {
+                    bestComma = (p, r)
+                } else if p.count > maxPrefixLength {
+                    break
+                }
+            }
+            i += 1
+        }
+        return bestComma
+    }
+
+    private static func splitAtWordOrHardLimit(
+        _ text: String,
+        maxCharacters: Int
+    ) -> (prefix: String, remainder: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count > maxCharacters else {
+            return (trimmed, "")
+        }
+
+        let chars = Array(trimmed)
+        // Find the rightmost whitespace at or before maxCharacters so prefix stays within limit.
+        var lastSpace: Int?
+        for idx in 0..<min(maxCharacters + 1, chars.count) {
+            if chars[idx].isWhitespace {
+                lastSpace = idx
+            }
+        }
+        if let spaceIdx = lastSpace {
+            let p = String(chars[0..<spaceIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let r = String(chars[(spaceIdx + 1)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !p.isEmpty && p.count <= maxCharacters {
+                return (p, r)
+            }
+        }
+
+        // Single unbroken token longer than maxCharacters: hard-slice cleanly.
+        let p = String(chars[0..<maxCharacters])
+        let r = String(chars[maxCharacters...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return (p, r)
+    }
+
+    private static func splitOversizedSegment(_ text: String, maxCharacters: Int) -> [String] {
+        var result: [String] = []
+        var cursor = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        while cursor.count > maxCharacters {
+            let split: (prefix: String, remainder: String)
+            if let clause = splitAtClauseBoundary(
+                cursor,
+                minPrefixLength: 24,
+                maxPrefixLength: maxCharacters,
+                allowComma: true
+            ) {
+                split = clause
+            } else {
+                split = splitAtWordOrHardLimit(cursor, maxCharacters: maxCharacters)
+            }
+            guard !split.prefix.isEmpty else { break }
+            result.append(split.prefix)
+            cursor = split.remainder
+        }
+        if !cursor.isEmpty {
+            result.append(cursor)
+        }
+        return result
     }
 }
 
@@ -1356,6 +1636,53 @@ public enum PCM16WAVEncoder {
 
         for sample in mono16k {
             let clamped = max(-1.0, min(1.0, sample))
+            let scaled = Int16((clamped * 32767.0).rounded())
+            appendLE(scaled)
+        }
+
+        return data
+    }
+
+    /// Encodes mono floating-point audio as PCM16 little-endian RIFF/WAVE at the native `sampleRate`
+    /// (e.g. 44,100 Hz for Supertonic 3) without downsampling. Sanitizes non-finite samples to 0.
+    public static func encodeMonoWAV(samples: [Float], sampleRate: Int) -> Data {
+        let safeRate = UInt32(max(1_000, sampleRate))
+        let numChannels: UInt16 = 1
+        let bitsPerSample: UInt16 = 16
+        let byteRate: UInt32 = safeRate * UInt32(numChannels) * UInt32(bitsPerSample / 8)
+        let blockAlign: UInt16 = numChannels * (bitsPerSample / 8)
+        let dataSize: UInt32 = UInt32(samples.count * MemoryLayout<Int16>.size)
+        let riffChunkSize: UInt32 = 36 + dataSize
+
+        var data = Data(capacity: 44 + Int(dataSize))
+
+        func appendASCII(_ str: String) {
+            data.append(contentsOf: str.utf8)
+        }
+        func appendLE<T: FixedWidthInteger>(_ value: T) {
+            var le = value.littleEndian
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        }
+
+        appendASCII("RIFF")
+        appendLE(riffChunkSize)
+        appendASCII("WAVE")
+
+        appendASCII("fmt ")
+        appendLE(UInt32(16))
+        appendLE(UInt16(1))
+        appendLE(numChannels)
+        appendLE(safeRate)
+        appendLE(byteRate)
+        appendLE(blockAlign)
+        appendLE(bitsPerSample)
+
+        appendASCII("data")
+        appendLE(dataSize)
+
+        for sample in samples {
+            let finite = sample.isFinite ? sample : 0
+            let clamped = max(-1.0, min(1.0, finite))
             let scaled = Int16((clamped * 32767.0).rounded())
             appendLE(scaled)
         }
@@ -1483,6 +1810,15 @@ public final class LosslessAudioCaptureRingBuffer: @unchecked Sendable {
     private var queuedUtteranceWAVs: [Data] = []
     private var latestWAV: Data?
 
+    // Paired multi-track buffers for Layer 1 isolation + offline Layer 2 AEC3 benchmarking
+    private var liveRawMicSamples: [Float] = []
+    private var rawMicSampleRate: Double = PCM16WAVEncoder.targetSampleRate
+    private var rawMicStartHostTimeNs: UInt64?
+    private var liveSystemOutputSamples: [Float] = []
+    private var systemOutputStartHostTimeNs: UInt64?
+    private var queuedUtteranceAudios: [CapturedUtteranceAudio] = []
+    private var latestAudio: CapturedUtteranceAudio?
+
     public init(maxDurationSeconds: Double = 60.0, maxQueuedUtterances: Int = 8) {
         self.maxDurationSeconds = max(1.0, maxDurationSeconds)
         self.maxQueuedUtterances = max(1, maxQueuedUtterances)
@@ -1497,6 +1833,13 @@ public final class LosslessAudioCaptureRingBuffer: @unchecked Sendable {
         sampleRate = PCM16WAVEncoder.targetSampleRate
         queuedUtteranceWAVs.removeAll(keepingCapacity: false)
         latestWAV = nil
+        liveRawMicSamples.removeAll(keepingCapacity: false)
+        rawMicSampleRate = PCM16WAVEncoder.targetSampleRate
+        rawMicStartHostTimeNs = nil
+        liveSystemOutputSamples.removeAll(keepingCapacity: false)
+        systemOutputStartHostTimeNs = nil
+        queuedUtteranceAudios.removeAll(keepingCapacity: false)
+        latestAudio = nil
     }
 
     /// Synchronously appends mono audio from an `AVAudioPCMBuffer` in strict callback order.
@@ -1677,6 +2020,13 @@ public final class LosslessAudioCaptureRingBuffer: @unchecked Sendable {
     public func consumeNextUtteranceWAV() -> Data? {
         lock.lock()
         defer { lock.unlock() }
+        if !queuedUtteranceAudios.isEmpty {
+            let audio = queuedUtteranceAudios.removeFirst()
+            if !queuedUtteranceWAVs.isEmpty {
+                queuedUtteranceWAVs.removeFirst()
+            }
+            return audio.utteranceWAV
+        }
         if !queuedUtteranceWAVs.isEmpty {
             return queuedUtteranceWAVs.removeFirst()
         }
@@ -1688,6 +2038,277 @@ public final class LosslessAudioCaptureRingBuffer: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return latestWAV
+    }
+
+    /// Appends pre-isolation mono microphone samples along with the host clock timestamp of the first frame.
+    public func appendRawMicFloats(_ samples: [Float], sampleRate: Double, hostTimeNs: UInt64?) {
+        guard !samples.isEmpty, sampleRate.isFinite, sampleRate > 0 else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        if rawMicStartHostTimeNs == nil {
+            rawMicStartHostTimeNs = hostTimeNs
+        }
+        rawMicSampleRate = sampleRate
+        liveRawMicSamples.append(contentsOf: samples)
+        let maxSamples = max(16_000, Int((sampleRate * maxDurationSeconds).rounded(.up)))
+        if liveRawMicSamples.count > maxSamples {
+            let dropCount = liveRawMicSamples.count - maxSamples
+            liveRawMicSamples.removeFirst(dropCount)
+            if let anchor = rawMicStartHostTimeNs {
+                let dropNs = UInt64((Double(dropCount) / sampleRate * 1_000_000_000.0).rounded())
+                rawMicStartHostTimeNs = anchor &+ dropNs
+            }
+        }
+    }
+
+    /// Appends 16 kHz mono system speaker output samples captured via CoreAudio Process Tap.
+    public func appendSystemOutputFloats(_ samples: [Float], hostTimeNs: UInt64?) {
+        guard !samples.isEmpty else { return }
+        let sr = PCM16WAVEncoder.targetSampleRate
+        lock.lock()
+        defer { lock.unlock() }
+        if systemOutputStartHostTimeNs == nil {
+            systemOutputStartHostTimeNs = hostTimeNs
+        }
+        liveSystemOutputSamples.append(contentsOf: samples)
+        let maxSamples = max(16_000, Int((sr * maxDurationSeconds).rounded(.up)))
+        if liveSystemOutputSamples.count > maxSamples {
+            let dropCount = liveSystemOutputSamples.count - maxSamples
+            liveSystemOutputSamples.removeFirst(dropCount)
+            if let anchor = systemOutputStartHostTimeNs {
+                let dropNs = UInt64((Double(dropCount) / sr * 1_000_000_000.0).rounded())
+                systemOutputStartHostTimeNs = anchor &+ dropNs
+            }
+        }
+    }
+
+    /// Encodes a segmented utterance together with optional pre-isolation `rawMicWAV` and
+    /// host-clock-aligned `systemOutputWAV`, keeping both multi-track and legacy WAV queues in sync.
+    @discardableResult
+    public func recordUtteranceAudio(
+        samples: [Float],
+        sampleRate: Double = PCM16WAVEncoder.targetSampleRate,
+        diagnostics: CapturedAudioDiagnostics,
+        clearLiveBuffer: Bool = true
+    ) -> CapturedUtteranceAudio? {
+        guard !samples.isEmpty, sampleRate.isFinite, sampleRate > 0 else { return nil }
+        let utteranceWAV = PCM16WAVEncoder.encode16kHzMonoWAV(samples: samples, sourceSampleRate: sampleRate)
+
+        let rawCopy: [Float]
+        let rawSR: Double
+        let rawStartNs: UInt64?
+        let sysCopy: [Float]
+        let sysStartNs: UInt64?
+
+        lock.lock()
+        rawCopy = liveRawMicSamples
+        rawSR = rawMicSampleRate
+        rawStartNs = rawMicStartHostTimeNs
+        sysCopy = liveSystemOutputSamples
+        sysStartNs = systemOutputStartHostTimeNs
+        if clearLiveBuffer {
+            liveInt16Samples.removeAll(keepingCapacity: true)
+            liveFloatSamples.removeAll(keepingCapacity: true)
+            liveRawMicSamples.removeAll(keepingCapacity: true)
+            rawMicStartHostTimeNs = nil
+            liveSystemOutputSamples.removeAll(keepingCapacity: true)
+            systemOutputStartHostTimeNs = nil
+        }
+        lock.unlock()
+
+        let audio = Self.buildCapturedUtteranceAudio(
+            utteranceWAV: utteranceWAV,
+            utteranceSamples: samples,
+            utteranceSampleRate: sampleRate,
+            rawMicSamples: rawCopy,
+            rawMicSampleRate: rawSR,
+            rawMicStartHostTimeNs: rawStartNs,
+            systemOutputSamples: sysCopy,
+            systemOutputStartHostTimeNs: sysStartNs,
+            diagnostics: diagnostics
+        )
+
+        enqueueAudio(audio)
+        return audio
+    }
+
+    /// Snapshots accumulated live audio (used by streaming `AppleSpeechAnalyzerBackend`) into a
+    /// synchronized `CapturedUtteranceAudio` payload and optionally clears live buffers.
+    @discardableResult
+    public func snapshotCurrentUtteranceAudio(
+        diagnostics: CapturedAudioDiagnostics,
+        clearLiveBuffer: Bool = true
+    ) -> CapturedUtteranceAudio? {
+        lock.lock()
+        let wav: Data?
+        let utteranceFloats: [Float]
+        let sr = sampleRate
+        if isCapturingInt16 {
+            if liveInt16Samples.isEmpty {
+                wav = nil
+                utteranceFloats = []
+            } else {
+                let copy = liveInt16Samples
+                utteranceFloats = copy.map { Float($0) / 32768.0 }
+                wav = PCM16WAVEncoder.encodePCM16WAV(int16Samples: copy, sampleRate: sr)
+            }
+        } else {
+            if liveFloatSamples.isEmpty {
+                wav = nil
+                utteranceFloats = []
+            } else {
+                utteranceFloats = liveFloatSamples
+                wav = PCM16WAVEncoder.encode16kHzMonoWAV(samples: utteranceFloats, sourceSampleRate: sr)
+            }
+        }
+        let rawCopy = liveRawMicSamples
+        let rawSR = rawMicSampleRate
+        let rawStartNs = rawMicStartHostTimeNs
+        let sysCopy = liveSystemOutputSamples
+        let sysStartNs = systemOutputStartHostTimeNs
+        if clearLiveBuffer {
+            liveInt16Samples.removeAll(keepingCapacity: true)
+            liveFloatSamples.removeAll(keepingCapacity: true)
+            liveRawMicSamples.removeAll(keepingCapacity: true)
+            rawMicStartHostTimeNs = nil
+            liveSystemOutputSamples.removeAll(keepingCapacity: true)
+            systemOutputStartHostTimeNs = nil
+        }
+        lock.unlock()
+
+        guard let utteranceWAV = wav else { return nil }
+        let audio = Self.buildCapturedUtteranceAudio(
+            utteranceWAV: utteranceWAV,
+            utteranceSamples: utteranceFloats,
+            utteranceSampleRate: sr,
+            rawMicSamples: rawCopy,
+            rawMicSampleRate: rawSR,
+            rawMicStartHostTimeNs: rawStartNs,
+            systemOutputSamples: sysCopy,
+            systemOutputStartHostTimeNs: sysStartNs,
+            diagnostics: diagnostics
+        )
+        enqueueAudio(audio)
+        return audio
+    }
+
+    /// Enqueues an already-built `CapturedUtteranceAudio` payload (preserving FIFO across all 3 tracks).
+    public func enqueueCapturedAudio(_ audio: CapturedUtteranceAudio) {
+        enqueueAudio(audio)
+    }
+
+    /// Consumes the oldest finalized `CapturedUtteranceAudio` in strict FIFO order (falling back to `latestAudio`).
+    public func consumeNextUtteranceAudio() -> CapturedUtteranceAudio? {
+        lock.lock()
+        defer { lock.unlock() }
+        if !queuedUtteranceAudios.isEmpty {
+            let audio = queuedUtteranceAudios.removeFirst()
+            if !queuedUtteranceWAVs.isEmpty {
+                queuedUtteranceWAVs.removeFirst()
+            }
+            return audio
+        }
+        return latestAudio
+    }
+
+    /// Returns the most recently snapshotted `CapturedUtteranceAudio` without dequeuing.
+    public func latestCapturedAudio() -> CapturedUtteranceAudio? {
+        lock.lock()
+        defer { lock.unlock() }
+        return latestAudio
+    }
+
+    private func enqueueAudio(_ audio: CapturedUtteranceAudio) {
+        lock.lock()
+        latestAudio = audio
+        queuedUtteranceAudios.append(audio)
+        if queuedUtteranceAudios.count > maxQueuedUtterances {
+            queuedUtteranceAudios.removeFirst(queuedUtteranceAudios.count - maxQueuedUtterances)
+        }
+        latestWAV = audio.utteranceWAV
+        queuedUtteranceWAVs.append(audio.utteranceWAV)
+        if queuedUtteranceWAVs.count > maxQueuedUtterances {
+            queuedUtteranceWAVs.removeFirst(queuedUtteranceWAVs.count - maxQueuedUtterances)
+        }
+        lock.unlock()
+    }
+
+    private static func buildCapturedUtteranceAudio(
+        utteranceWAV: Data,
+        utteranceSamples: [Float],
+        utteranceSampleRate: Double,
+        rawMicSamples: [Float],
+        rawMicSampleRate: Double,
+        rawMicStartHostTimeNs: UInt64?,
+        systemOutputSamples: [Float],
+        systemOutputStartHostTimeNs: UInt64?,
+        diagnostics: CapturedAudioDiagnostics
+    ) -> CapturedUtteranceAudio {
+        let targetSR = PCM16WAVEncoder.targetSampleRate
+        let utterance16k = SileroCoreMLSpeechScorer.resampleTo16kHz(utteranceSamples, from: utteranceSampleRate)
+        let raw16k = rawMicSamples.isEmpty
+            ? []
+            : SileroCoreMLSpeechScorer.resampleTo16kHz(rawMicSamples, from: rawMicSampleRate)
+
+        var rawMicWAV: Data?
+        var referenceMic16k = utterance16k
+        var effectiveMicStartNs = rawMicStartHostTimeNs
+
+        let shouldSaveSeparateRawMic: Bool = {
+            guard let mode = diagnostics.audioProcessingMode?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !mode.isEmpty, mode != "raw"
+            else {
+                return false
+            }
+            return true
+        }()
+
+        if !raw16k.isEmpty {
+            // Trim raw mic tail to match utterance duration when the live buffer spans longer than the utterance.
+            if raw16k.count > utterance16k.count && !utterance16k.isEmpty {
+                let dropCount = raw16k.count - utterance16k.count
+                let trimmed = Array(raw16k.suffix(utterance16k.count))
+                referenceMic16k = trimmed
+                if let anchor = rawMicStartHostTimeNs {
+                    let dropNs = UInt64((Double(dropCount) / targetSR * 1_000_000_000.0).rounded())
+                    effectiveMicStartNs = anchor &+ dropNs
+                }
+                if shouldSaveSeparateRawMic {
+                    rawMicWAV = PCM16WAVEncoder.encode16kHzMonoWAV(samples: trimmed, sourceSampleRate: targetSR)
+                }
+            } else {
+                referenceMic16k = raw16k
+                if shouldSaveSeparateRawMic {
+                    rawMicWAV = PCM16WAVEncoder.encode16kHzMonoWAV(samples: raw16k, sourceSampleRate: targetSR)
+                }
+            }
+        }
+
+        let alignment = TimestampedAudioTimelineAligner.alignSystemOutput(
+            micSampleCount: referenceMic16k.count,
+            micStartHostTimeNs: effectiveMicStartNs,
+            systemSamples: systemOutputSamples,
+            systemStartHostTimeNs: systemOutputStartHostTimeNs,
+            sampleRate: targetSR
+        )
+
+        var systemOutputWAV: Data?
+        if let alignedSys = alignment.alignedSystemSamples, !alignedSys.isEmpty {
+            systemOutputWAV = PCM16WAVEncoder.encode16kHzMonoWAV(samples: alignedSys, sourceSampleRate: targetSR)
+        }
+
+        let updatedDiagnostics = diagnostics.withSystemOutputMetadata(
+            peakDBFS: alignment.peakDBFS,
+            alignmentOffsetMs: alignment.alignmentOffsetMs,
+            captured: systemOutputWAV != nil
+        )
+
+        return CapturedUtteranceAudio(
+            utteranceWAV: utteranceWAV,
+            rawMicWAV: rawMicWAV,
+            systemOutputWAV: systemOutputWAV,
+            diagnostics: updatedDiagnostics
+        )
     }
 }
 

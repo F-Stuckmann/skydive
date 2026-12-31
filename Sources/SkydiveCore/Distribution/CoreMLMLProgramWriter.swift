@@ -691,6 +691,11 @@ internal final class CoreMLBlobWriter {
         return off
     }
 
+    func writeFP32AsFP16Blob(_ values: [Float]) throws -> UInt64 {
+        let fp16 = values.map { Float16($0).bitPattern }
+        return try writeFP16Blob(bitPatterns: fp16)
+    }
+
     func finalize() throws {
         try handle.seek(toOffset: 0)
         var countLE = blobCount.littleEndian
@@ -931,7 +936,9 @@ internal final class MILFunctionBuilder {
         padType: String,
         pad: [Int],
         groups: Int,
-        outShape: [Int]
+        outShape: [Int],
+        dilationH: Int = 1,
+        dilationW: Int = 1
     ) -> String {
         let wShape = [outC, inCPerGroup, kH, kW]
         let wName: String
@@ -947,7 +954,7 @@ internal final class MILFunctionBuilder {
             ("strides", .name(addConstInt32Vec([strideH, strideW]))),
             ("pad_type", .name(addConstStringScalar(padType))),
             ("pad", .name(addConstInt32Vec(pad))),
-            ("dilations", .name(addConstInt32Vec([1, 1]))),
+            ("dilations", .name(addConstInt32Vec([dilationH, dilationW]))),
             ("groups", .name(addConstInt32Scalar(groups))),
         ]
         if let biasOffset {
@@ -1007,6 +1014,150 @@ internal final class MILFunctionBuilder {
 
     func addAbs(x: String, shape: [Int]) -> String {
         addUnary("abs", x: x, shape: shape)
+    }
+
+    func addRelu(x: String, shape: [Int]) -> String {
+        addUnary("relu", x: x, shape: shape)
+    }
+
+    func addTanh(x: String, shape: [Int]) -> String {
+        addUnary("tanh", x: x, shape: shape)
+    }
+
+    func addExp(x: String, shape: [Int]) -> String {
+        addUnary("exp", x: x, shape: shape)
+    }
+
+    func addLeakyRelu(x: String, alpha: Float, shape: [Int]) -> String {
+        let out = fresh("lrelu")
+        appendOp(
+            type: "leaky_relu",
+            inputs: [
+                ("x", .name(x)),
+                ("alpha", .name(addConstFP32Scalar(alpha))),
+            ],
+            outputs: [(out, shape, .float16)]
+        )
+        return out
+    }
+
+    func addPadConstantZero(x: String, pad: [Int], outShape: [Int]) -> String {
+        let out = fresh("pad")
+        appendOp(
+            type: "pad",
+            inputs: [
+                ("x", .name(x)),
+                ("pad", .name(addConstInt32Vec(pad))),
+                ("mode", .name(addConstStringScalar("constant"))),
+                ("constant_val", .name(addConstFP16Scalar(Float16(0.0)))),
+            ],
+            outputs: [(out, outShape, .float16)]
+        )
+        return out
+    }
+
+    func addTile(x: String, reps: [Int], outShape: [Int]) -> String {
+        let out = fresh("tile")
+        appendOp(
+            type: "tile",
+            inputs: [
+                ("x", .name(x)),
+                ("reps", .name(addConstInt32Vec(reps))),
+            ],
+            outputs: [(out, outShape, .float16)]
+        )
+        return out
+    }
+
+    /// ANE-native replicate padding along W (axis 3) of 4D NCHW `[B, C, H, W]` using slice/tile/concat.
+    func addReplicatePadW(x: String, shape: [Int], padLeft: Int, padRight: Int) -> String {
+        if padLeft <= 0 && padRight <= 0 {
+            return x
+        }
+        let b = shape[0]
+        let c = shape[1]
+        let h = shape[2]
+        let w = shape[3]
+        var parts: [String] = []
+        let maskKeepAll = addConstBoolVec([true, true, true, false])
+
+        if padLeft > 0 {
+            let leftEl = addSliceByIndex(
+                x: x,
+                beginConst: addConstInt32Vec([0, 0, 0, 0]),
+                endConst: addConstInt32Vec([b, c, h, 1]),
+                beginMaskConst: maskKeepAll,
+                endMaskConst: maskKeepAll,
+                outShape: [b, c, h, 1]
+            )
+            if padLeft <= 4 {
+                parts.append(contentsOf: Array(repeating: leftEl, count: padLeft))
+            } else {
+                parts.append(addTile(x: leftEl, reps: [1, 1, 1, padLeft], outShape: [b, c, h, padLeft]))
+            }
+        }
+
+        parts.append(x)
+
+        if padRight > 0 {
+            let rightEl = addSliceByIndex(
+                x: x,
+                beginConst: addConstInt32Vec([0, 0, 0, w - 1]),
+                endConst: addConstInt32Vec([b, c, h, w]),
+                beginMaskConst: maskKeepAll,
+                endMaskConst: maskKeepAll,
+                outShape: [b, c, h, 1]
+            )
+            if padRight <= 4 {
+                parts.append(contentsOf: Array(repeating: rightEl, count: padRight))
+            } else {
+                parts.append(addTile(x: rightEl, reps: [1, 1, 1, padRight], outShape: [b, c, h, padRight]))
+            }
+        }
+
+        return addConcat(
+            values: parts,
+            axisConst: addConstInt32Scalar(3),
+            interleaveConst: addConstBoolScalar(false),
+            outShape: [b, c, h, w + padLeft + padRight]
+        )
+    }
+
+    /// Scale-invariant amax FP16-safe LayerNorm over channel axis 1 of `[B, C, 1, T]`,
+    /// matching `LayerNormNCHW(fp16_safe=True)` in `scripts/build_supertonic3_ane.py`.
+    func addLayerNormNCHWFP16Safe(
+        x: String,
+        weightOffset: UInt64,
+        biasOffset: UInt64,
+        batchSize: Int,
+        channels: Int,
+        seqLen: Int,
+        eps: Float16 = Float16(1e-6),
+        minAmax: Float16 = Float16(1e-4)
+    ) -> String {
+        let shape = [batchSize, channels, 1, seqLen]
+        let reducedShape = [batchSize, 1, 1, seqLen]
+        let axes = addConstInt32Vec([1])
+        let keepDims = addConstBoolScalar(true)
+        let mean = addReduceMean(x: x, axesConst: axes, keepDimsConst: keepDims, outShape: reducedShape)
+        let d = addBinary("sub", lhs: x, rhs: mean, shape: shape)
+        let maxAbs = addReduceMax(x: addAbs(x: d, shape: shape), axesConst: axes, keepDimsConst: keepDims, outShape: reducedShape)
+        let amax = addMaximum(lhs: maxAbs, rhs: addConstFP16Scalar(minAmax), shape: reducedShape)
+        let ds = addRealDiv(lhs: d, rhs: amax, shape: shape)
+        let sq = addBinary("mul", lhs: ds, rhs: ds, shape: shape)
+        let varS = addReduceMean(x: sq, axesConst: axes, keepDimsConst: keepDims, outShape: reducedShape)
+        let varEps = addBinary("add", lhs: varS, rhs: addConstFP16Scalar(eps), shape: reducedShape)
+        let rstd = fresh("ln_rstd")
+        appendOp(
+            type: "rsqrt",
+            inputs: [("x", .name(varEps)), ("epsilon", .name(addConstFP32Scalar(1e-12)))],
+            outputs: [(rstd, reducedShape, .float16)]
+        )
+        let norm = addBinary("mul", lhs: ds, rhs: rstd, shape: shape)
+        let w = addBlobConst(offset: weightOffset, shape: [1, channels, 1, 1], dtype: .float16)
+        let b = addBlobConst(offset: biasOffset, shape: [1, channels, 1, 1], dtype: .float16)
+        let scaled = addBinary("mul", lhs: norm, rhs: w, shape: shape)
+        return addBinary("add", lhs: scaled, rhs: b, shape: shape)
     }
 
     func addGelu(x: String, shape: [Int]) -> String {
@@ -1412,6 +1563,48 @@ internal enum CoreMLProtoHelpers {
         v.writeMessageData(field: 2, encodeValueType(shape: shape, dtype: dtype, isState: false))
         v.writeMessage(field: 5, bf)
         return v.data
+    }
+}
+
+internal enum CoreMLMultiFunctionPackageWriter {
+    struct FunctionSpec {
+        let name: String
+        let inputs: [(String, [Int])]
+        let outputs: [(String, [Int])]
+        let builder: MILFunctionBuilder
+    }
+
+    static func encodeModel(
+        description: String,
+        defaultFunctionName: String,
+        functions: [FunctionSpec]
+    ) -> Data {
+        var model = ProtoEncoder()
+        model.writeInt32(field: 1, value: 9) // CoreML8 / iOS 18 / macOS 15 multi-function
+
+        var desc = ProtoEncoder()
+        var prog = ProtoEncoder()
+        prog.writeInt64(field: 1, value: 1)
+
+        for fn in functions {
+            prog.writeMapEntry(field: 2, key: fn.name, value: fn.builder.encodeFunction())
+
+            var fnDesc = ProtoEncoder()
+            fnDesc.writeString(field: 1, value: fn.name)
+            for (inName, inShape) in fn.inputs {
+                fnDesc.writeMessage(field: 2, CoreMLProtoHelpers.encodeFeatureDesc(name: inName, shape: inShape, isState: false))
+            }
+            for (outName, outShape) in fn.outputs {
+                fnDesc.writeMessage(field: 3, CoreMLProtoHelpers.encodeFeatureDesc(name: outName, shape: outShape, isState: false))
+            }
+            desc.writeMessage(field: 20, fnDesc)
+        }
+
+        desc.writeString(field: 21, value: defaultFunctionName)
+        desc.writeMessage(field: 100, CoreMLProtoHelpers.encodeMetadata(description: description))
+        model.writeMessage(field: 2, desc)
+        model.writeMessage(field: 502, prog)
+        return model.data
     }
 }
 

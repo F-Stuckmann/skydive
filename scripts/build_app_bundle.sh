@@ -3,9 +3,15 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CONFIG="release"
-INSTALL_DIR="${HOME}/Applications"
+if [[ -w "/Applications" ]]; then
+  INSTALL_DIR="/Applications"
+else
+  INSTALL_DIR="${HOME}/Applications"
+fi
 MACQ_LANE="cpu"
 INSTALL_LAUNCH_AGENT="1"
+LAUNCH_APP="1"
+EXPLICIT_LAUNCH="0"
 RELEASE_BUNDLE="0"
 SIGN_IDENTITY="local"
 GITHUB_REPO="${SKYDIVE_GITHUB_REPO:-F-Stuckmann/skydive}"
@@ -34,9 +40,17 @@ while [[ $# -gt 0 ]]; do
       INSTALL_LAUNCH_AGENT="0"
       shift
       ;;
+    --no-launch)
+      LAUNCH_APP="0"
+      EXPLICIT_LAUNCH="1"
+      shift
+      ;;
     --release-bundle)
       RELEASE_BUNDLE="1"
       INSTALL_LAUNCH_AGENT="0"
+      if [[ "${EXPLICIT_LAUNCH}" == "0" ]]; then
+        LAUNCH_APP="0"
+      fi
       shift
       ;;
     --sign-identity)
@@ -79,7 +93,7 @@ if [[ -z "${VERSION}" && -f "${REPO_ROOT}/VERSION" ]]; then
   VERSION="$(tr -d '[:space:]' < "${REPO_ROOT}/VERSION")"
 fi
 if [[ -z "${VERSION}" ]]; then
-  VERSION="0.2.0"
+  VERSION="0.5.0"
 fi
 VERSION="${VERSION#v}"
 
@@ -105,7 +119,16 @@ if [[ -n "${SCRATCH_PATH}" ]]; then
 fi
 
 APP_BUNDLE="${INSTALL_DIR}/Skydive.app"
-CONTENTS_DIR="${APP_BUNDLE}/Contents"
+BUNDLE_ID="com.skydive.macos"
+TMP_STAGE_ROOT=""
+if [[ "${RELEASE_BUNDLE}" == "0" ]]; then
+  TMP_STAGE_ROOT="$(mktemp -d /tmp/skydive-local-stage-XXXXXX)"
+  trap 'rm -rf "${TMP_STAGE_ROOT}"' EXIT
+  STAGED_APP="${TMP_STAGE_ROOT}/Skydive.app"
+else
+  STAGED_APP="${APP_BUNDLE}"
+fi
+CONTENTS_DIR="${STAGED_APP}/Contents"
 MACOS_DIR="${CONTENTS_DIR}/MacOS"
 HELPERS_DIR="${CONTENTS_DIR}/Helpers"
 RESOURCES_DIR="${CONTENTS_DIR}/Resources"
@@ -136,7 +159,7 @@ if [[ ! -x "${CLI_BIN_PATH}" ]]; then
   exit 1
 fi
 
-echo "Packaging ${APP_BUNDLE}..."
+echo "Packaging ${STAGED_APP} (target: ${APP_BUNDLE})..."
 mkdir -p "${MACOS_DIR}" "${HELPERS_DIR}" "${RESOURCES_DIR}"
 rm -f "${MACOS_DIR}/skydive-app" "${MACOS_DIR}/skydive"
 cp -f "${APP_BIN_PATH}" "${MACOS_DIR}/skydive-app"
@@ -207,6 +230,8 @@ cat > "${CONTENTS_DIR}/Info.plist" <<PLIST
 ${REPO_ROOT_PLIST_ENTRY}
     <key>NSMicrophoneUsageDescription</key>
     <string>Skydive records your voice locally when you press Fn + Space to dictate text at your cursor.</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>Skydive optionally captures synchronized system speaker audio during dictation so flagged clips retain playback reference for offline music isolation evaluation.</string>
     <key>NSSpeechRecognitionUsageDescription</key>
     <string>Skydive uses on-device Apple Speech recognition as an automatic local fallback for dictation.</string>
     <key>NSAppleEventsUsageDescription</key>
@@ -217,13 +242,13 @@ ${REPO_ROOT_PLIST_ENTRY}
 </plist>
 PLIST
 
-# Sign binaries and outer bundle cleanly according to --sign-identity
+# Sign binaries and staged bundle cleanly according to --sign-identity
 if [[ "${SIGN_IDENTITY}" == "adhoc" ]]; then
   if [[ -x "${METAL_HELPER_OUT}" ]]; then
     codesign --force --sign - "${METAL_HELPER_OUT}"
   fi
   codesign --force --sign - "${MACOS_DIR}/skydive"
-  codesign --force --deep --sign - --identifier "com.skydive.macos" "${APP_BUNDLE}"
+  codesign --force --deep --sign - --identifier "${BUNDLE_ID}" "${STAGED_APP}"
   SIGNED_DESC="adhoc"
 elif [[ "${SIGN_IDENTITY}" == "local" ]]; then
   # Sign with a persistent local Code Signing identity (instead of ad-hoc `--sign -`)
@@ -231,16 +256,16 @@ elif [[ "${SIGN_IDENTITY}" == "local" ]]; then
   # rather than per-build `cdhash` — preserving macOS Accessibility & Microphone permissions
   # across every future rebuild and reinstall.
   CERT_SHA1="$("${REPO_ROOT}/scripts/ensure_codesign_identity.sh")"
-  DESIGNATED_REQ="designated => identifier \"com.skydive.macos\" and certificate leaf = H\"${CERT_SHA1}\""
+  DESIGNATED_REQ="designated => identifier \"${BUNDLE_ID}\" and certificate leaf = H\"${CERT_SHA1}\""
   if [[ -x "${METAL_HELPER_OUT}" ]]; then
     codesign --force --sign "${CERT_SHA1}" "${METAL_HELPER_OUT}"
   fi
   codesign --force --sign "${CERT_SHA1}" "${MACOS_DIR}/skydive"
   codesign --force --deep \
     --sign "${CERT_SHA1}" \
-    --identifier "com.skydive.macos" \
+    --identifier "${BUNDLE_ID}" \
     --requirements "=${DESIGNATED_REQ}" \
-    "${APP_BUNDLE}"
+    "${STAGED_APP}"
   SIGNED_DESC="local:${CERT_SHA1}"
 else
   # Explicit Developer ID or custom keychain identity
@@ -250,25 +275,71 @@ else
   codesign --force --options runtime --timestamp --sign "${SIGN_IDENTITY}" "${MACOS_DIR}/skydive"
   codesign --force --deep --options runtime --timestamp \
     --sign "${SIGN_IDENTITY}" \
-    --identifier "com.skydive.macos" \
-    "${APP_BUNDLE}"
+    --identifier "${BUNDLE_ID}" \
+    "${STAGED_APP}"
   SIGNED_DESC="${SIGN_IDENTITY}"
 fi
 
-codesign --verify --deep --strict "${APP_BUNDLE}"
+codesign --verify --deep --strict "${STAGED_APP}"
+
+if [[ "${RELEASE_BUNDLE}" == "0" ]]; then
+  # Stop LaunchAgent FIRST (before pkill) so KeepAlive never respawns a duplicate while swapping.
+  UID_NUM="$(id -u)"
+  if launchctl print "gui/${UID_NUM}/${BUNDLE_ID}" >/dev/null 2>&1; then
+    launchctl bootout "gui/${UID_NUM}/${BUNDLE_ID}" 2>/dev/null || true
+  fi
+  # Cancel any leftover background self-updater builds and terminate all running Skydive instances.
+  pkill -f 'skydive-update-' 2>/dev/null || true
+  if pgrep -x skydive-app >/dev/null 2>&1; then
+    pkill -x skydive-app 2>/dev/null || true
+    for _ in $(seq 1 20); do
+      if ! pgrep -x skydive-app >/dev/null 2>&1; then break; fi
+      sleep 0.25
+    done
+  fi
+
+  # Atomically swap staged bundle into canonical APP_BUNDLE (overwriting any GitHub package install).
+  mkdir -p "${INSTALL_DIR}"
+  BACKUP_APP="${TMP_STAGE_ROOT}/Skydive.app.bak"
+  rm -rf "${BACKUP_APP}"
+  if [[ -e "${APP_BUNDLE}" ]]; then
+    mv "${APP_BUNDLE}" "${BACKUP_APP}"
+  fi
+  if ! mv "${STAGED_APP}" "${APP_BUNDLE}"; then
+    if [[ -e "${BACKUP_APP}" ]]; then
+      mv "${BACKUP_APP}" "${APP_BUNDLE}"
+    fi
+    echo "Failed to swap Skydive.app into ${APP_BUNDLE}" >&2
+    exit 1
+  fi
+  rm -rf "${BACKUP_APP}"
+
+  # Enforce single canonical install: remove any stale duplicate in the other Applications folder.
+  for OTHER_APP in "/Applications/Skydive.app" "${HOME}/Applications/Skydive.app"; do
+    if [[ "${OTHER_APP}" != "${APP_BUNDLE}" && -d "${OTHER_APP}" ]]; then
+      rm -rf "${OTHER_APP}"
+      echo "Removed duplicate Skydive.app at ${OTHER_APP} (canonical install: ${APP_BUNDLE})"
+    fi
+  done
+
+  # Symlink `skydive` CLI to the canonical bundle.
+  mkdir -p "${HOME}/.local/bin"
+  ln -sf "${APP_BUNDLE}/Contents/MacOS/skydive" "${HOME}/.local/bin/skydive"
+fi
+
 echo "Built and signed (${SIGNED_DESC}) v${VERSION} (${GIT_COMMIT}): ${APP_BUNDLE}"
 
 if [[ "${RELEASE_BUNDLE}" == "0" && -n "${OLD_DESIGNATED_REQ}" ]]; then
   NEW_DESIGNATED_REQ="$(codesign -dr - "${APP_BUNDLE}" 2>&1 | sed -n 's/^.*designated => //p' | head -n 1 || true)"
   if [[ -n "${NEW_DESIGNATED_REQ}" && "${OLD_DESIGNATED_REQ}" != "${NEW_DESIGNATED_REQ}" ]]; then
-    echo "Code signing designated requirement changed; resetting stale Accessibility TCC entry for com.skydive.macos..."
-    /usr/bin/tccutil reset Accessibility com.skydive.macos || true
+    echo "Code signing designated requirement changed; resetting stale Accessibility TCC entry for ${BUNDLE_ID}..."
+    /usr/bin/tccutil reset Accessibility "${BUNDLE_ID}" || true
   fi
 fi
 
 if [[ "${INSTALL_LAUNCH_AGENT}" == "1" ]]; then
   LAUNCH_AGENTS_DIR="${HOME}/Library/LaunchAgents"
-  LAUNCH_AGENT_LABEL="com.skydive.macos"
+  LAUNCH_AGENT_LABEL="${BUNDLE_ID}"
   LAUNCH_AGENT_PLIST="${LAUNCH_AGENTS_DIR}/${LAUNCH_AGENT_LABEL}.plist"
   LOG_DIR="${HOME}/.skydive/logs"
   mkdir -p "${LAUNCH_AGENTS_DIR}" "${LOG_DIR}"
@@ -282,7 +353,7 @@ if [[ "${INSTALL_LAUNCH_AGENT}" == "1" ]]; then
   <string>${LAUNCH_AGENT_LABEL}</string>
   <key>ProgramArguments</key>
   <array>
-    <string>${MACOS_DIR}/skydive-app</string>
+    <string>${APP_BUNDLE}/Contents/MacOS/skydive-app</string>
   </array>
   <key>RunAtLoad</key>
   <true/>
@@ -304,4 +375,16 @@ if [[ "${INSTALL_LAUNCH_AGENT}" == "1" ]]; then
 LAUNCHPLIST
 
   echo "Installed LaunchAgent: ${LAUNCH_AGENT_PLIST}"
+fi
+
+if [[ "${RELEASE_BUNDLE}" == "0" && "${LAUNCH_APP}" == "1" ]]; then
+  LAUNCH_AGENT_PLIST="${HOME}/Library/LaunchAgents/${BUNDLE_ID}.plist"
+  if [[ "${INSTALL_LAUNCH_AGENT}" == "1" && -f "${LAUNCH_AGENT_PLIST}" ]]; then
+    launchctl bootstrap "gui/$(id -u)" "${LAUNCH_AGENT_PLIST}" 2>/dev/null \
+      || launchctl kickstart -k "gui/$(id -u)/${BUNDLE_ID}" 2>/dev/null \
+      || open "${APP_BUNDLE}"
+  else
+    open "${APP_BUNDLE}"
+  fi
+  echo "Launched single Skydive instance: ${APP_BUNDLE}"
 fi

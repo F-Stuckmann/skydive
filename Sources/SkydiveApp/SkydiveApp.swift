@@ -26,6 +26,12 @@ struct SkydiveMacApp: App {
                     appDelegate.startHotkeyRecording(for: target)
                 },
                 onCancelHotkeyRecording: { appDelegate.cancelHotkeyRecording() },
+                onResetActionHotkey: { action in
+                    appDelegate.resetActionHotkey(action)
+                },
+                onReadSelectedText: {
+                    appDelegate.triggerReadSelectedText()
+                },
                 onAssignPendingCapture: { keyboard in
                     appDelegate.assignPendingCapture(to: keyboard)
                 },
@@ -92,10 +98,11 @@ private struct SkydiveMenuBarLabel: View {
         let shortcut = viewModel.activeHotkeySummary
         if viewModel.state.isListening { return "Skydive: Listening (press \(shortcut) to stop)" }
         if viewModel.state.isProcessing { return "Skydive: \(viewModel.state.lastOverlayMessage)" }
+        if viewModel.state.isSpeaking { return "Skydive: Reading aloud (press \(viewModel.readSelectedTextHotkeySummary) to stop)" }
         if !viewModel.accessibilityTrusted || !viewModel.hotkeyTapActive {
             return "Skydive: Grant Accessibility permission to enable \(shortcut) dictation"
         }
-        return "Skydive: Ready (\(shortcut) to dictate)"
+        return "Skydive: Ready (\(shortcut) to dictate · \(viewModel.readSelectedTextHotkeySummary) to read)"
     }
 }
 
@@ -128,13 +135,26 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
     private var activeModelDownloadTask: Task<Void, Never>?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let bundleID = Bundle.main.bundleIdentifier ?? SkydiveBuildInfo.defaultBundleIdentifier
+        let currentPID = ProcessInfo.processInfo.processIdentifier
+        let hasOtherRunningInstance = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+            .contains { $0.processIdentifier != currentPID && !$0.isTerminated }
+        if hasOtherRunningInstance {
+            SkydiveRuntimeLogger.shared.info(
+                "app",
+                "duplicate Skydive instance detected; terminating duplicate pid=\(currentPID)"
+            )
+            NSApplication.shared.terminate(nil)
+            return
+        }
+
         NSApp.setActivationPolicy(.accessory)
         SkydiveRuntimeLogger.shared.configure(mirrorToStderr: true, enabled: true)
         SkydivePerformanceLogger.shared.configure(enabled: true, mirrorSummaryToRuntimeLog: true)
         viewModel.orchestrator.logSessionPerformanceHeader(reason: "launch")
         SkydiveRuntimeLogger.shared.info(
             "app",
-            "launched logFile=\"\(SkydiveRuntimeLogger.shared.currentLogFileURL.path)\" perfLog=\"\(SkydivePerformanceLogger.shared.currentLogFileURL.path)\" stt=\"\(viewModel.state.activeSpeechBackendName)\" llm=\"\(viewModel.state.activeBackendName)\""
+            "launched logFile=\"\(SkydiveRuntimeLogger.shared.currentLogFileURL.path)\" perfLog=\"\(SkydivePerformanceLogger.shared.currentLogFileURL.path)\" stt=\"\(viewModel.state.activeSpeechBackendName)\" tts=\"\(viewModel.state.activeSpeechOutputBackendName)\" llm=\"\(viewModel.state.activeBackendName)\""
         )
 
         let panel = NonActivatingHUDPanel(
@@ -185,6 +205,17 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
                     if await self.viewModel.orchestrator.flagLastInteraction(source: .globalHotkey) != nil {
                         self.hudPanel?.showWithoutActivating()
                         self.viewModel.isHUDVisible = true
+                    }
+                }
+            case .readSelectedText:
+                if let stopToken = self.viewModel.orchestrator.beginImmediateStopReadingIfActive() {
+                    Task(priority: .high) {
+                        await self.viewModel.orchestrator.finishImmediateStopReading(token: stopToken)
+                    }
+                } else {
+                    Task(priority: .userInitiated) { @MainActor [weak self] in
+                        guard let self else { return }
+                        _ = await self.viewModel.orchestrator.handleReadSelectedTextHotkey()
                     }
                 }
             }
@@ -696,13 +727,32 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
         viewModel.karabinerConfigDetected = KarabinerHotkeySync.isKarabinerConfigPresent()
     }
 
-    func startHotkeyRecording(for targetKeyboard: AttachedKeyboardInfo?) {
+    func triggerReadSelectedText() {
+        if let stopToken = viewModel.orchestrator.beginImmediateStopReadingIfActive() {
+            Task(priority: .high) { [weak self] in
+                guard let self else { return }
+                await self.viewModel.orchestrator.finishImmediateStopReading(token: stopToken)
+            }
+            return
+        }
+        Task(priority: .userInitiated) { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await self.viewModel.orchestrator.handleReadSelectedTextHotkey()
+        }
+    }
+
+    func startHotkeyRecording(for target: HotkeyRecordingTarget) {
         guard hotkeyManager.isFnSpaceTapActive else {
             viewModel.hotkeyStatusFeedback = "Grant Accessibility permission to record hotkeys."
             return
         }
         refreshAttachedKeyboards()
-        viewModel.recordingTargetKeyboard = targetKeyboard
+        viewModel.recordingTarget = target
+        if case .keyboardOverride(let kb) = target {
+            viewModel.recordingTargetKeyboard = kb
+        } else {
+            viewModel.recordingTargetKeyboard = nil
+        }
         viewModel.pendingManualKeyboardCapture = nil
         viewModel.hotkeyStatusFeedback = nil
         viewModel.isRecordingHotkey = true
@@ -715,8 +765,15 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
     func cancelHotkeyRecording() {
         hotkeyManager.cancelRecording(notify: false)
         viewModel.isRecordingHotkey = false
+        viewModel.recordingTarget = nil
         viewModel.recordingTargetKeyboard = nil
         viewModel.pendingManualKeyboardCapture = nil
+    }
+
+    func resetActionHotkey(_ action: SkydiveHotkeyTrigger) {
+        var updated = viewModel.hotkeyConfig
+        updated.resetChord(for: action)
+        applyAndPersistHotkeyConfig(updated, feedback: "Reset \(action.displayName) to \(updated.displayShortcut(for: action)).")
     }
 
     func assignPendingCapture(to keyboard: AttachedKeyboardInfo) {
@@ -751,6 +808,7 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
         switch event {
         case .cancelled:
             viewModel.isRecordingHotkey = false
+            viewModel.recordingTarget = nil
             viewModel.recordingTargetKeyboard = nil
             viewModel.hotkeyStatusFeedback = "Recording cancelled."
 
@@ -759,29 +817,50 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
 
         case .captured(let capture):
             viewModel.isRecordingHotkey = false
-            let explicitTarget = viewModel.recordingTargetKeyboard
+            let activeTarget = viewModel.recordingTarget ?? .autoDetectPrimaryKeyboard
+            viewModel.recordingTarget = nil
             viewModel.recordingTargetKeyboard = nil
 
-            if let target = explicitTarget {
-                saveKeyboardOverride(capture: capture, device: target.device, deviceName: target.productName)
-            } else if let detected = capture.detectedDevice {
-                let name = capture.detectedDeviceName
-                    ?? viewModel.attachedKeyboards.first(where: { $0.device == detected })?.productName
-                    ?? (detected.isBuiltIn ? "Apple Internal Keyboard" : "Keyboard (\(detected.vendorID):\(detected.productID))")
-                saveKeyboardOverride(capture: capture, device: detected, deviceName: name, autoDetected: true)
-            } else if viewModel.attachedKeyboards.count == 1, let single = viewModel.attachedKeyboards.first {
-                saveKeyboardOverride(capture: capture, device: single.device, deviceName: single.productName, autoDetected: true)
-            } else if !viewModel.attachedKeyboards.isEmpty {
-                // Karabiner virtualized the HID stream while multiple keyboards are attached;
-                // let the user confirm which physical keyboard with 1 click.
-                viewModel.pendingManualKeyboardCapture = capture
-                viewModel.hotkeyStatusFeedback =
-                    "Recorded \(capture.chord.displayName) — Karabiner masked source keyboard. Pick keyboard:"
-            } else {
+            switch activeTarget {
+            case .action(let trigger):
+                let optSide = SkydiveHotkeyConfiguration.normalizedOptionSide(
+                    for: capture.chord.modifiers,
+                    rawSide: capture.optionSide
+                )
                 var updated = viewModel.hotkeyConfig
-                updated.defaultPrimaryChord = capture.chord
-                updated.defaultOptionSide = capture.optionSide
-                applyAndPersistHotkeyConfig(updated, feedback: "Updated default hotkey to \(capture.chord.displayName).")
+                if let conflict = updated.conflictingAction(for: capture.chord, optionSide: optSide, excluding: trigger) {
+                    viewModel.hotkeyStatusFeedback =
+                        "Shortcut \(capture.chord.displayName) is already assigned to \(conflict.displayName)."
+                    return
+                }
+                updated.setChord(capture.chord, optionSide: optSide, for: trigger)
+                applyAndPersistHotkeyConfig(
+                    updated,
+                    feedback: "Saved \(trigger.displayName) → \(updated.displayShortcut(for: trigger))"
+                )
+
+            case .keyboardOverride(let target):
+                saveKeyboardOverride(capture: capture, device: target.device, deviceName: target.productName)
+
+            case .autoDetectPrimaryKeyboard:
+                if let detected = capture.detectedDevice {
+                    let name = capture.detectedDeviceName
+                        ?? viewModel.attachedKeyboards.first(where: { $0.device == detected })?.productName
+                        ?? (detected.isBuiltIn ? "Apple Internal Keyboard" : "Keyboard (\(detected.vendorID):\(detected.productID))")
+                    saveKeyboardOverride(capture: capture, device: detected, deviceName: name, autoDetected: true)
+                } else if viewModel.attachedKeyboards.count == 1, let single = viewModel.attachedKeyboards.first {
+                    saveKeyboardOverride(capture: capture, device: single.device, deviceName: single.productName, autoDetected: true)
+                } else if !viewModel.attachedKeyboards.isEmpty {
+                    // Karabiner virtualized the HID stream while multiple keyboards are attached;
+                    // let the user confirm which physical keyboard with 1 click.
+                    viewModel.pendingManualKeyboardCapture = capture
+                    viewModel.hotkeyStatusFeedback =
+                        "Recorded \(capture.chord.displayName) — Karabiner masked source keyboard. Pick keyboard:"
+                } else {
+                    var updated = viewModel.hotkeyConfig
+                    updated.setChord(capture.chord, optionSide: capture.optionSide, for: .primaryVoiceToggle)
+                    applyAndPersistHotkeyConfig(updated, feedback: "Updated default hotkey to \(updated.displayShortcut(for: .primaryVoiceToggle)).")
+                }
             }
         }
     }

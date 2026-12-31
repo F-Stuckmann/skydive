@@ -164,6 +164,7 @@ public final class FlaggedDatasetCuratorViewModel: ObservableObject {
     @Published public var draftExpectedTranscript: String = ""
     @Published public var draftUserNote: String = ""
     @Published public var draftSelectedCandidateModelID: String?
+    @Published public var selectedAudioTrack: FlaggedDatasetCurator.FlaggedAudioTrack = .isolated
     @Published public private(set) var isPreprocessing: Bool = false
     @Published public private(set) var preprocessProgress: CurationPreprocessProgress?
     @Published public var statusMessage: String?
@@ -248,7 +249,22 @@ public final class FlaggedDatasetCuratorViewModel: ObservableObject {
 
     public var selectedAudioURL: URL? {
         guard let selectedCase else { return nil }
-        return curator.resolveAudioURL(for: selectedCase)
+        return curator.resolveAudioURL(for: selectedCase, track: selectedAudioTrack)
+            ?? curator.resolveAudioURL(for: selectedCase, track: .isolated)
+    }
+
+    public var availableAudioTracksForSelectedCase: [FlaggedDatasetCurator.FlaggedAudioTrack] {
+        guard let selectedCase else { return [] }
+        return curator.availableAudioTracks(for: selectedCase)
+    }
+
+    public func selectAudioTrack(_ track: FlaggedDatasetCurator.FlaggedAudioTrack) {
+        selectedAudioTrack = track
+        guard let item = selectedCase else {
+            audioPlayer.load(url: nil)
+            return
+        }
+        audioPlayer.load(url: curator.resolveAudioURL(for: item, track: track))
     }
 
     public var selectedConsensus: TranscriptConsensusResult? {
@@ -309,7 +325,10 @@ public final class FlaggedDatasetCuratorViewModel: ObservableObject {
         draftUserNote = item.userNote ?? ""
         draftSelectedCandidateModelID = item.selectedCandidateModelID
         if reloadAudio {
-            audioPlayer.load(url: curator.resolveAudioURL(for: item))
+            if curator.resolveAudioURL(for: item, track: selectedAudioTrack) == nil {
+                selectedAudioTrack = .isolated
+            }
+            audioPlayer.load(url: curator.resolveAudioURL(for: item, track: selectedAudioTrack))
         }
     }
 
@@ -973,15 +992,52 @@ public struct FlaggedDatasetCuratorView: View {
 
     private func audioPlayerCard(_ item: TranscriptionEvalCase) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
+            HStack(spacing: 8) {
                 Label("Recorded Audio", systemImage: "waveform")
                     .font(.system(size: 12, weight: .semibold))
+                let tracks = viewModel.availableAudioTracksForSelectedCase
+                if tracks.count > 1 {
+                    Picker(
+                        "Track",
+                        selection: Binding(
+                            get: { viewModel.selectedAudioTrack },
+                            set: { viewModel.selectAudioTrack($0) }
+                        )
+                    ) {
+                        ForEach(tracks) { track in
+                            Text(track.displayName).tag(track)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .frame(maxWidth: 270)
+                }
                 Spacer()
                 if let url = viewModel.selectedAudioURL {
                     Text(url.lastPathComponent)
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(.tertiary)
                 }
+            }
+
+            if item.audioIsolationMode != nil || item.outputDeviceTransport != nil || item.systemOutputPeakDBFS != nil {
+                HStack(spacing: 10) {
+                    if let mode = item.audioIsolationMode {
+                        Text("Isolation: \(mode)")
+                    }
+                    if let transport = item.outputDeviceTransport {
+                        Text("Output: \(transport)")
+                    }
+                    if let peak = item.systemOutputPeakDBFS {
+                        Text(String(format: "Speaker Peak: %.1f dBFS", peak))
+                    }
+                    if let offset = item.systemOutputAlignmentOffsetMs {
+                        Text(String(format: "Align: %+.1f ms", offset))
+                    }
+                }
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(.secondary)
             }
 
             if let err = audioPlayer.errorMessage {

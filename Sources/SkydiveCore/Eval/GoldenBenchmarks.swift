@@ -171,6 +171,12 @@ public struct TranscriptionEvalCase: Codable, Sendable, Equatable, Identifiable 
     public let consensusAlignmentRatio: Double?
     public let preprocessedAt: Date?
     public let reviewedAt: Date?
+    public let rawMicAudioRelativePath: String?
+    public let systemOutputAudioRelativePath: String?
+    public let audioIsolationMode: String?
+    public let outputDeviceTransport: String?
+    public let systemOutputPeakDBFS: Double?
+    public let systemOutputAlignmentOffsetMs: Double?
 
     public init(
         id: String,
@@ -190,7 +196,13 @@ public struct TranscriptionEvalCase: Codable, Sendable, Equatable, Identifiable 
         selectedCandidateModelID: String? = nil,
         consensusAlignmentRatio: Double? = nil,
         preprocessedAt: Date? = nil,
-        reviewedAt: Date? = nil
+        reviewedAt: Date? = nil,
+        rawMicAudioRelativePath: String? = nil,
+        systemOutputAudioRelativePath: String? = nil,
+        audioIsolationMode: String? = nil,
+        outputDeviceTransport: String? = nil,
+        systemOutputPeakDBFS: Double? = nil,
+        systemOutputAlignmentOffsetMs: Double? = nil
     ) {
         self.id = id
         self.category = category
@@ -210,6 +222,12 @@ public struct TranscriptionEvalCase: Codable, Sendable, Equatable, Identifiable 
         self.consensusAlignmentRatio = consensusAlignmentRatio
         self.preprocessedAt = preprocessedAt
         self.reviewedAt = reviewedAt
+        self.rawMicAudioRelativePath = rawMicAudioRelativePath
+        self.systemOutputAudioRelativePath = systemOutputAudioRelativePath
+        self.audioIsolationMode = audioIsolationMode
+        self.outputDeviceTransport = outputDeviceTransport
+        self.systemOutputPeakDBFS = systemOutputPeakDBFS
+        self.systemOutputAlignmentOffsetMs = systemOutputAlignmentOffsetMs
     }
 
     /// True for user-flagged real-world dictation cases (distinct from synthetic golden `asr-eval-*` cases).
@@ -268,7 +286,13 @@ public struct TranscriptionEvalCase: Codable, Sendable, Equatable, Identifiable 
             selectedCandidateModelID: selectedCandidateModelID,
             consensusAlignmentRatio: consensusAlignmentRatio,
             preprocessedAt: preprocessedAt,
-            reviewedAt: reviewedAt
+            reviewedAt: reviewedAt,
+            rawMicAudioRelativePath: rawMicAudioRelativePath,
+            systemOutputAudioRelativePath: systemOutputAudioRelativePath,
+            audioIsolationMode: audioIsolationMode,
+            outputDeviceTransport: outputDeviceTransport,
+            systemOutputPeakDBFS: systemOutputPeakDBFS,
+            systemOutputAlignmentOffsetMs: systemOutputAlignmentOffsetMs
         )
     }
 }

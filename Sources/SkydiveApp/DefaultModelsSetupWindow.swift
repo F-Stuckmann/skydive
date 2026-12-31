@@ -62,7 +62,7 @@ public struct DefaultModelsSetupView: View {
                 }
             }
 
-            Text("Apple Speech and FoundationModels remain available immediately as built-in fallbacks if you skip for now.")
+            Text("Apple Speech, FoundationModels, and AVSpeech remain available immediately as built-in fallbacks if you skip for now.")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
 
@@ -165,7 +165,7 @@ public struct DefaultModelsSetupView: View {
             }
         }
         .padding(18)
-        .frame(width: 490, height: 516)
+        .frame(width: 490, height: 590)
         .onAppear {
             initializeDefaultSelectionIfNeeded()
         }
@@ -282,7 +282,7 @@ public final class DefaultModelsSetupWindowController: NSWindowController, NSWin
         )
         let hostingController = NSHostingController(rootView: rootView)
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 490, height: 516),
+            contentRect: NSRect(x: 0, y: 0, width: 490, height: 590),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false

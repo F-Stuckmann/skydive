@@ -47,7 +47,8 @@ public final class GlobalHotkeyManager {
     private var runLoopSource: CFRunLoopSource?
     private var hidManager: IOHIDManager?
     private var recentKeyboardTracker = RecentKeyboardDeviceTracker(maxAgeSeconds: 0.25)
-    private var matcher = GlobalHotkeyEventMatcher(bindings: GlobalHotkeyEventMatcher.defaultBindings)
+    private var activeConfiguration: SkydiveHotkeyConfiguration = .default
+    private var matcher = GlobalHotkeyEventMatcher(bindings: SkydiveHotkeyConfiguration.default.buildBindings())
     private var retryTimer: Timer?
 
     public init() {}
@@ -58,15 +59,17 @@ public final class GlobalHotkeyManager {
     ) {
         unregisterAll()
         self.callback = onTrigger
+        self.activeConfiguration = configuration
         self.matcher = GlobalHotkeyEventMatcher(bindings: configuration.buildBindings())
 
-        installCarbonSecondaryHotkeys()
+        installCarbonEventHandler()
         installHIDKeyboardObserver()
         refreshAttachedKeyboards()
         _ = installFnSpaceEventTap()
+        syncCarbonFallbackHotkeys()
 
         // If Accessibility permission is not yet granted at launch, automatically retry arming
-        // the Fn+Space CGEventTap every 2 seconds until permission is granted.
+        // the CGEventTap every 2 seconds until permission is granted.
         if !isFnSpaceTapActive {
             startRetryTimer()
         }
@@ -74,11 +77,13 @@ public final class GlobalHotkeyManager {
 
     /// Hot-reloads the active hotkey bindings from `SkydiveHotkeyConfiguration` without restarting the tap.
     public func applyConfiguration(_ configuration: SkydiveHotkeyConfiguration) {
+        activeConfiguration = configuration
         matcher = GlobalHotkeyEventMatcher(bindings: configuration.buildBindings())
+        syncCarbonFallbackHotkeys()
     }
 
     /// Enters live shortcut-recording mode: the next valid keypress is captured (with physical keyboard
-    /// auto-detection when not masked by a virtual HID driver) and swallowed without triggering dictation.
+    /// auto-detection when not masked by a virtual HID driver) and swallowed without triggering any action.
     public func beginRecording(onEvent: @escaping @MainActor (HotkeyRecordingEvent) -> Void) {
         cancelRecording(notify: false)
         refreshAttachedKeyboards()
@@ -86,6 +91,7 @@ public final class GlobalHotkeyManager {
         recentKeyboardTracker.reset()
         recordingCallback = onEvent
         isRecordingShortcut = true
+        syncCarbonFallbackHotkeys()
     }
 
     /// Exits live shortcut-recording mode without modifying bindings.
@@ -93,6 +99,7 @@ public final class GlobalHotkeyManager {
         let cb = recordingCallback
         recordingCallback = nil
         isRecordingShortcut = false
+        syncCarbonFallbackHotkeys()
         if notify {
             cb?(.cancelled)
         }
@@ -455,6 +462,7 @@ public final class GlobalHotkeyManager {
         if keyCode == HotkeyKeyCodeCatalog.escapeKeyCode && modifiers.isEmpty {
             recordingCallback = nil
             isRecordingShortcut = false
+            syncCarbonFallbackHotkeys()
             handler(.cancelled)
             return nil
         }
@@ -479,6 +487,7 @@ public final class GlobalHotkeyManager {
 
         recordingCallback = nil
         isRecordingShortcut = false
+        syncCarbonFallbackHotkeys()
         handler(
             .captured(
                 RecordedHotkeyCapture(
@@ -535,13 +544,14 @@ public final class GlobalHotkeyManager {
     private func updateTapActive(_ active: Bool) {
         if isFnSpaceTapActive != active {
             isFnSpaceTapActive = active
+            syncCarbonFallbackHotkeys()
             onTapStatusChange?(active)
         }
     }
 
-    // MARK: - Carbon Secondary Hotkeys
+    // MARK: - Dynamic Carbon Fallback Hotkeys (active only when CGEventTap is unavailable)
 
-    private func installCarbonSecondaryHotkeys() {
+    private func installCarbonEventHandler() {
         var eventType = EventTypeSpec(
             eventClass: OSType(kEventClassKeyboard),
             eventKind: UInt32(kEventHotKeyPressed)
@@ -576,17 +586,31 @@ public final class GlobalHotkeyManager {
             selfPtr,
             &eventHandlerRef
         )
+    }
 
-        registerCarbonHotKey(
-            id: SkydiveHotkeyTrigger.toggleInteractionMode.rawValue,
-            keyCode: UInt32(kVK_Space),
-            modifiers: UInt32(optionKey | shiftKey)
-        )
-        registerCarbonHotKey(
-            id: SkydiveHotkeyTrigger.flagLastInteraction.rawValue,
-            keyCode: UInt32(kVK_ANSI_F),
-            modifiers: UInt32(optionKey | shiftKey)
-        )
+    private func syncCarbonFallbackHotkeys() {
+        for ref in hotKeyRefs {
+            UnregisterEventHotKey(ref)
+        }
+        hotKeyRefs.removeAll()
+
+        // When CGEventTap is active or we are actively recording a new shortcut,
+        // keep Carbon unregistered so there are zero duplicate or leaked triggers.
+        guard !isFnSpaceTapActive, !isRecordingShortcut, eventHandlerRef != nil else {
+            return
+        }
+
+        for action in SkydiveHotkeyTrigger.configurableActions {
+            let chord = activeConfiguration.chord(for: action)
+            guard let carbonMods = HotkeyKeyCodeCatalog.carbonModifiers(for: chord.modifiers) else {
+                continue
+            }
+            registerCarbonHotKey(
+                id: action.rawValue,
+                keyCode: UInt32(chord.keyCode),
+                modifiers: carbonMods
+            )
+        }
     }
 
     private func registerCarbonHotKey(id: UInt32, keyCode: UInt32, modifiers: UInt32) {

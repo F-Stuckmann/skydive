@@ -42,11 +42,16 @@ public protocol PasteboardDriver: Sendable {
     func currentChangeCount() async -> Int
     func snapshotItems() async -> [PasteboardItemSnapshot]
     func writeString(_ text: String) async -> Int
+    func readString() async -> String?
     func verifyWrittenString(_ expectedText: String, expectedChangeCount: Int) async -> Bool
     func restoreItems(_ items: [PasteboardItemSnapshot]) async
 }
 
 public extension PasteboardDriver {
+    func readString() async -> String? {
+        nil
+    }
+
     func verifyWrittenString(_ expectedText: String, expectedChangeCount: Int) async -> Bool {
         true
     }
@@ -55,7 +60,12 @@ public extension PasteboardDriver {
 /// Testable driver protocol abstracting `CGEvent` synthetic keystrokes.
 public protocol KeystrokeSynthesizer: Sendable {
     func postCommandV() async throws
+    func postCommandC() async throws
     func postReturnKey() async throws
+}
+
+public extension KeystrokeSynthesizer {
+    func postCommandC() async throws {}
 }
 
 /// Testable driver protocol abstracting direct writable `AXSelectedText` insertion.
@@ -374,6 +384,12 @@ public struct MacOSPasteboardDriver: PasteboardDriver, Sendable {
         }
     }
 
+    public func readString() async -> String? {
+        await MainActor.run {
+            NSPasteboard.general.string(forType: .string)
+        }
+    }
+
     public func verifyWrittenString(_ expectedText: String, expectedChangeCount: Int) async -> Bool {
         await MainActor.run {
             let pb = NSPasteboard.general
@@ -425,6 +441,12 @@ public struct CGEventKeystrokeSynthesizer: KeystrokeSynthesizer, Sendable {
     public func postCommandV() async throws {
         try await MainActor.run {
             try Self.postKey(virtualKey: CGKeyCode(kVK_ANSI_V), flags: .maskCommand)
+        }
+    }
+
+    public func postCommandC() async throws {
+        try await MainActor.run {
+            try Self.postKey(virtualKey: CGKeyCode(kVK_ANSI_C), flags: .maskCommand)
         }
     }
 

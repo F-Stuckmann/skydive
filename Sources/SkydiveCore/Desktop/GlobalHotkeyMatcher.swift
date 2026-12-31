@@ -363,6 +363,18 @@ public enum HotkeyKeyCodeCatalog {
         default: return nil
         }
     }
+
+    /// Maps `HotkeyModifiers` to Carbon `RegisterEventHotKey` modifier bitmasks.
+    /// Returns `nil` when `.fn` is set because Carbon cannot register `Fn`-modified global hotkeys.
+    public static func carbonModifiers(for modifiers: HotkeyModifiers) -> UInt32? {
+        if modifiers.contains(.fn) { return nil }
+        var mask: UInt32 = 0
+        if modifiers.contains(.command) { mask |= 256 }  // cmdKey
+        if modifiers.contains(.shift)   { mask |= 512 }  // shiftKey
+        if modifiers.contains(.option)  { mask |= 2048 } // optionKey
+        if modifiers.contains(.control) { mask |= 4096 } // controlKey
+        return mask
+    }
 }
 
 /// System-wide hotkey actions supported by Skydive.
@@ -370,14 +382,67 @@ public enum SkydiveHotkeyTrigger: UInt32, Codable, Sendable, Equatable, Hashable
     /// Primary toggle (default `Fn + Space` on Apple keyboards, `Left Option + Space` on Razer Ornata Chroma):
     /// Start dictation on first press, stop & insert on second press.
     case primaryVoiceToggle = 1
-    /// Secondary shortcut (`⌥⇧Space`): Switch between Mode 1 (Guided Hotkey) and Mode 2 (Live Hands-Free).
+    /// Secondary shortcut (default `Option + Shift + Space`): Switch between Mode 1 (Guided Hotkey) and Mode 2 (Live Hands-Free).
     case toggleInteractionMode = 2
-    /// Secondary shortcut (`⌥⇧F`): Flag the last interaction for agent review & fine-tuning.
+    /// Secondary shortcut (default `Option + Shift + F`): Flag the last interaction for agent review & fine-tuning.
     case flagLastInteraction = 3
     /// Contextual Escape abort (bare `Escape` only while Skydive is actively listening, processing,
     /// inserting at cursor, or awaiting destructive confirmation): drops all buffered voice and aborts
     /// any in-flight transcription/refinement/insertion while keeping the microphone active.
     case abortCurrentInsertion = 4
+    /// Reader mode toggle (default `Option + Shift + R`): Capture currently selected text in any macOS app
+    /// via Apple-native Accessibility (with non-destructive clipboard fallback) and read it aloud on ANE,
+    /// or stop speaking immediately when pressed while reading.
+    case readSelectedText = 5
+
+    /// All actions that can be interactively re-bound by pressing their desired key chord in-app.
+    public static let configurableActions: [SkydiveHotkeyTrigger] = [
+        .primaryVoiceToggle,
+        .readSelectedText,
+        .toggleInteractionMode,
+        .flagLastInteraction,
+    ]
+
+    public var displayName: String {
+        switch self {
+        case .primaryVoiceToggle: return "Dictation Toggle"
+        case .readSelectedText: return "Read Selected Text"
+        case .toggleInteractionMode: return "Switch Mode"
+        case .flagLastInteraction: return "Flag Last Interaction"
+        case .abortCurrentInsertion: return "Abort Active Operation"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .primaryVoiceToggle: return "Start/stop voice dictation at cursor"
+        case .readSelectedText: return "Speak highlighted text aloud / stop reading"
+        case .toggleInteractionMode: return "Toggle Guided Hotkey vs Live Hands-Free"
+        case .flagLastInteraction: return "Flag last interaction for review & training"
+        case .abortCurrentInsertion: return "Contextual bare Escape while active"
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .primaryVoiceToggle: return "mic.fill"
+        case .readSelectedText: return "speaker.wave.2.fill"
+        case .toggleInteractionMode: return "arrow.triangle.2.circlepath"
+        case .flagLastInteraction: return "flag.fill"
+        case .abortCurrentInsertion: return "xmark.circle"
+        }
+    }
+
+    public var defaultChord: HotkeyChord {
+        switch self {
+        case .primaryVoiceToggle: return .fnSpace
+        case .readSelectedText: return .optionShiftR
+        case .toggleInteractionMode: return .optionShiftSpace
+        case .flagLastInteraction: return .optionShiftF
+        case .abortCurrentInsertion:
+            return HotkeyChord(keyCode: HotkeyKeyCodeCatalog.escapeKeyCode, modifiers: [], displayName: "Escape")
+        }
+    }
 }
 
 /// Declarative binding between a physical key chord and a `SkydiveHotkeyTrigger`.
@@ -386,6 +451,8 @@ public struct HotkeyChord: Codable, Sendable, Equatable, Hashable {
     public static let spacebarKeyCode: UInt16 = 49
     /// macOS virtual key code (`kVK_ANSI_F == 3`).
     public static let keyFCode: UInt16 = 3
+    /// macOS virtual key code (`kVK_ANSI_R == 15`).
+    public static let keyRCode: UInt16 = 15
 
     /// Default user dictation chord: `Fn (Globe) + Space`.
     /// Matches Apple Vendor Top Case `keyboard_fn` (usagePage 0x00ff, usage 0x0003) + `spacebar` (0x0007, 0x002c).
@@ -401,6 +468,27 @@ public struct HotkeyChord: Codable, Sendable, Equatable, Hashable {
         keyCode: spacebarKeyCode,
         modifiers: [.option],
         displayName: "Left Option + Space"
+    )
+
+    /// Default reader-mode chord for speaking highlighted text aloud: `Option + Shift + R`.
+    public static let optionShiftR = HotkeyChord(
+        keyCode: keyRCode,
+        modifiers: [.option, .shift],
+        displayName: "Option + Shift + R"
+    )
+
+    /// Default mode-switch chord: `Option + Shift + Space`.
+    public static let optionShiftSpace = HotkeyChord(
+        keyCode: spacebarKeyCode,
+        modifiers: [.option, .shift],
+        displayName: "Option + Shift + Space"
+    )
+
+    /// Default flag-last-interaction chord: `Option + Shift + F`.
+    public static let optionShiftF = HotkeyChord(
+        keyCode: keyFCode,
+        modifiers: [.option, .shift],
+        displayName: "Option + Shift + F"
     )
 
     public let keyCode: UInt16

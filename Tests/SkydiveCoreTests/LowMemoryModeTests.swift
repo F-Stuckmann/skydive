@@ -398,8 +398,18 @@ final class LowMemoryModeTests: XCTestCase {
 
         let modelsDir = dir.appendingPathComponent("models", isDirectory: true)
         let cohereDir = modelsDir.appendingPathComponent("cohere-transcribe-2.0-nano-ane", isDirectory: true)
+        let ttsDir = modelsDir.appendingPathComponent("supertonic-3-ane", isDirectory: true)
         let vadDir = modelsDir.appendingPathComponent("silero-vad-coreml", isDirectory: true)
         try createSyntheticCohereBundle(at: cohereDir)
+        for rel in DefaultModelDescriptor.supertonic3ANE.requiredRelativeFiles {
+            let itemURL = ttsDir.appendingPathComponent(rel)
+            if rel.hasSuffix(".mlmodelc") {
+                try FileManager.default.createDirectory(at: itemURL, withIntermediateDirectories: true)
+            } else {
+                try FileManager.default.createDirectory(at: itemURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data("{}".utf8).write(to: itemURL)
+            }
+        }
         for rel in DefaultModelDescriptor.sileroVAD.requiredRelativeFiles {
             let fileURL = vadDir.appendingPathComponent(rel)
             try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -411,28 +421,28 @@ final class LowMemoryModeTests: XCTestCase {
             "SKYDIVE_REPO_ROOT": dir.appendingPathComponent("no-repo").path,
         ])
 
-        // Case 1 (no LLM at all) needs Cohere 2 Nano + Silero VAD (already installed!)
+        // Case 1 (no LLM at all) needs Cohere 2 Nano + Supertonic 3 + Silero VAD (already installed!)
         let planNoLLM = LowMemoryAllocationPlan.resolve(
             for: .init(deliveryMode: .directCursorDictation, speechRefinementEnabled: false, windowContextLLMEnabled: false)
         )
         XCTAssertEqual(
             DefaultModelDescriptor.defaults(for: .lowMemory4GB, allocation: planNoLLM).map(\.id),
-            [.cohere2NanoANE, .sileroVAD]
+            [.cohere2NanoANE, .supertonic3ANE, .sileroVAD]
         )
         XCTAssertTrue(manager.areAllDefaultModelsInstalled(for: .lowMemory4GB, allocation: planNoLLM))
 
-        // Case 3 (LLM Cleanup ON) needs Cohere 2 Nano + Qwen3 + Silero VAD (Qwen3 missing!)
+        // Case 3 (LLM Cleanup ON) needs Cohere 2 Nano + Qwen3 + Supertonic 3 + Silero VAD (Qwen3 missing!)
         let planStandalone = LowMemoryAllocationPlan.resolve(
             for: .init(deliveryMode: .directCursorDictation, speechRefinementEnabled: true, windowContextLLMEnabled: false)
         )
         XCTAssertEqual(
             DefaultModelDescriptor.defaults(for: .lowMemory4GB, allocation: planStandalone).map(\.id),
-            [.cohere2NanoANE, .qwen3Instruct1_7BQ4, .sileroVAD]
+            [.cohere2NanoANE, .qwen3Instruct1_7BQ4, .supertonic3ANE, .sileroVAD]
         )
         XCTAssertFalse(manager.areAllDefaultModelsInstalled(for: .lowMemory4GB, allocation: planStandalone))
 
-        // Default low-memory download includes all 3 default models
-        XCTAssertEqual(DefaultModelDescriptor.defaults(for: .lowMemory4GB).count, 3)
+        // Default low-memory download includes all 4 default models
+        XCTAssertEqual(DefaultModelDescriptor.defaults(for: .lowMemory4GB).count, 4)
     }
 
     // MARK: - 7. Orchestrator Toggles, Non-Overlap Guard & Backend Teardown
@@ -560,12 +570,14 @@ final class LowMemoryModeTests: XCTestCase {
         }
         XCTAssertTrue(DefaultModelDescriptor.defaults(for: .lowMemory4GB).contains(.sileroVAD))
 
-        // 2. Budget breakdown explicitly accounts for Silero VAD and stays within hard budget.
+        // 2. Budget breakdown explicitly accounts for Silero VAD & Supertonic 3 and stays within hard budget.
         let lowBreakdown = SkydiveMemoryBudgetMode.lowMemory4GB.budgetBreakdown
         XCTAssertTrue(lowBreakdown.fitsWithinHardBudget)
         XCTAssertTrue(lowBreakdown.components.contains { $0.name.localizedCaseInsensitiveContains("Silero VAD") })
+        XCTAssertTrue(lowBreakdown.components.contains { $0.name.localizedCaseInsensitiveContains("Supertonic 3") })
         let fullBreakdown = SkydiveMemoryBudgetMode.fullPerformance.budgetBreakdown
         XCTAssertTrue(fullBreakdown.components.contains { $0.name.localizedCaseInsensitiveContains("Silero VAD") })
+        XCTAssertTrue(fullBreakdown.components.contains { $0.name.localizedCaseInsensitiveContains("Supertonic 3") })
 
         // 3. Explicit SKYDIVE_VAD_MODE=energy override falls back cleanly to energy VAD.
         let energyFallback = HysteresisVAD.makeLiveDictationVAD(

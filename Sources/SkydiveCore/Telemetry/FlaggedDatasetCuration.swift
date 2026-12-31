@@ -1110,12 +1110,53 @@ public actor FlaggedDatasetCurator {
         FlaggedDatasetSummary.from(cases: try loadAllCases())
     }
 
+    /// Selectable audio track stored alongside a flagged transcription case.
+    public enum FlaggedAudioTrack: String, CaseIterable, Sendable, Identifiable {
+        case isolated = "isolated"
+        case rawMic = "raw_mic"
+        case systemOutput = "system_output"
+
+        public var id: String { rawValue }
+
+        public var displayName: String {
+            switch self {
+            case .isolated: return "STT Input"
+            case .rawMic: return "Raw Mic"
+            case .systemOutput: return "Speaker Audio"
+            }
+        }
+
+        public var pinnedFileName: String {
+            switch self {
+            case .isolated: return "utterance.wav"
+            case .rawMic: return "raw_mic.wav"
+            case .systemOutput: return "system_output.wav"
+            }
+        }
+    }
+
     /// Resolves the playable WAV URL for a flagged case (checking `Benchmarks/<relPath>`, absolute path,
     /// and `~/.skydive/logs/flagged/<interactionID>/utterance.wav` fallback).
     public nonisolated func resolveAudioURL(for evalCase: TranscriptionEvalCase) -> URL? {
+        resolveAudioURL(for: evalCase, track: .isolated)
+    }
+
+    /// Resolves a specific audio track (`STT Input`, `Raw Mic`, or `Speaker Audio`) for a flagged case.
+    public nonisolated func resolveAudioURL(
+        for evalCase: TranscriptionEvalCase,
+        track: FlaggedAudioTrack
+    ) -> URL? {
         let fm = FileManager.default
-        let rel = evalCase.audioRelativePath.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !rel.isEmpty {
+        let rawRel: String?
+        switch track {
+        case .isolated:
+            rawRel = evalCase.audioRelativePath
+        case .rawMic:
+            rawRel = evalCase.rawMicAudioRelativePath
+        case .systemOutput:
+            rawRel = evalCase.systemOutputAudioRelativePath
+        }
+        if let rel = rawRel?.trimmingCharacters(in: .whitespacesAndNewlines), !rel.isEmpty {
             if rel.hasPrefix("/") {
                 let absURL = URL(fileURLWithPath: rel)
                 if fm.fileExists(atPath: absURL.path) { return absURL }
@@ -1127,10 +1168,15 @@ public actor FlaggedDatasetCurator {
         if let recorder = flightRecorder, let iid = evalCase.interactionIDFromFlaggedCase {
             let pinned = recorder.flaggedDirectoryURL
                 .appendingPathComponent(iid)
-                .appendingPathComponent("utterance.wav")
+                .appendingPathComponent(track.pinnedFileName)
             if fm.fileExists(atPath: pinned.path) { return pinned }
         }
         return nil
+    }
+
+    /// Returns all available audio tracks for a flagged case in canonical display order.
+    public nonisolated func availableAudioTracks(for evalCase: TranscriptionEvalCase) -> [FlaggedAudioTrack] {
+        FlaggedAudioTrack.allCases.filter { resolveAudioURL(for: evalCase, track: $0) != nil }
     }
 
     /// Runs the multi-model ASR ensemble on a single flagged case and persists candidates + alignment classification.

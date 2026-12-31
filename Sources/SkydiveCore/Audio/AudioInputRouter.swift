@@ -896,6 +896,14 @@ public final class AudioInputRouter: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// Returns the cached default output device descriptor without triggering a blocking probe.
+    public func cachedDefaultOutputDevice() -> AudioDeviceDescriptor? {
+        lock.lock()
+        let snap = cachedSnapshot
+        lock.unlock()
+        return snap?.defaultOutputDevice
+    }
+
     /// Freshly probes hardware and resolves routing (used by tests and explicit recovery retries).
     public func resolveRoutingDecision() -> AudioInputRoutingDecision {
         let snapshot = probe.probeHardwareSnapshot(allowSynchronousBluetoothRefresh: true)

@@ -3,6 +3,21 @@ import Combine
 import SkydiveCore
 import SwiftUI
 
+/// Target currently being interactively rebound via click-and-press shortcut capture.
+public enum HotkeyRecordingTarget: Sendable, Equatable, Identifiable {
+    case action(SkydiveHotkeyTrigger)
+    case keyboardOverride(AttachedKeyboardInfo)
+    case autoDetectPrimaryKeyboard
+
+    public var id: String {
+        switch self {
+        case .action(let trigger): return "action:\(trigger.rawValue)"
+        case .keyboardOverride(let kb): return "kb:\(kb.id)"
+        case .autoDetectPrimaryKeyboard: return "auto_primary"
+        }
+    }
+}
+
 /// Observable bridge connecting `SkydiveOrchestrator` to SwiftUI Menu Bar and floating HUD views.
 @MainActor
 public final class SkydiveViewModel: ObservableObject {
@@ -20,6 +35,7 @@ public final class SkydiveViewModel: ObservableObject {
     @Published public var hotkeyConfig: SkydiveHotkeyConfiguration = .default
     @Published public var attachedKeyboards: [AttachedKeyboardInfo] = []
     @Published public var isRecordingHotkey: Bool = false
+    @Published public var recordingTarget: HotkeyRecordingTarget? = nil
     @Published public var recordingTargetKeyboard: AttachedKeyboardInfo? = nil
     @Published public var pendingManualKeyboardCapture: RecordedHotkeyCapture? = nil
     @Published public var hotkeyStatusFeedback: String? = nil
@@ -46,6 +62,10 @@ public final class SkydiveViewModel: ObservableObject {
 
     public var activeHotkeySummary: String {
         hotkeyConfig.summaryLabel(attachedKeyboards: attachedKeyboards)
+    }
+
+    public var readSelectedTextHotkeySummary: String {
+        hotkeyConfig.displayShortcut(for: .readSelectedText)
     }
 
     public let orchestrator: SkydiveOrchestrator

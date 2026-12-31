@@ -1,32 +1,229 @@
 import AVFAudio
 import Foundation
 
+/// Canonical selectable voice descriptor for Skydive speech output.
+public struct SpeechVoiceOption: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let label: String
+    public let group: String
+
+    public init(id: String, label: String, group: String) {
+        self.id = id
+        self.label = label
+        self.group = group
+    }
+
+    public static let supertonicDefaults: [SpeechVoiceOption] = [
+        SpeechVoiceOption(id: "F1", label: "Female 1", group: "Female"),
+        SpeechVoiceOption(id: "F2", label: "Female 2", group: "Female"),
+        SpeechVoiceOption(id: "F3", label: "Female 3", group: "Female"),
+        SpeechVoiceOption(id: "F4", label: "Female 4", group: "Female"),
+        SpeechVoiceOption(id: "F5", label: "Female 5", group: "Female"),
+        SpeechVoiceOption(id: "M1", label: "Male 1", group: "Male"),
+        SpeechVoiceOption(id: "M2", label: "Male 2", group: "Male"),
+        SpeechVoiceOption(id: "M3", label: "Male 3", group: "Male"),
+        SpeechVoiceOption(id: "M4", label: "Male 4", group: "Male"),
+        SpeechVoiceOption(id: "M5", label: "Male 5", group: "Male"),
+    ]
+
+    /// Discovers installed `*.json` voice styles in `stylesDirectory`, falling back to `supertonicDefaults`
+    /// when unavailable or empty. Sorts deterministically: Female -> Male -> Custom.
+    public static func discoverInstalledVoices(in stylesDirectory: URL?) -> [SpeechVoiceOption] {
+        guard let stylesDirectory,
+              let entries = try? FileManager.default.contentsOfDirectory(
+                  at: stylesDirectory,
+                  includingPropertiesForKeys: nil,
+                  options: [.skipsHiddenFiles]
+              )
+        else {
+            return supertonicDefaults
+        }
+
+        let defaultByUpperID = Dictionary(
+            uniqueKeysWithValues: supertonicDefaults.map { ($0.id.uppercased(), $0) }
+        )
+        var seen = Set<String>()
+        var found: [SpeechVoiceOption] = []
+
+        for url in entries where url.pathExtension.lowercased() == "json" {
+            let stem = url.deletingPathExtension().lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !stem.isEmpty else { continue }
+            let upper = stem.uppercased()
+            guard seen.insert(upper).inserted else { continue }
+            if let canonical = defaultByUpperID[upper] {
+                found.append(canonical)
+            } else {
+                found.append(SpeechVoiceOption(id: stem, label: stem, group: "Custom"))
+            }
+        }
+
+        guard !found.isEmpty else {
+            return supertonicDefaults
+        }
+
+        func groupRank(_ group: String) -> Int {
+            switch group {
+            case "Female": return 0
+            case "Male": return 1
+            default: return 2
+            }
+        }
+
+        return found.sorted { lhs, rhs in
+            let lg = groupRank(lhs.group)
+            let rg = groupRank(rhs.group)
+            if lg != rg { return lg < rg }
+            return lhs.id.localizedStandardCompare(rhs.id) == .orderedAscending
+        }
+    }
+}
+
+/// Canonical persistent voice & speed preferences shared across `Skydive.app`, `skydive` CLI,
+/// and all `SpeechOutputBackend` implementations.
+public enum SpeechOutputPreferences {
+    public static let voiceUserDefaultsKey = "skydive.speechOutputVoice"
+    public static let speedUserDefaultsKey = "skydive.speechOutputSpeed"
+    public static let defaultVoice: String = Supertonic3ANEConfiguration.defaultVoice
+    public static let defaultSpeed: Float = Supertonic3ANEConfiguration.defaultSpeed
+    public static let minSpeed: Float = 0.50
+    public static let maxSpeed: Float = 2.00
+    public static let speedStep: Float = 0.05
+    public static let speedPresets: [Float] = [0.80, 1.00, 1.05, 1.25, 1.50]
+
+    public static func normalizeVoice(_ raw: String?) -> String {
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? defaultVoice : trimmed
+    }
+
+    public static func clampSpeed(_ raw: Float) -> Float {
+        guard raw.isFinite else { return defaultSpeed }
+        return max(minSpeed, min(maxSpeed, raw))
+    }
+
+    public static func loadPersistedVoice(
+        from defaults: UserDefaults = SkydiveMemoryBudgetMode.sharedPreferencesStore()
+    ) -> String {
+        normalizeVoice(defaults.string(forKey: voiceUserDefaultsKey))
+    }
+
+    public static func persistVoice(
+        _ voice: String,
+        to defaults: UserDefaults = SkydiveMemoryBudgetMode.sharedPreferencesStore()
+    ) {
+        defaults.set(normalizeVoice(voice), forKey: voiceUserDefaultsKey)
+    }
+
+    public static func loadPersistedSpeed(
+        from defaults: UserDefaults = SkydiveMemoryBudgetMode.sharedPreferencesStore()
+    ) -> Float {
+        guard let raw = defaults.object(forKey: speedUserDefaultsKey) as? NSNumber else {
+            return defaultSpeed
+        }
+        return clampSpeed(raw.floatValue)
+    }
+
+    public static func persistSpeed(
+        _ speed: Float,
+        to defaults: UserDefaults = SkydiveMemoryBudgetMode.sharedPreferencesStore()
+    ) {
+        defaults.set(clampSpeed(speed), forKey: speedUserDefaultsKey)
+    }
+
+    public static func resolveVoice(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        defaults: UserDefaults = SkydiveMemoryBudgetMode.sharedPreferencesStore()
+    ) -> String {
+        if let raw = environment["SUPERTONIC_VOICE"]?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            return raw
+        }
+        if let raw = environment["SKYDIVE_TTS_VOICE"]?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            return raw
+        }
+        return loadPersistedVoice(from: defaults)
+    }
+
+    public static func resolveSpeed(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        defaults: UserDefaults = SkydiveMemoryBudgetMode.sharedPreferencesStore()
+    ) -> Float {
+        if let rawStr = environment["SKYDIVE_TTS_SPEED"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawStr.isEmpty,
+           let parsed = Float(rawStr),
+           parsed.isFinite
+        {
+            return clampSpeed(parsed)
+        }
+        return loadPersistedSpeed(from: defaults)
+    }
+}
+
+private final class LockedNameBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: String
+
+    init(_ value: String) {
+        self.value = value
+    }
+
+    func get() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func set(_ newValue: String) {
+        lock.lock()
+        value = newValue
+        lock.unlock()
+    }
+}
+
 /// Canonical abstraction for low-latency spoken reading with instant barge-in cancellation.
 public protocol SpeechOutputBackend: Sendable {
     var backendName: String { get }
     var isSpeaking: Bool { get async }
     func speak(_ text: String, rate: Float?) async
     func stopImmediately() async
+    func prewarm() async
+    func unloadModels() async
+    func applyVoicePreferences(voice: String, speed: Float) async
+}
+
+extension SpeechOutputBackend {
+    public func prewarm() async {}
+    public func unloadModels() async {}
+    public func applyVoicePreferences(voice: String, speed: Float) async {}
 }
 
 /// Native macOS `AVSpeechSynthesizer` backend: 0ms cold start and instant `.immediate` stop for VAD barge-in.
 @MainActor
 public final class AVSpeechOutputBackend: NSObject, SpeechOutputBackend, AVSpeechSynthesizerDelegate {
-    public nonisolated let backendName = "macOS AVSpeechSynthesizer"
+    private let nameBox: LockedNameBox
+    public nonisolated var backendName: String { nameBox.get() }
 
     private let synthesizer = AVSpeechSynthesizer()
     private var speakingState = false
+    private var activeUtterance: AVSpeechUtterance?
     private let preferredVoiceIdentifier: String?
-    private let defaultRate: Float
+    private var currentRate: Float
 
     public init(
         preferredVoiceIdentifier: String? = nil,
         defaultRate: Float = AVSpeechUtteranceDefaultSpeechRate * 1.06
     ) {
         self.preferredVoiceIdentifier = preferredVoiceIdentifier
-        self.defaultRate = defaultRate
+        self.currentRate = defaultRate
+        self.nameBox = LockedNameBox("macOS AVSpeechSynthesizer")
         super.init()
         self.synthesizer.delegate = self
+    }
+
+    public func applyVoicePreferences(voice: String, speed: Float) async {
+        let clamped = SpeechOutputPreferences.clampSpeed(speed)
+        let mapped = AVSpeechUtteranceDefaultSpeechRate * (clamped / SpeechOutputPreferences.defaultSpeed)
+        self.currentRate = max(AVSpeechUtteranceMinimumSpeechRate, min(AVSpeechUtteranceMaximumSpeechRate, mapped))
+        let formattedSpeed = String(format: "%.2fx", clamped)
+        self.nameBox.set("macOS AVSpeechSynthesizer (\(formattedSpeed))")
     }
 
     public var isSpeaking: Bool {
@@ -44,18 +241,20 @@ public final class AVSpeechOutputBackend: NSObject, SpeechOutputBackend, AVSpeec
         }
 
         let utterance = AVSpeechUtterance(string: trimmed)
-        utterance.rate = rate ?? defaultRate
+        utterance.rate = rate ?? currentRate
         if let preferredVoiceIdentifier, let voice = AVSpeechSynthesisVoice(identifier: preferredVoiceIdentifier) {
             utterance.voice = voice
         } else if let enhanced = Self.pickBestEnglishVoice() {
             utterance.voice = enhanced
         }
 
+        activeUtterance = utterance
         speakingState = true
         synthesizer.speak(utterance)
     }
 
     public func stopImmediately() async {
+        activeUtterance = nil
         speakingState = false
         if synthesizer.isSpeaking || synthesizer.isPaused {
             synthesizer.stopSpeaking(at: .immediate)
@@ -74,35 +273,51 @@ public final class AVSpeechOutputBackend: NSObject, SpeechOutputBackend, AVSpeec
     }
 
     public nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        let finishedID = ObjectIdentifier(utterance)
         Task { @MainActor [weak self] in
-            self?.speakingState = false
+            guard let self, self.activeUtterance.map(ObjectIdentifier.init) == finishedID else { return }
+            self.activeUtterance = nil
+            self.speakingState = false
         }
     }
 
     public nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+        let cancelledID = ObjectIdentifier(utterance)
         Task { @MainActor [weak self] in
-            self?.speakingState = false
+            guard let self, self.activeUtterance.map(ObjectIdentifier.init) == cancelledID else { return }
+            self.activeUtterance = nil
+            self.speakingState = false
         }
     }
 }
 
 /// Local neural TTS backend defaulting to the user's Supertonic 3 server (`http://127.0.0.1:8766/v1/audio/speech`,
-/// voice `F4`) with ~180-character pipelined sentence chunking, 6 ms onset/offset anti-pop fade ramps,
-/// and instant barge-in cancellation. Falls back to `AVSpeechOutputBackend` only if Supertonic is unreachable.
+/// voice `F4`) with fast-first-chunk pipelined sentence splitting, eager next-chunk `AVAudioPlayer`
+/// preparation, 6 ms onset/offset anti-pop fade ramps, and instant barge-in cancellation.
+/// Falls back to `AVSpeechOutputBackend` only if Supertonic is unreachable.
 @MainActor
 public final class LocalHTTPNeuralTTSBackend: NSObject, SpeechOutputBackend, AVAudioPlayerDelegate {
-    public nonisolated let backendName: String
+    private let nameBox: LockedNameBox
+    public nonisolated var backendName: String { nameBox.get() }
 
     private let endpointURL: URL
     private let model: String
-    private let voice: String
+    private var activeVoice: String
+    private var activeSpeed: Float
     private let fadeMs: Double
     private let maxChunkCharacters: Int
+    private let firstChunkTargetCharacters: Int
     private let fallback: AVSpeechOutputBackend
+    private let chunkSynthesizer: (@Sendable (String, String, Float) async -> Data?)?
+    private let chunkPlayer: (@MainActor (Data, UInt64) async -> Void)?
     private var player: AVAudioPlayer?
+    private var preparedNextPlayer: AVAudioPlayer?
+    private var activeNextSynthTask: Task<Data?, Never>?
+    private var activeNextPrepTask: Task<Data?, Never>?
     private var playbackTask: Task<Void, Never>?
     private var chunkCompletion: CheckedContinuation<Void, Never>?
     private var speakingState = false
+    private var playbackGeneration: UInt64 = 0
 
     public static let defaultSupertonicEndpoint = URL(string: "http://127.0.0.1:8766/v1/audio/speech")!
     public static let defaultSupertonicModel = "supertonic-3"
@@ -112,33 +327,87 @@ public final class LocalHTTPNeuralTTSBackend: NSObject, SpeechOutputBackend, AVA
         endpointURL: URL = LocalHTTPNeuralTTSBackend.defaultSupertonicEndpoint,
         model: String = LocalHTTPNeuralTTSBackend.defaultSupertonicModel,
         voice: String = LocalHTTPNeuralTTSBackend.defaultSupertonicVoice,
+        speed: Float = SpeechOutputPreferences.defaultSpeed,
         fadeMs: Double = 6.0,
-        maxChunkCharacters: Int = 180,
+        maxChunkCharacters: Int = 140,
+        firstChunkTargetCharacters: Int = 60,
         fallback: AVSpeechOutputBackend = AVSpeechOutputBackend()
     ) {
         self.endpointURL = endpointURL
         self.model = model
-        self.voice = voice
+        let normalizedVoice = SpeechOutputPreferences.normalizeVoice(voice)
+        let clampedSpeed = SpeechOutputPreferences.clampSpeed(speed)
+        self.activeVoice = normalizedVoice
+        self.activeSpeed = clampedSpeed
         self.fadeMs = fadeMs
-        self.maxChunkCharacters = maxChunkCharacters
+        self.maxChunkCharacters = max(40, maxChunkCharacters)
+        self.firstChunkTargetCharacters = max(24, min(firstChunkTargetCharacters, self.maxChunkCharacters))
         self.fallback = fallback
-        self.backendName = "Supertonic 3 Local TTS (\(voice) @ \(endpointURL.host ?? "127.0.0.1"):\(endpointURL.port ?? 8766))"
+        self.chunkSynthesizer = nil
+        self.chunkPlayer = nil
+        self.nameBox = LockedNameBox(Self.formatBackendName(voice: normalizedVoice, speed: clampedSpeed, endpointURL: endpointURL))
         super.init()
     }
 
+    internal init(
+        endpointURL: URL = LocalHTTPNeuralTTSBackend.defaultSupertonicEndpoint,
+        model: String = LocalHTTPNeuralTTSBackend.defaultSupertonicModel,
+        voice: String = LocalHTTPNeuralTTSBackend.defaultSupertonicVoice,
+        speed: Float = SpeechOutputPreferences.defaultSpeed,
+        fadeMs: Double = 6.0,
+        maxChunkCharacters: Int = 140,
+        firstChunkTargetCharacters: Int = 60,
+        fallback: AVSpeechOutputBackend = AVSpeechOutputBackend(),
+        testChunkSynthesizer: (@Sendable (String, String, Float) async -> Data?)?,
+        testChunkPlayer: (@MainActor (Data, UInt64) async -> Void)?
+    ) {
+        self.endpointURL = endpointURL
+        self.model = model
+        let normalizedVoice = SpeechOutputPreferences.normalizeVoice(voice)
+        let clampedSpeed = SpeechOutputPreferences.clampSpeed(speed)
+        self.activeVoice = normalizedVoice
+        self.activeSpeed = clampedSpeed
+        self.fadeMs = fadeMs
+        self.maxChunkCharacters = max(40, maxChunkCharacters)
+        self.firstChunkTargetCharacters = max(24, min(firstChunkTargetCharacters, self.maxChunkCharacters))
+        self.fallback = fallback
+        self.chunkSynthesizer = testChunkSynthesizer
+        self.chunkPlayer = testChunkPlayer
+        self.nameBox = LockedNameBox(Self.formatBackendName(voice: normalizedVoice, speed: clampedSpeed, endpointURL: endpointURL))
+        super.init()
+    }
+
+    private static func formatBackendName(voice: String, speed: Float, endpointURL: URL) -> String {
+        let host = endpointURL.host ?? "127.0.0.1"
+        let port = endpointURL.port ?? 8766
+        let speedStr = String(format: "%.2fx", speed)
+        return "Supertonic 3 Local TTS (\(voice) · \(speedStr) @ \(host):\(port))"
+    }
+
+    public func applyVoicePreferences(voice: String, speed: Float) async {
+        let normalizedVoice = SpeechOutputPreferences.normalizeVoice(voice)
+        let clampedSpeed = SpeechOutputPreferences.clampSpeed(speed)
+        self.activeVoice = normalizedVoice
+        self.activeSpeed = clampedSpeed
+        self.nameBox.set(Self.formatBackendName(voice: normalizedVoice, speed: clampedSpeed, endpointURL: endpointURL))
+        await fallback.applyVoicePreferences(voice: normalizedVoice, speed: clampedSpeed)
+    }
+
     public static func makeFromEnvironment(
-        _ env: [String: String] = ProcessInfo.processInfo.environment
+        _ env: [String: String] = ProcessInfo.processInfo.environment,
+        defaults: UserDefaults = SkydiveMemoryBudgetMode.sharedPreferencesStore()
     ) -> LocalHTTPNeuralTTSBackend {
         let rawURL = env["SKYDIVE_TTS_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines)
             ?? env["SUPERTONIC_URL"].map { $0.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("/v1/audio/speech") ? $0 : "\($0.trimmingCharacters(in: .whitespacesAndNewlines))/v1/audio/speech" }
         let url = rawURL.flatMap(URL.init(string:)) ?? defaultSupertonicEndpoint
         let model = env["SKYDIVE_TTS_MODEL"]?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let voice = env["SUPERTONIC_VOICE"]?.trimmingCharacters(in: .whitespacesAndNewlines)
-            ?? env["SKYDIVE_TTS_VOICE"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let voice = SpeechOutputPreferences.resolveVoice(environment: env, defaults: defaults)
+        let speed = SpeechOutputPreferences.resolveSpeed(environment: env, defaults: defaults)
         return LocalHTTPNeuralTTSBackend(
             endpointURL: url,
             model: (model?.isEmpty == false) ? model! : defaultSupertonicModel,
-            voice: (voice?.isEmpty == false) ? voice! : defaultSupertonicVoice
+            voice: voice,
+            speed: speed
         )
     }
 
@@ -154,66 +423,167 @@ public final class LocalHTTPNeuralTTSBackend: NSObject, SpeechOutputBackend, AVA
     public func speak(_ text: String, rate: Float? = nil) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        await stopImmediately()
 
-        let chunks = AudioSignalProcessor.splitForSpokenChunks(trimmed, maxCharacters: maxChunkCharacters)
+        let chunks = AudioSignalProcessor.splitForSpokenChunks(
+            trimmed,
+            maxCharacters: maxChunkCharacters,
+            firstChunkTargetCharacters: firstChunkTargetCharacters
+        )
         guard !chunks.isEmpty else { return }
 
+        playbackGeneration &+= 1
+        let myGen = playbackGeneration
+        stopActivePlaybackSynchronously()
+        await fallback.stopImmediately()
+        guard self.playbackGeneration == myGen else { return }
+
         speakingState = true
+        let speakStartNs = DispatchTime.now().uptimeNanoseconds
         let endpoint = self.endpointURL
         let model = self.model
-        let voice = self.voice
+        let voice = self.activeVoice
+        let speed = rate.map { SpeechOutputPreferences.clampSpeed($0) } ?? self.activeSpeed
         let fadeMs = self.fadeMs
+        let customSynth = self.chunkSynthesizer
+
+        func makeSynthTask(for chunkText: String) -> Task<Data?, Never> {
+            if let customSynth {
+                return Task.detached(priority: .userInitiated) {
+                    await customSynth(chunkText, voice, speed)
+                }
+            }
+            return Task.detached(priority: .userInitiated) {
+                await Self.synthesizeChunkWAV(
+                    text: chunkText,
+                    endpointURL: endpoint,
+                    model: model,
+                    voice: voice,
+                    speed: speed,
+                    fadeMs: fadeMs
+                )
+            }
+        }
 
         playbackTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
-                self.speakingState = false
-                self.playbackTask = nil
+                if self.playbackGeneration == myGen {
+                    self.activeNextPrepTask?.cancel()
+                    self.activeNextPrepTask = nil
+                    self.activeNextSynthTask?.cancel()
+                    self.activeNextSynthTask = nil
+                    self.preparedNextPlayer?.stop()
+                    self.preparedNextPlayer = nil
+                    self.speakingState = false
+                    self.playbackTask = nil
+                }
             }
 
-            // Pipeline synthesis of chunk i+1 while chunk i is playing (matching Codex talk mode).
-            var nextSynthTask: Task<Data?, Never>? = Task.detached(priority: .userInitiated) {
-                await Self.synthesizeChunkWAV(
-                    text: chunks[0],
-                    endpointURL: endpoint,
-                    model: model,
-                    voice: voice,
-                    fadeMs: fadeMs
-                )
-            }
+            // Pipeline synthesis of chunk i+1 while chunk i is playing, eagerly preparing its AVAudioPlayer.
+            let firstSynthTask = makeSynthTask(for: chunks[0])
+            self.activeNextSynthTask = firstSynthTask
+            var nextPrepTask: Task<Data?, Never>? = nil
+            var nextSynthTask: Task<Data?, Never>? = firstSynthTask
 
             for idx in chunks.indices {
-                guard !Task.isCancelled else {
+                guard !Task.isCancelled, self.playbackGeneration == myGen else {
+                    nextPrepTask?.cancel()
                     nextSynthTask?.cancel()
                     return
                 }
-                let wavData = await nextSynthTask?.value
-                if idx + 1 < chunks.count && !Task.isCancelled {
-                    let upcoming = chunks[idx + 1]
-                    nextSynthTask = Task.detached(priority: .userInitiated) {
-                        await Self.synthesizeChunkWAV(
-                            text: upcoming,
-                            endpointURL: endpoint,
-                            model: model,
-                            voice: voice,
-                            fadeMs: fadeMs
-                        )
+
+                let wavData: Data?
+                let prebuiltPlayer: AVAudioPlayer?
+                if let prep = nextPrepTask {
+                    wavData = await prep.value
+                    if self.playbackGeneration == myGen {
+                        self.activeNextPrepTask = nil
+                        prebuiltPlayer = self.preparedNextPlayer
+                        self.preparedNextPlayer = nil
+                    } else {
+                        prebuiltPlayer = nil
                     }
                 } else {
-                    nextSynthTask = nil
+                    wavData = await nextSynthTask?.value
+                    prebuiltPlayer = nil
+                }
+                if self.playbackGeneration == myGen && self.activeNextSynthTask == nextSynthTask {
+                    self.activeNextSynthTask = nil
                 }
 
-                guard !Task.isCancelled else {
+                guard !Task.isCancelled, self.playbackGeneration == myGen else {
+                    prebuiltPlayer?.stop()
+                    nextPrepTask?.cancel()
+                    nextSynthTask?.cancel()
+                    return
+                }
+
+                if idx + 1 < chunks.count {
+                    let upcoming = chunks[idx + 1]
+                    let synthTask = makeSynthTask(for: upcoming)
+                    nextSynthTask = synthTask
+                    self.activeNextSynthTask = synthTask
+                    let customPlayer = self.chunkPlayer
+                    let prepTask = Task { @MainActor [weak self] () -> Data? in
+                        let data = await synthTask.value
+                        guard !Task.isCancelled, let data, !data.isEmpty, let self, self.playbackGeneration == myGen else {
+                            return nil
+                        }
+                        if customPlayer != nil {
+                            return data
+                        }
+                        let prepared = try? AVAudioPlayer(data: data)
+                        prepared?.prepareToPlay()
+                        guard !Task.isCancelled, self.playbackGeneration == myGen else {
+                            prepared?.stop()
+                            return nil
+                        }
+                        self.preparedNextPlayer?.stop()
+                        self.preparedNextPlayer = prepared
+                        return data
+                    }
+                    nextPrepTask = prepTask
+                    self.activeNextPrepTask = prepTask
+                } else {
+                    nextSynthTask = nil
+                    nextPrepTask = nil
+                }
+
+                guard !Task.isCancelled, self.playbackGeneration == myGen else {
+                    prebuiltPlayer?.stop()
+                    nextPrepTask?.cancel()
                     nextSynthTask?.cancel()
                     return
                 }
 
                 if let wavData, !wavData.isEmpty {
-                    await self.playWAVAndWait(wavData)
+                    if idx == 0 {
+                        let ttfaMs = Double(DispatchTime.now().uptimeNanoseconds - speakStartNs) / 1_000_000.0
+                        SkydiveRuntimeLogger.shared.info(
+                            "tts",
+                            String(
+                                format: "http_tts_first_chunk chunks=%d chunk0Chars=%d ttfaMs=%.1f",
+                                chunks.count, chunks[0].count, ttfaMs
+                            )
+                        )
+                    }
+                    if let customPlayer = self.chunkPlayer {
+                        prebuiltPlayer?.stop()
+                        await customPlayer(wavData, myGen)
+                    } else {
+                        await self.playWAVAndWait(wavData, preparedPlayer: prebuiltPlayer, generation: myGen)
+                    }
                 } else {
-                    // Only fall back to AVSpeech if Supertonic is down on the first chunk.
+                    prebuiltPlayer?.stop()
+                    nextPrepTask?.cancel()
                     nextSynthTask?.cancel()
+                    self.activeNextPrepTask = nil
+                    self.activeNextSynthTask = nil
+                    self.preparedNextPlayer?.stop()
+                    self.preparedNextPlayer = nil
+                    guard !Task.isCancelled, self.playbackGeneration == myGen else {
+                        return
+                    }
                     let remaining = chunks[idx...].joined(separator: " ")
                     await self.fallback.speak(remaining, rate: rate)
                     return
@@ -222,33 +592,61 @@ public final class LocalHTTPNeuralTTSBackend: NSObject, SpeechOutputBackend, AVA
         }
     }
 
-    public func stopImmediately() async {
+    private func stopActivePlaybackSynchronously() {
         speakingState = false
         playbackTask?.cancel()
         playbackTask = nil
+        activeNextPrepTask?.cancel()
+        activeNextPrepTask = nil
+        activeNextSynthTask?.cancel()
+        activeNextSynthTask = nil
+        preparedNextPlayer?.stop()
+        preparedNextPlayer = nil
         player?.stop()
         player = nil
         if let cont = chunkCompletion {
             chunkCompletion = nil
             cont.resume()
         }
+    }
+
+    public func stopImmediately() async {
+        playbackGeneration &+= 1
+        stopActivePlaybackSynchronously()
         await fallback.stopImmediately()
     }
 
-    private func playWAVAndWait(_ data: Data) async {
+    private func playWAVAndWait(_ data: Data, preparedPlayer: AVAudioPlayer? = nil, generation myGen: UInt64) async {
+        guard !Task.isCancelled, self.playbackGeneration == myGen else {
+            preparedPlayer?.stop()
+            return
+        }
         do {
-            let audioPlayer = try AVAudioPlayer(data: data)
+            let audioPlayer = try (preparedPlayer ?? AVAudioPlayer(data: data))
             audioPlayer.delegate = self
+            guard !Task.isCancelled, self.playbackGeneration == myGen else {
+                audioPlayer.stop()
+                return
+            }
             self.player = audioPlayer
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                guard !Task.isCancelled, self.playbackGeneration == myGen else {
+                    if self.player === audioPlayer { self.player = nil }
+                    audioPlayer.stop()
+                    continuation.resume()
+                    return
+                }
                 self.chunkCompletion = continuation
                 if !audioPlayer.play() {
+                    if self.player === audioPlayer { self.player = nil }
                     self.chunkCompletion = nil
                     continuation.resume()
                 }
             }
         } catch {
-            self.player = nil
+            if self.playbackGeneration == myGen {
+                self.player = nil
+            }
         }
     }
 
@@ -257,6 +655,7 @@ public final class LocalHTTPNeuralTTSBackend: NSObject, SpeechOutputBackend, AVA
         endpointURL: URL,
         model: String,
         voice: String,
+        speed: Float,
         fadeMs: Double
     ) async -> Data? {
         var request = URLRequest(url: endpointURL)
@@ -266,6 +665,7 @@ public final class LocalHTTPNeuralTTSBackend: NSObject, SpeechOutputBackend, AVA
         let body: [String: Any] = [
             "model": model,
             "voice": voice,
+            "speed": speed,
             "input": text,
             "response_format": "wav",
         ]
@@ -283,12 +683,494 @@ public final class LocalHTTPNeuralTTSBackend: NSObject, SpeechOutputBackend, AVA
     }
 
     public nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        let playerID = ObjectIdentifier(player)
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, self.player.map(ObjectIdentifier.init) == playerID else { return }
+            self.player = nil
             if let cont = self.chunkCompletion {
                 self.chunkCompletion = nil
                 cont.resume()
             }
         }
+    }
+
+    public nonisolated func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: (any Error)?) {
+        let playerID = ObjectIdentifier(player)
+        Task { @MainActor [weak self] in
+            guard let self, self.player.map(ObjectIdentifier.init) == playerID else { return }
+            self.player = nil
+            if let cont = self.chunkCompletion {
+                self.chunkCompletion = nil
+                cont.resume()
+            }
+        }
+    }
+}
+
+/// WAV payload plus per-chunk timing metadata returned by `Supertonic3ANEEngineControlling`.
+public struct Supertonic3WAVSynthesisResult: Sendable {
+    public let wavData: Data
+    public let bucketName: String
+    public let wasColdLoad: Bool
+    public let modelLoadMs: Double
+    public let synthMs: Double
+
+    public init(
+        wavData: Data,
+        bucketName: String = "unknown",
+        wasColdLoad: Bool = false,
+        modelLoadMs: Double = 0.0,
+        synthMs: Double = 0.0
+    ) {
+        self.wavData = wavData
+        self.bucketName = bucketName
+        self.wasColdLoad = wasColdLoad
+        self.modelLoadMs = modelLoadMs
+        self.synthMs = synthMs
+    }
+}
+
+/// Testable abstraction over the lazy Supertonic 3 CoreML ANE engine actor.
+public protocol Supertonic3ANEEngineControlling: Sendable {
+    func prewarm() async
+    func synthesizeWAV(text: String, voice: String?, speed: Float?) async -> Data?
+    func synthesizeWAVWithTelemetry(text: String, voice: String?, speed: Float?) async -> Supertonic3WAVSynthesisResult?
+    func unloadModels() async
+}
+
+extension Supertonic3ANEEngineControlling {
+    public func synthesizeWAVWithTelemetry(text: String, voice: String?, speed: Float?) async -> Supertonic3WAVSynthesisResult? {
+        guard let data = await synthesizeWAV(text: text, voice: voice, speed: speed) else {
+            return nil
+        }
+        return Supertonic3WAVSynthesisResult(wavData: data)
+    }
+}
+
+/// Thread-safe background actor owning the lazy `Supertonic3CoreMLANEEngine` instance so
+/// `@MainActor` UI and hotkey handling never block on CoreML loading or ANE synthesis.
+private actor Supertonic3ANEEngineActor: Supertonic3ANEEngineControlling {
+    private let configuration: Supertonic3ANEConfiguration
+    private var engine: Supertonic3CoreMLANEEngine?
+
+    init(configuration: Supertonic3ANEConfiguration) {
+        self.configuration = configuration
+    }
+
+    private func ensureEngine() throws -> Supertonic3CoreMLANEEngine {
+        if let existing = engine {
+            return existing
+        }
+        let created = try Supertonic3CoreMLANEEngine(configuration: configuration)
+        engine = created
+        return created
+    }
+
+    func prewarm() async {
+        do {
+            let eng = try ensureEngine()
+            try eng.prewarmFastBucket()
+            await Task.yield()
+            guard !Task.isCancelled else { return }
+            try eng.prewarmStandardBucket()
+        } catch {
+            SkydiveRuntimeLogger.shared.error("tts", "Supertonic 3 Native ANE prewarm failed: \(error.localizedDescription)")
+        }
+    }
+
+    func synthesizeWAV(text: String, voice: String?, speed: Float?) -> Data? {
+        synthesizeWAVWithTelemetry(text: text, voice: voice, speed: speed)?.wavData
+    }
+
+    func synthesizeWAVWithTelemetry(text: String, voice: String?, speed: Float?) -> Supertonic3WAVSynthesisResult? {
+        do {
+            let eng = try ensureEngine()
+            let res = try eng.synthesize(text: text, voice: voice, speed: speed)
+            let wav = PCM16WAVEncoder.encodeMonoWAV(samples: res.samples, sampleRate: res.sampleRate)
+            return Supertonic3WAVSynthesisResult(
+                wavData: wav,
+                bucketName: res.bucketName,
+                wasColdLoad: res.wasColdLoad,
+                modelLoadMs: res.modelLoadMs,
+                synthMs: max(0.0, res.totalMs - res.modelLoadMs)
+            )
+        } catch {
+            SkydiveRuntimeLogger.shared.error("tts", "Supertonic 3 Native ANE synthesis failed: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    func unloadModels() {
+        engine?.unloadModels()
+        engine = nil
+    }
+}
+
+/// Native in-process Supertonic 3 Pure-ANE TTS backend (Path B+2, 0% GPU, no daemon).
+/// Pipelines chunk `i+1` synthesis off the main actor while chunk `i` plays via `AVAudioPlayer`,
+/// with instant barge-in cancellation on `stopImmediately()`. Falls back to `AVSpeechOutputBackend`
+/// only if native ANE synthesis fails.
+@MainActor
+public final class Supertonic3NativeANESpeechOutputBackend: NSObject, SpeechOutputBackend, AVAudioPlayerDelegate {
+    private let nameBox: LockedNameBox
+    public nonisolated var backendName: String { nameBox.get() }
+    public let configuration: Supertonic3ANEConfiguration
+
+    private var activeVoice: String
+    private var activeSpeed: Float
+    private let engineController: any Supertonic3ANEEngineControlling
+    private let fallback: AVSpeechOutputBackend
+    private let chunkPlayer: (@MainActor (Data, UInt64) async -> Void)?
+    private var player: AVAudioPlayer?
+    private var preparedNextPlayer: AVAudioPlayer?
+    private var activeNextSynthTask: Task<Supertonic3WAVSynthesisResult?, Never>?
+    private var activeNextPrepTask: Task<Supertonic3WAVSynthesisResult?, Never>?
+    private var playbackTask: Task<Void, Never>?
+    private var chunkCompletion: CheckedContinuation<Void, Never>?
+    private var speakingState = false
+    private var playbackGeneration: UInt64 = 0
+
+    public convenience init(
+        configuration: Supertonic3ANEConfiguration,
+        fallback: AVSpeechOutputBackend = AVSpeechOutputBackend()
+    ) {
+        self.init(
+            configuration: configuration,
+            fallback: fallback,
+            engineController: Supertonic3ANEEngineActor(configuration: configuration)
+        )
+    }
+
+    internal init(
+        configuration: Supertonic3ANEConfiguration,
+        fallback: AVSpeechOutputBackend = AVSpeechOutputBackend(),
+        engineController: any Supertonic3ANEEngineControlling,
+        testChunkPlayer: (@MainActor (Data, UInt64) async -> Void)? = nil
+    ) {
+        self.configuration = configuration
+        self.activeVoice = SpeechOutputPreferences.normalizeVoice(configuration.voice)
+        self.activeSpeed = SpeechOutputPreferences.clampSpeed(configuration.speed)
+        self.nameBox = LockedNameBox(Self.formatBackendName(voice: self.activeVoice, speed: self.activeSpeed, variant: configuration.variant))
+        self.engineController = engineController
+        self.fallback = fallback
+        self.chunkPlayer = testChunkPlayer
+        super.init()
+    }
+
+    private static func formatBackendName(voice: String, speed: Float, variant: Supertonic3ANEVariant) -> String {
+        let variantSuffix = (variant == .w8) ? " · W8" : ""
+        let speedStr = String(format: "%.2fx", speed)
+        return "Supertonic 3 Native ANE (\(voice) · \(speedStr)\(variantSuffix) · 0% GPU)"
+    }
+
+    public func applyVoicePreferences(voice: String, speed: Float) async {
+        let normalizedVoice = SpeechOutputPreferences.normalizeVoice(voice)
+        let clampedSpeed = SpeechOutputPreferences.clampSpeed(speed)
+        self.activeVoice = normalizedVoice
+        self.activeSpeed = clampedSpeed
+        self.nameBox.set(Self.formatBackendName(voice: normalizedVoice, speed: clampedSpeed, variant: configuration.variant))
+        await fallback.applyVoicePreferences(voice: normalizedVoice, speed: clampedSpeed)
+    }
+
+    public var isSpeaking: Bool {
+        get async {
+            if speakingState || (player?.isPlaying == true) {
+                return true
+            }
+            return await fallback.isSpeaking
+        }
+    }
+
+    public func prewarm() async {
+        await engineController.prewarm()
+    }
+
+    public func unloadModels() async {
+        await stopImmediately()
+        await engineController.unloadModels()
+    }
+
+    public func speak(_ text: String, rate: Float? = nil) async {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        let chunks = AudioSignalProcessor.splitForSpokenChunks(
+            trimmed,
+            maxCharacters: configuration.maxChunkCharacters,
+            firstChunkTargetCharacters: configuration.firstChunkTargetCharacters
+        )
+        guard !chunks.isEmpty else { return }
+
+        playbackGeneration &+= 1
+        let myGen = playbackGeneration
+        stopActivePlaybackSynchronously()
+        await fallback.stopImmediately()
+        guard self.playbackGeneration == myGen else { return }
+
+        let targetVoice = self.activeVoice
+        let targetSpeed: Float = rate.map { SpeechOutputPreferences.clampSpeed($0) } ?? self.activeSpeed
+        let controller = self.engineController
+        let speakStartNs = DispatchTime.now().uptimeNanoseconds
+        speakingState = true
+
+        playbackTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.playbackGeneration == myGen {
+                    self.activeNextPrepTask?.cancel()
+                    self.activeNextPrepTask = nil
+                    self.activeNextSynthTask?.cancel()
+                    self.activeNextSynthTask = nil
+                    self.preparedNextPlayer?.stop()
+                    self.preparedNextPlayer = nil
+                    self.speakingState = false
+                    self.playbackTask = nil
+                }
+            }
+
+            let firstSynthTask = Task.detached(priority: .userInitiated) {
+                await controller.synthesizeWAVWithTelemetry(text: chunks[0], voice: targetVoice, speed: targetSpeed)
+            }
+            self.activeNextSynthTask = firstSynthTask
+            var nextPrepTask: Task<Supertonic3WAVSynthesisResult?, Never>? = nil
+            var nextSynthTask: Task<Supertonic3WAVSynthesisResult?, Never>? = firstSynthTask
+
+            for idx in chunks.indices {
+                guard !Task.isCancelled, self.playbackGeneration == myGen else {
+                    nextPrepTask?.cancel()
+                    nextSynthTask?.cancel()
+                    return
+                }
+
+                let synthResult: Supertonic3WAVSynthesisResult?
+                let prebuiltPlayer: AVAudioPlayer?
+                if let prep = nextPrepTask {
+                    synthResult = await prep.value
+                    if self.playbackGeneration == myGen {
+                        self.activeNextPrepTask = nil
+                        prebuiltPlayer = self.preparedNextPlayer
+                        self.preparedNextPlayer = nil
+                    } else {
+                        prebuiltPlayer = nil
+                    }
+                } else {
+                    synthResult = await nextSynthTask?.value
+                    prebuiltPlayer = nil
+                }
+                if self.playbackGeneration == myGen && self.activeNextSynthTask == nextSynthTask {
+                    self.activeNextSynthTask = nil
+                }
+
+                guard !Task.isCancelled, self.playbackGeneration == myGen else {
+                    prebuiltPlayer?.stop()
+                    nextPrepTask?.cancel()
+                    nextSynthTask?.cancel()
+                    return
+                }
+
+                if idx + 1 < chunks.count {
+                    let upcoming = chunks[idx + 1]
+                    let synthTask = Task.detached(priority: .userInitiated) {
+                        await controller.synthesizeWAVWithTelemetry(text: upcoming, voice: targetVoice, speed: targetSpeed)
+                    }
+                    nextSynthTask = synthTask
+                    self.activeNextSynthTask = synthTask
+                    let customPlayer = self.chunkPlayer
+                    let prepTask = Task { @MainActor [weak self] () -> Supertonic3WAVSynthesisResult? in
+                        let res = await synthTask.value
+                        guard !Task.isCancelled, let res, !res.wavData.isEmpty, let self, self.playbackGeneration == myGen else {
+                            return nil
+                        }
+                        if customPlayer != nil {
+                            return res
+                        }
+                        let prepared = try? AVAudioPlayer(data: res.wavData)
+                        prepared?.prepareToPlay()
+                        guard !Task.isCancelled, self.playbackGeneration == myGen else {
+                            prepared?.stop()
+                            return nil
+                        }
+                        self.preparedNextPlayer?.stop()
+                        self.preparedNextPlayer = prepared
+                        return res
+                    }
+                    nextPrepTask = prepTask
+                    self.activeNextPrepTask = prepTask
+                } else {
+                    nextSynthTask = nil
+                    nextPrepTask = nil
+                }
+
+                guard !Task.isCancelled, self.playbackGeneration == myGen else {
+                    prebuiltPlayer?.stop()
+                    nextPrepTask?.cancel()
+                    nextSynthTask?.cancel()
+                    return
+                }
+
+                if let synthResult, !synthResult.wavData.isEmpty {
+                    if idx == 0 {
+                        let ttfaMs = Double(DispatchTime.now().uptimeNanoseconds - speakStartNs) / 1_000_000.0
+                        SkydiveRuntimeLogger.shared.info(
+                            "tts",
+                            String(
+                                format: "supertonic3_first_chunk chunks=%d chunk0Chars=%d bucket=%@ coldLoad=%@ loadMs=%.1f synthMs=%.1f ttfaMs=%.1f",
+                                chunks.count,
+                                chunks[0].count,
+                                synthResult.bucketName,
+                                synthResult.wasColdLoad ? "true" : "false",
+                                synthResult.modelLoadMs,
+                                synthResult.synthMs,
+                                ttfaMs
+                            )
+                        )
+                    }
+                    if let customPlayer = self.chunkPlayer {
+                        prebuiltPlayer?.stop()
+                        await customPlayer(synthResult.wavData, myGen)
+                    } else {
+                        await self.playWAVAndWait(synthResult.wavData, preparedPlayer: prebuiltPlayer, generation: myGen)
+                    }
+                } else {
+                    prebuiltPlayer?.stop()
+                    nextPrepTask?.cancel()
+                    nextSynthTask?.cancel()
+                    self.activeNextPrepTask = nil
+                    self.activeNextSynthTask = nil
+                    self.preparedNextPlayer?.stop()
+                    self.preparedNextPlayer = nil
+                    guard !Task.isCancelled, self.playbackGeneration == myGen else {
+                        return
+                    }
+                    let remaining = chunks[idx...].joined(separator: " ")
+                    await self.fallback.speak(remaining, rate: rate)
+                    return
+                }
+            }
+        }
+    }
+
+    private func stopActivePlaybackSynchronously() {
+        speakingState = false
+        playbackTask?.cancel()
+        playbackTask = nil
+        activeNextPrepTask?.cancel()
+        activeNextPrepTask = nil
+        activeNextSynthTask?.cancel()
+        activeNextSynthTask = nil
+        preparedNextPlayer?.stop()
+        preparedNextPlayer = nil
+        player?.stop()
+        player = nil
+        if let cont = chunkCompletion {
+            chunkCompletion = nil
+            cont.resume()
+        }
+    }
+
+    public func stopImmediately() async {
+        playbackGeneration &+= 1
+        stopActivePlaybackSynchronously()
+        await fallback.stopImmediately()
+    }
+
+    private func playWAVAndWait(_ data: Data, preparedPlayer: AVAudioPlayer? = nil, generation myGen: UInt64) async {
+        guard !Task.isCancelled, self.playbackGeneration == myGen else {
+            preparedPlayer?.stop()
+            return
+        }
+        do {
+            let audioPlayer = try (preparedPlayer ?? AVAudioPlayer(data: data))
+            audioPlayer.delegate = self
+            guard !Task.isCancelled, self.playbackGeneration == myGen else {
+                audioPlayer.stop()
+                return
+            }
+            self.player = audioPlayer
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                guard !Task.isCancelled, self.playbackGeneration == myGen else {
+                    if self.player === audioPlayer { self.player = nil }
+                    audioPlayer.stop()
+                    continuation.resume()
+                    return
+                }
+                self.chunkCompletion = continuation
+                if !audioPlayer.play() {
+                    if self.player === audioPlayer { self.player = nil }
+                    self.chunkCompletion = nil
+                    continuation.resume()
+                }
+            }
+        } catch {
+            if self.playbackGeneration == myGen {
+                self.player = nil
+            }
+        }
+    }
+
+    public nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        let playerID = ObjectIdentifier(player)
+        Task { @MainActor [weak self] in
+            guard let self, self.player.map(ObjectIdentifier.init) == playerID else { return }
+            self.player = nil
+            if let cont = self.chunkCompletion {
+                self.chunkCompletion = nil
+                cont.resume()
+            }
+        }
+    }
+
+    public nonisolated func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: (any Error)?) {
+        let playerID = ObjectIdentifier(player)
+        Task { @MainActor [weak self] in
+            guard let self, self.player.map(ObjectIdentifier.init) == playerID else { return }
+            self.player = nil
+            if let cont = self.chunkCompletion {
+                self.chunkCompletion = nil
+                cont.resume()
+            }
+        }
+    }
+}
+
+/// Canonical factory selecting Skydive's default `SpeechOutputBackend`:
+/// 1. Explicit `SKYDIVE_TTS_ENGINE=apple|avspeech` -> `AVSpeechOutputBackend`
+/// 2. Explicit `SKYDIVE_TTS_ENGINE=http|daemon` -> `LocalHTTPNeuralTTSBackend`
+/// 3. Explicit `SKYDIVE_TTS_URL`/`SUPERTONIC_URL` (unless `SKYDIVE_TTS_ENGINE` forces native ANE) -> `LocalHTTPNeuralTTSBackend`
+/// 4. Default native in-process Supertonic 3 Pure-ANE (`Supertonic3NativeANESpeechOutputBackend`) when installed
+/// 5. Fallback -> `LocalHTTPNeuralTTSBackend` (which falls back to `AVSpeechOutputBackend` if unreachable)
+public enum SpeechOutputBackendFactory {
+    @MainActor
+    public static func makeDefault(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        defaults: UserDefaults = SkydiveMemoryBudgetMode.sharedPreferencesStore()
+    ) -> any SpeechOutputBackend {
+        let rawEngine = environment["SKYDIVE_TTS_ENGINE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? ""
+
+        if rawEngine == "apple" || rawEngine == "avspeech" {
+            let speed = SpeechOutputPreferences.resolveSpeed(environment: environment, defaults: defaults)
+            let mapped = AVSpeechUtteranceDefaultSpeechRate * (speed / SpeechOutputPreferences.defaultSpeed)
+            let clamped = max(AVSpeechUtteranceMinimumSpeechRate, min(AVSpeechUtteranceMaximumSpeechRate, mapped))
+            return AVSpeechOutputBackend(defaultRate: clamped)
+        }
+        if rawEngine == "http" || rawEngine == "daemon" {
+            return LocalHTTPNeuralTTSBackend.makeFromEnvironment(environment, defaults: defaults)
+        }
+
+        let explicitURL = environment["SKYDIVE_TTS_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let supertonicURL = environment["SUPERTONIC_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasExplicitHTTPURL = !(explicitURL?.isEmpty ?? true) || !(supertonicURL?.isEmpty ?? true)
+        let forcesNativeANE = rawEngine == "ane" || rawEngine == "native" || rawEngine == "supertonic-ane"
+        if hasExplicitHTTPURL && !forcesNativeANE {
+            return LocalHTTPNeuralTTSBackend.makeFromEnvironment(environment, defaults: defaults)
+        }
+
+        if let cfg = Supertonic3ANEConfiguration.fromEnvironment(environment, defaults: defaults) {
+            return Supertonic3NativeANESpeechOutputBackend(configuration: cfg)
+        }
+
+        return LocalHTTPNeuralTTSBackend.makeFromEnvironment(environment, defaults: defaults)
     }
 }

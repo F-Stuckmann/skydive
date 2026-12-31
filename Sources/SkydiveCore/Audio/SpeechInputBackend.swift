@@ -484,6 +484,14 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
     private let lock = NSLock()
     private let router: AudioInputRouter
     private let canPreinitializeHardwareMic: @Sendable () -> Bool
+    private let systemAudioTapFactory: @Sendable () -> any SystemAudioCapturing
+    private let systemTapQueue = DispatchQueue(label: "com.skydive.audio.system-tap-ctl", qos: .utility)
+    private var activeSystemAudioTap: (any SystemAudioCapturing)?
+    private var activeCaptureSystemAudio: Bool = false
+    private var activeOnRawMicSamples: (@Sendable ([Float], Double, UInt64) -> Void)?
+    private var activeOnSystemOutputSamples: (@Sendable ([Float], UInt64) -> Void)?
+    private var lastOutputDeviceName: String?
+    private var lastOutputTransport: String?
     private var engine: AVAudioEngine?
     private var captureMixer: AVAudioMixerNode?
     private var directHALCapture: DirectHALAudioInputCapture?
@@ -509,10 +517,12 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
         router: AudioInputRouter = .shared,
         canPreinitializeHardwareMic: @escaping @Sendable () -> Bool = {
             AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
-        }
+        },
+        systemAudioTapFactory: @escaping @Sendable () -> any SystemAudioCapturing = { CoreAudioSystemAudioTap() }
     ) {
         self.router = router
         self.canPreinitializeHardwareMic = canPreinitializeHardwareMic
+        self.systemAudioTapFactory = systemAudioTapFactory
     }
 
     deinit {
@@ -566,6 +576,22 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
         return activeEngineMode
     }
 
+    /// Snapshot of audio processing + output device metadata for the current/last capture session.
+    public func currentCaptureDiagnostics() -> CapturedAudioDiagnostics {
+        lock.lock()
+        let outName = lastOutputDeviceName
+        let outTransport = lastOutputTransport
+        lock.unlock()
+        return CapturedAudioDiagnostics(
+            audioProcessingMode: "raw",
+            outputDeviceName: outName,
+            outputTransport: outTransport,
+            systemOutputPeakDBFS: nil,
+            systemOutputAlignmentOffsetMs: nil,
+            systemAudioCaptured: false
+        )
+    }
+
     /// True if an `AVAudioEngine` (and potentially a VPIO `CADefaultDeviceAggregate`) is currently
     /// retained while not actively recording. Always `false` under the zero-idle-VPIO invariant.
     public var isHoldingIdleAudioEngine: Bool {
@@ -596,11 +622,14 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
     public func prewarm(outputFormat: AVAudioFormat = VoiceProcessingAudioCapture.targetFormat) {
         router.warmBluetoothVendorCache()
         let decision = router.resolveFastRoutingDecision()
+        let outDev = router.cachedDefaultOutputDevice()
 
         lock.lock()
         let shouldRegisterObserver = (routerRouteObserverToken == nil)
         if activeEngineMode == nil {
             lastRoutingDecision = decision
+            lastOutputDeviceName = outDev?.name
+            lastOutputTransport = outDev?.transport.rawValue
             standbyOutputFormat = outputFormat
             refreshStandbyDirectHALLocked(for: decision, outputFormat: outputFormat)
         }
@@ -727,6 +756,9 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
     public func startBuffers(
         outputFormat: AVAudioFormat = VoiceProcessingAudioCapture.targetFormat,
         requireEchoCancellation: Bool = false,
+        captureSystemAudioForFlagging: Bool = SystemAudioFlaggingPreference.isEnabled(),
+        onRawMicSamples: (@Sendable ([Float], Double, UInt64) -> Void)? = nil,
+        onSystemOutputSamples: (@Sendable ([Float], UInt64) -> Void)? = nil,
         onCaptureError: (@Sendable (String) -> Void)? = nil,
         onBuffer: @escaping @Sendable (AVAudioPCMBuffer) -> Void
     ) throws {
@@ -735,8 +767,12 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
 
         lock.lock()
         var micPerfToRecord: MicStartPerfPayload?
+        var tapToStart: (generation: UInt64, callback: @Sendable ([Float], UInt64) -> Void)?
         defer {
             lock.unlock()
+            if let tapInfo = tapToStart {
+                startSystemAudioTapAsync(generation: tapInfo.generation, onChunk: tapInfo.callback)
+            }
             if let payload = micPerfToRecord {
                 SkydivePerformanceLogger.shared.recordMicStart(payload)
             }
@@ -750,18 +786,37 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
         activeRequireEchoCancellation = requireEchoCancellation
         activeOutputFormat = outputFormat
         standbyOutputFormat = outputFormat
-        activeOnBuffer = onBuffer
+        activeCaptureSystemAudio = captureSystemAudioForFlagging
+        activeOnRawMicSamples = onRawMicSamples
+        activeOnSystemOutputSamples = onSystemOutputSamples
         activeOnCaptureError = onCaptureError
         _lastStartUsedStandby = false
 
+        let wrappedOnBuffer: @Sendable (AVAudioPCMBuffer) -> Void
+        if let rawSink = onRawMicSamples {
+            wrappedOnBuffer = { buffer in
+                let rawSamples = HysteresisVAD.extractMonoFloatSamples(from: buffer)
+                if !rawSamples.isEmpty {
+                    rawSink(rawSamples, buffer.format.sampleRate, AudioHostClock.nowNanoseconds())
+                }
+                onBuffer(buffer)
+            }
+        } else {
+            wrappedOnBuffer = onBuffer
+        }
+        activeOnBuffer = wrappedOnBuffer
+
         let decision = router.resolveFastRoutingDecision()
+        let outDev = router.cachedDefaultOutputDevice()
+        lastOutputDeviceName = outDev?.name
+        lastOutputTransport = outDev?.transport.rawValue
         do {
             try startBuffersInternalLocked(
                 outputFormat: outputFormat,
                 decision: decision,
                 requireEchoCancellation: requireEchoCancellation,
                 generation: generation,
-                onBuffer: onBuffer,
+                onBuffer: wrappedOnBuffer,
                 onCaptureError: onCaptureError
             )
         } catch {
@@ -777,7 +832,7 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
                     decision: freshDecision,
                     requireEchoCancellation: requireEchoCancellation,
                     generation: generation,
-                    onBuffer: onBuffer,
+                    onBuffer: wrappedOnBuffer,
                     onCaptureError: onCaptureError
                 )
             } catch {
@@ -805,7 +860,7 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
                         decision: fallbackDecision,
                         requireEchoCancellation: true,
                         generation: generation,
-                        onBuffer: onBuffer,
+                        onBuffer: wrappedOnBuffer,
                         onCaptureError: onCaptureError
                     )
                 } catch {
@@ -813,6 +868,10 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
                     throw error
                 }
             }
+        }
+
+        if captureSystemAudioForFlagging, let sysSink = onSystemOutputSamples {
+            tapToStart = (generation: generation, callback: sysSink)
         }
 
         let startMs = max(0.0, (CFAbsoluteTimeGetCurrent() - tStart0) * 1000.0)
@@ -1196,20 +1255,70 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
         }
     }
 
+    private func startSystemAudioTapAsync(
+        generation: UInt64,
+        onChunk: @escaping @Sendable ([Float], UInt64) -> Void
+    ) {
+        systemTapQueue.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let stillValid = self.isCaptureExpectedActive && self.captureSessionGeneration == generation
+            let factory = self.systemAudioTapFactory
+            self.lock.unlock()
+            guard stillValid else { return }
+
+            let tap = factory()
+            do {
+                try tap.start(onMono16kChunk: onChunk)
+            } catch {
+                SkydiveRuntimeLogger.shared.warn(
+                    "audio.system_tap",
+                    "system audio reference tap unavailable (degrading gracefully): \(error.localizedDescription)"
+                )
+                tap.stop()
+                return
+            }
+
+            self.lock.lock()
+            if self.isCaptureExpectedActive && self.captureSessionGeneration == generation {
+                let stale = self.activeSystemAudioTap
+                self.activeSystemAudioTap = tap
+                self.lock.unlock()
+                stale?.stop()
+            } else {
+                self.lock.unlock()
+                tap.stop()
+            }
+        }
+    }
+
     public func stop() {
         lock.lock()
-        defer { lock.unlock() }
-        stopLocked()
+        let tapToStop = stopLockedReturningTap()
+        lock.unlock()
+
+        tapToStop?.stop()
     }
 
     private func stopLocked() {
+        let tap = stopLockedReturningTap()
+        tap?.stop()
+    }
+
+    private func stopLockedReturningTap() -> (any SystemAudioCapturing)? {
         captureSessionGeneration &+= 1
         isCaptureExpectedActive = false
         activeRequireEchoCancellation = false
+        activeCaptureSystemAudio = false
         activeOutputFormat = nil
         activeOnBuffer = nil
+        activeOnRawMicSamples = nil
+        activeOnSystemOutputSamples = nil
         activeOnCaptureError = nil
+        let tap = activeSystemAudioTap
+        activeSystemAudioTap = nil
         teardownHardwareLocked(preserveStandby: true)
+        return tap
     }
 
     private func teardownHardwareLocked(preserveStandby: Bool) {
@@ -1317,6 +1426,11 @@ public protocol SpeechInputBackend: Sendable {
     func resetTranscriptionForFocusChange() async
     func lastCapturedWAVData() async -> Data?
     func consumeCapturedWAVData() async -> Data?
+    /// Returns the most recent synchronized multi-track audio payload (`utteranceWAV`, `rawMicWAV`,
+    /// `systemOutputWAV`, and `CapturedAudioDiagnostics`) without dequeuing.
+    func lastCapturedAudio() async -> CapturedUtteranceAudio?
+    /// Consumes the oldest finalized synchronized multi-track audio payload in FIFO order.
+    func consumeCapturedAudio() async -> CapturedUtteranceAudio?
     /// Consumes and returns the performance snapshot for the next finalized utterance, if available.
     func consumeLastUtterancePerfMetrics() async -> STTUtterancePerfSnapshot?
     /// Updates the active natural-prose initial context & key terms pushed by `WindowContextSummarizer`.
@@ -1359,6 +1473,14 @@ public extension SpeechInputBackend {
     }
     func lastCapturedWAVData() async -> Data? { nil }
     func consumeCapturedWAVData() async -> Data? { await lastCapturedWAVData() }
+    func lastCapturedAudio() async -> CapturedUtteranceAudio? {
+        guard let wav = await lastCapturedWAVData() else { return nil }
+        return CapturedUtteranceAudio(utteranceWAV: wav)
+    }
+    func consumeCapturedAudio() async -> CapturedUtteranceAudio? {
+        guard let wav = await consumeCapturedWAVData() else { return nil }
+        return CapturedUtteranceAudio(utteranceWAV: wav)
+    }
     func consumeLastUtterancePerfMetrics() async -> STTUtterancePerfSnapshot? { nil }
     func updateInitialContextPrompt(_ contextPrompt: String?, keyTerms: [String]) async {}
 }
@@ -1703,6 +1825,14 @@ public actor AppleSpeechAnalyzerBackend: SpeechInputBackend {
         captureBuffer.consumeNextUtteranceWAV()
     }
 
+    public func lastCapturedAudio() async -> CapturedUtteranceAudio? {
+        captureBuffer.latestCapturedAudio()
+    }
+
+    public func consumeCapturedAudio() async -> CapturedUtteranceAudio? {
+        captureBuffer.consumeNextUtteranceAudio()
+    }
+
     public func consumeLastUtterancePerfMetrics() async -> STTUtterancePerfSnapshot? {
         guard !perfMetricsQueue.isEmpty else { return nil }
         return perfMetricsQueue.removeFirst()
@@ -1876,7 +2006,11 @@ public actor AppleSpeechAnalyzerBackend: SpeechInputBackend {
         }
         analysisTasks.removeAll()
 
-        let trailingWAV = captureBuffer.snapshotCurrentUtteranceWAV(clearLiveBuffer: true)
+        let diagnostics = voiceCapture?.currentCaptureDiagnostics()
+            ?? reusableCapture?.currentCaptureDiagnostics()
+            ?? CapturedAudioDiagnostics()
+        let trailingAudio = captureBuffer.snapshotCurrentUtteranceAudio(diagnostics: diagnostics, clearLiveBuffer: true)
+        let trailingWAV = trailingAudio?.utteranceWAV
 
         let pendingPartial = lastPartialText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !pendingPartial.isEmpty {
@@ -1930,6 +2064,12 @@ public actor AppleSpeechAnalyzerBackend: SpeechInputBackend {
         try capture.startBuffers(
             outputFormat: targetFormat,
             requireEchoCancellation: activeRequireEchoCancellation,
+            onRawMicSamples: { samples, sr, hostNs in
+                ringBuffer.appendRawMicFloats(samples, sampleRate: sr, hostTimeNs: hostNs)
+            },
+            onSystemOutputSamples: { samples, hostNs in
+                ringBuffer.appendSystemOutputFloats(samples, hostTimeNs: hostNs)
+            },
             onCaptureError: { [weak self] message in
                 Task { [weak self] in
                     await self?.handleLegacyErrorIfCurrentEpoch(epoch, message: message, onEvent: onEvent)
@@ -2028,6 +2168,12 @@ public actor AppleSpeechAnalyzerBackend: SpeechInputBackend {
         try capture.startBuffers(
             outputFormat: VoiceProcessingAudioCapture.targetFormat,
             requireEchoCancellation: activeRequireEchoCancellation,
+            onRawMicSamples: { samples, sr, hostNs in
+                ringBuffer.appendRawMicFloats(samples, sampleRate: sr, hostTimeNs: hostNs)
+            },
+            onSystemOutputSamples: { samples, hostNs in
+                ringBuffer.appendSystemOutputFloats(samples, hostTimeNs: hostNs)
+            },
             onCaptureError: { [weak self] message in
                 Task { [weak self] in
                     await self?.handleLegacyErrorIfCurrentEpoch(epoch, message: message, onEvent: onEvent)
@@ -2108,7 +2254,10 @@ public actor AppleSpeechAnalyzerBackend: SpeechInputBackend {
     }
 
     private func snapshotRecordedWAV() {
-        captureBuffer.snapshotCurrentUtteranceWAV(clearLiveBuffer: true)
+        let diag = voiceCapture?.currentCaptureDiagnostics()
+            ?? reusableCapture?.currentCaptureDiagnostics()
+            ?? CapturedAudioDiagnostics()
+        captureBuffer.snapshotCurrentUtteranceAudio(diagnostics: diag, clearLiveBuffer: true)
     }
 
     private func recordPartial(_ text: String) {

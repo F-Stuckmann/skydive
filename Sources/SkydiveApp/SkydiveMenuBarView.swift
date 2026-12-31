@@ -15,8 +15,10 @@ public struct SkydiveMenuBarView: View {
     let onRefreshAccessibilityDiagnostics: () -> Void
     let onRequestMicrophone: () -> Void
     let onOpenMicrophoneSettings: () -> Void
-    let onStartHotkeyRecording: (AttachedKeyboardInfo?) -> Void
+    let onStartHotkeyRecording: (HotkeyRecordingTarget) -> Void
     let onCancelHotkeyRecording: () -> Void
+    let onResetActionHotkey: (SkydiveHotkeyTrigger) -> Void
+    let onReadSelectedText: () -> Void
     let onAssignPendingCapture: (AttachedKeyboardInfo) -> Void
     let onRemoveKeyboardOverride: (KeyboardDeviceIdentifier) -> Void
     let onUpdateHotkeyOptions: (Bool?, Bool?) -> Void
@@ -38,6 +40,9 @@ public struct SkydiveMenuBarView: View {
     @State private var vocabularyFeedback: String?
     @State private var showHotkeySettings: Bool = false
     @State private var showUpdatesAndModels: Bool = false
+    @State private var showVoiceControls: Bool = false
+    @State private var speechSpeedDraft: Double = Double(SpeechOutputPreferences.defaultSpeed)
+    @State private var isEditingSpeedSlider: Bool = false
     @State private var contextSizeDraft: Double = Double(WindowContextBudget.defaultMaxCharacters)
     @State private var isEditingContextSlider: Bool = false
 
@@ -45,6 +50,7 @@ public struct SkydiveMenuBarView: View {
         VStack(alignment: .leading, spacing: 12) {
             statusHeader
             primaryToggleButton
+            readerQuickButton
             transcriptSection
             if let bundle = activeFlaggedBannerBundle {
                 flaggedEvalDatasetBanner(bundle: bundle)
@@ -55,6 +61,8 @@ public struct SkydiveMenuBarView: View {
             flaggedDatasetCuratorBox
             Divider()
             modeSection
+            Divider()
+            voiceAndSpeedSection
             Divider()
             customVocabularySection
             Divider()
@@ -70,6 +78,7 @@ public struct SkydiveMenuBarView: View {
         .frame(width: 360)
         .onAppear {
             contextSizeDraft = Double(viewModel.state.windowContextMaxCharacters)
+            speechSpeedDraft = Double(viewModel.state.speechSpeed)
             onRefreshKeyboards()
             onRefreshAccessibilityDiagnostics()
             Task {
@@ -80,6 +89,11 @@ public struct SkydiveMenuBarView: View {
         .onChange(of: viewModel.state.windowContextMaxCharacters) { _, newValue in
             if !isEditingContextSlider {
                 contextSizeDraft = Double(newValue)
+            }
+        }
+        .onChange(of: viewModel.state.speechSpeed) { _, newValue in
+            if !isEditingSpeedSlider {
+                speechSpeedDraft = Double(newValue)
             }
         }
         .onDisappear {
@@ -184,6 +198,34 @@ public struct SkydiveMenuBarView: View {
         }
         .buttonStyle(.borderedProminent)
         .tint(viewModel.state.isListening ? .red : .accentColor)
+    }
+
+    private var readerQuickButton: some View {
+        Button {
+            onReadSelectedText()
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: viewModel.state.isSpeaking ? "stop.fill" : "speaker.wave.2.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                Text(viewModel.state.isSpeaking ? "Stop Reading" : "Read Selected Text")
+                    .font(.system(size: 11, weight: .semibold))
+                Spacer()
+                Text(viewModel.readSelectedTextHotkeySummary)
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .foregroundStyle(viewModel.state.isSpeaking ? Color.white.opacity(0.9) : Color.secondary)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(
+                        (viewModel.state.isSpeaking ? Color.white.opacity(0.18) : Color.primary.opacity(0.06)),
+                        in: RoundedRectangle(cornerRadius: 4)
+                    )
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 2)
+        }
+        .buttonStyle(.bordered)
+        .tint(viewModel.state.isSpeaking ? .orange : .secondary)
+        .controlSize(.small)
     }
 
     private var transcriptSection: some View {
@@ -603,6 +645,7 @@ public struct SkydiveMenuBarView: View {
                 windowContextSizeControl
             }
             whisperGPUAccelerationControl
+            systemAudioFlaggingControl
             lowMemoryModeControl
         }
     }
@@ -688,6 +731,29 @@ public struct SkydiveMenuBarView: View {
         .padding(.top, 2)
     }
 
+    private var systemAudioFlaggingControl: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Toggle(
+                isOn: Binding(
+                    get: { viewModel.state.captureSystemAudioForFlagging },
+                    set: { enabled in
+                        viewModel.orchestrator.setCaptureSystemAudioForFlagging(enabled)
+                    }
+                )
+            ) {
+                Text("Capture speaker audio on flag (for AEC eval)")
+                    .font(.system(size: 10.5))
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+
+            Text("Saves aligned playback audio only on flagged turns; auto-purged if unflagged.")
+                .font(.system(size: 9.5))
+                .foregroundStyle(.tertiary)
+        }
+        .padding(.top, 2)
+    }
+
     private var windowContextSizeControl: some View {
         let displayedChars = WindowContextBudget.clamp(Int(contextSizeDraft.rounded()))
         let estTokens = WindowContextBudget.estimatedTokens(forCharacters: displayedChars)
@@ -733,6 +799,187 @@ public struct SkydiveMenuBarView: View {
                 .foregroundStyle(.tertiary)
         }
         .padding(.top, 2)
+    }
+
+    private var voiceAndSpeedSection: some View {
+        let displayedSpeed = Double(SpeechOutputPreferences.clampSpeed(Float(speechSpeedDraft)))
+        let speedLabel = String(format: "%.2fx", displayedSpeed)
+        let voices = viewModel.state.availableSpeechVoices
+        let femaleVoices = voices.filter { $0.group == "Female" }
+        let maleVoices = voices.filter { $0.group == "Male" }
+        let customVoices = voices.filter { $0.group != "Female" && $0.group != "Male" }
+        let isDefaultSpeed = abs(displayedSpeed - Double(SpeechOutputPreferences.defaultSpeed)) <= 0.005
+
+        return VStack(alignment: .leading, spacing: 8) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    showVoiceControls.toggle()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "speaker.wave.2")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                    Text("Voice & Speed")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    Text("\(viewModel.state.speechVoice) · \(speedLabel)")
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                    Image(systemName: showVoiceControls ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if showVoiceControls {
+                VStack(alignment: .leading, spacing: 8) {
+                    // Voice selector header + live preview/stop button
+                    HStack(spacing: 6) {
+                        Text("Voice")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button {
+                            Task { await viewModel.orchestrator.previewSpeechVoice() }
+                        } label: {
+                            Label(
+                                viewModel.state.isSpeaking ? "Stop" : "Test",
+                                systemImage: viewModel.state.isSpeaking ? "stop.fill" : "play.fill"
+                            )
+                            .font(.system(size: 9.5, weight: .semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(viewModel.state.isSpeaking ? .orange : .accentColor)
+                        .controlSize(.mini)
+                    }
+
+                    if !femaleVoices.isEmpty {
+                        voiceRow(title: "Female", options: femaleVoices)
+                    }
+                    if !maleVoices.isEmpty {
+                        voiceRow(title: "Male", options: maleVoices)
+                    }
+                    if !customVoices.isEmpty {
+                        Picker(
+                            "Custom Voice",
+                            selection: Binding(
+                                get: { viewModel.state.speechVoice },
+                                set: { viewModel.orchestrator.setSpeechVoice($0) }
+                            )
+                        ) {
+                            ForEach(customVoices) { opt in
+                                Text(opt.label).tag(opt.id)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .controlSize(.small)
+                    }
+
+                    Divider().opacity(0.45)
+
+                    // Speed slider + reset + quick presets
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Text("Speed")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text(speedLabel)
+                                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                            if !isDefaultSpeed {
+                                Button("Reset") {
+                                    let def = SpeechOutputPreferences.defaultSpeed
+                                    speechSpeedDraft = Double(def)
+                                    viewModel.orchestrator.setSpeechSpeed(def)
+                                }
+                                .buttonStyle(.borderless)
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(Color.accentColor)
+                            }
+                        }
+
+                        Slider(
+                            value: $speechSpeedDraft,
+                            in: Double(SpeechOutputPreferences.minSpeed)...Double(SpeechOutputPreferences.maxSpeed),
+                            step: Double(SpeechOutputPreferences.speedStep),
+                            onEditingChanged: { editing in
+                                isEditingSpeedSlider = editing
+                                if !editing {
+                                    let committed = SpeechOutputPreferences.clampSpeed(Float(speechSpeedDraft))
+                                    speechSpeedDraft = Double(committed)
+                                    viewModel.orchestrator.setSpeechSpeed(committed)
+                                }
+                            }
+                        )
+                        .controlSize(.small)
+
+                        HStack(spacing: 4) {
+                            ForEach(SpeechOutputPreferences.speedPresets, id: \.self) { preset in
+                                let isSelected = abs(displayedSpeed - Double(preset)) <= 0.015
+                                Button {
+                                    speechSpeedDraft = Double(preset)
+                                    viewModel.orchestrator.setSpeechSpeed(preset)
+                                } label: {
+                                    Text(String(format: "%.2fx", preset))
+                                        .font(.system(size: 9, weight: isSelected ? .bold : .medium, design: .monospaced))
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 3)
+                                        .background(
+                                            isSelected ? Color.accentColor.opacity(0.20) : Color.primary.opacity(0.05),
+                                            in: RoundedRectangle(cornerRadius: 4)
+                                        )
+                                        .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+
+                    Text(viewModel.state.activeSpeechOutputBackendName)
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
+                .padding(8)
+                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+                )
+            }
+        }
+    }
+
+    private func voiceRow(title: String, options: [SpeechVoiceOption]) -> some View {
+        HStack(spacing: 4) {
+            Text(title)
+                .font(.system(size: 9, weight: .medium))
+                .foregroundStyle(.tertiary)
+                .frame(width: 40, alignment: .leading)
+            ForEach(options) { option in
+                let isSelected = viewModel.state.speechVoice.caseInsensitiveCompare(option.id) == .orderedSame
+                Button {
+                    viewModel.orchestrator.setSpeechVoice(option.id)
+                } label: {
+                    Text(option.id)
+                        .font(.system(size: 10, weight: isSelected ? .bold : .medium, design: .monospaced))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 3)
+                        .background(
+                            isSelected ? Color.accentColor : Color.primary.opacity(0.06),
+                            in: RoundedRectangle(cornerRadius: 5)
+                        )
+                        .foregroundStyle(isSelected ? Color.white : Color.primary)
+                }
+                .buttonStyle(.plain)
+                .help(option.label)
+            }
+        }
     }
 
     private var customVocabularySection: some View {
@@ -939,38 +1186,15 @@ public struct SkydiveMenuBarView: View {
 
             if showHotkeySettings {
                 VStack(alignment: .leading, spacing: 8) {
-                    // Click-to-record primary button (auto-detects physical keyboard)
-                    Button {
-                        if viewModel.isRecordingHotkey {
-                            onCancelHotkeyRecording()
-                        } else {
-                            onStartHotkeyRecording(nil)
+                    // All-action interactive shortcut recorder (click & press any hotkey to rebind)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Action Hotkeys (Click & Press to Change)")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        ForEach(SkydiveHotkeyTrigger.configurableActions, id: \.rawValue) { action in
+                            actionHotkeyRow(action)
                         }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: viewModel.isRecordingHotkey ? "record.circle.fill" : "plus.circle.fill")
-                                .font(.system(size: 11))
-                            if viewModel.isRecordingHotkey {
-                                if let target = viewModel.recordingTargetKeyboard {
-                                    Text("Press shortcut for \(target.productName)… (Esc cancels)")
-                                        .lineLimit(1)
-                                } else {
-                                    Text("Press shortcut on target keyboard… (Esc cancels)")
-                                        .lineLimit(1)
-                                }
-                            } else {
-                                Text("Click & Press to Record Keyboard Hotkey")
-                            }
-                            Spacer()
-                        }
-                        .font(.system(size: 11, weight: .semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 3)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(viewModel.isRecordingHotkey ? .red : .accentColor)
-                    .controlSize(.small)
-                    .disabled(!viewModel.hotkeyTapActive)
 
                     if let feedback = viewModel.hotkeyStatusFeedback, !feedback.isEmpty {
                         Text(feedback)
@@ -978,6 +1202,37 @@ public struct SkydiveMenuBarView: View {
                             .foregroundStyle(viewModel.pendingManualKeyboardCapture != nil ? .orange : .secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
+
+                    Divider().opacity(0.5)
+
+                    // Click-to-record per-keyboard override button (auto-detects physical keyboard)
+                    Button {
+                        if viewModel.isRecordingHotkey && viewModel.recordingTarget == .autoDetectPrimaryKeyboard {
+                            onCancelHotkeyRecording()
+                        } else {
+                            onStartHotkeyRecording(.autoDetectPrimaryKeyboard)
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            let isRecAuto = viewModel.isRecordingHotkey && viewModel.recordingTarget == .autoDetectPrimaryKeyboard
+                            Image(systemName: isRecAuto ? "record.circle.fill" : "plus.circle.fill")
+                                .font(.system(size: 11))
+                            if isRecAuto {
+                                Text("Press dictation shortcut on keyboard… (Esc cancels)")
+                                    .lineLimit(1)
+                            } else {
+                                Text("Add Per-Keyboard Dictation Override")
+                            }
+                            Spacer()
+                        }
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 2)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint((viewModel.isRecordingHotkey && viewModel.recordingTarget == .autoDetectPrimaryKeyboard) ? .red : .accentColor)
+                    .controlSize(.small)
+                    .disabled(!viewModel.hotkeyTapActive)
 
                     // If Karabiner masked the physical keyboard while multiple keyboards are attached,
                     // let the user assign the captured chord in 1 click.
@@ -1113,9 +1368,73 @@ public struct SkydiveMenuBarView: View {
         }
     }
 
+    private func actionHotkeyRow(_ action: SkydiveHotkeyTrigger) -> some View {
+        let isRecordingThis = viewModel.isRecordingHotkey && viewModel.recordingTarget == .action(action)
+        let isCustom = viewModel.hotkeyConfig.isCustomized(action: action)
+        let shortcutLabel = viewModel.hotkeyConfig.displayShortcut(for: action)
+
+        return HStack(spacing: 6) {
+            Image(systemName: action.symbolName)
+                .font(.system(size: 10))
+                .foregroundStyle(isRecordingThis ? Color.red : Color.accentColor)
+                .frame(width: 14)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(action.displayName)
+                    .font(.system(size: 10, weight: .medium))
+                    .lineLimit(1)
+                Text(action.subtitle)
+                    .font(.system(size: 8.5))
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            Text(isRecordingThis ? "Press keys…" : shortcutLabel)
+                .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                .padding(.horizontal, 5)
+                .padding(.vertical, 2)
+                .background(
+                    isRecordingThis
+                        ? Color.red.opacity(0.16)
+                        : (isCustom ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.06)),
+                    in: RoundedRectangle(cornerRadius: 4)
+                )
+                .foregroundStyle(isRecordingThis ? Color.red : (isCustom ? Color.accentColor : Color.secondary))
+
+            Button {
+                if isRecordingThis {
+                    onCancelHotkeyRecording()
+                } else {
+                    onStartHotkeyRecording(.action(action))
+                }
+            } label: {
+                Text(isRecordingThis ? "Esc" : "Set")
+                    .font(.system(size: 9, weight: .semibold))
+            }
+            .buttonStyle(.bordered)
+            .tint(isRecordingThis ? .red : nil)
+            .controlSize(.mini)
+            .disabled(!viewModel.hotkeyTapActive)
+            .help("Click, then press the new shortcut for \(action.displayName)")
+
+            if isCustom {
+                Button {
+                    onResetActionHotkey(action)
+                } label: {
+                    Image(systemName: "arrow.uturn.backward")
+                        .font(.system(size: 9, weight: .semibold))
+                }
+                .buttonStyle(.borderless)
+                .help("Revert \(action.displayName) to default (\(action.defaultChord.displayName))")
+            }
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 4)
+        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+    }
+
     private func attachedKeyboardRow(_ kb: AttachedKeyboardInfo) -> some View {
         let activeOverride = viewModel.hotkeyConfig.override(for: kb.device)
-        let isRecordingThis = viewModel.isRecordingHotkey && viewModel.recordingTargetKeyboard?.id == kb.id
+        let isRecordingThis = viewModel.isRecordingHotkey && viewModel.recordingTarget == .keyboardOverride(kb)
         let shortcutLabel = activeOverride?.displayShortcut ?? viewModel.hotkeyConfig.defaultPrimaryChord.displayName
 
         return HStack(spacing: 6) {
@@ -1145,7 +1464,7 @@ public struct SkydiveMenuBarView: View {
                 if isRecordingThis {
                     onCancelHotkeyRecording()
                 } else {
-                    onStartHotkeyRecording(kb)
+                    onStartHotkeyRecording(.keyboardOverride(kb))
                 }
             } label: {
                 Text(isRecordingThis ? "Stop" : "Set")
@@ -1535,6 +1854,12 @@ public struct SkydiveMenuBarView: View {
                 label: "STT Engine",
                 value: viewModel.state.activeSpeechBackendName,
                 ok: !viewModel.state.activeSpeechBackendName.localizedCaseInsensitiveContains("no stt")
+            )
+
+            statusRow(
+                label: "TTS Voice",
+                value: viewModel.state.activeSpeechOutputBackendName,
+                ok: true
             )
 
             statusRow(

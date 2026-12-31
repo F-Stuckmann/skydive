@@ -286,6 +286,28 @@ public enum FlaggedLogPromoter {
             audioRelativePath = rawAudioPath
         }
 
+        func copyOptionalTrack(sourcePath: String?, fileName: String) -> String? {
+            guard let src = sourcePath, !src.isEmpty, FileManager.default.fileExists(atPath: src) else {
+                return nil
+            }
+            let relPath = "samples/flagged/\(record.interactionID)/\(fileName)"
+            let destURL = benchmarksDirectory.appendingPathComponent(relPath)
+            try? FileManager.default.createDirectory(
+                at: destURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            if src != destURL.path {
+                if FileManager.default.fileExists(atPath: destURL.path) {
+                    try? FileManager.default.removeItem(at: destURL)
+                }
+                try? FileManager.default.copyItem(at: URL(fileURLWithPath: src), to: destURL)
+            }
+            return FileManager.default.fileExists(atPath: destURL.path) ? relPath : src
+        }
+
+        let rawMicRelativePath = copyOptionalTrack(sourcePath: record.rawMicAudioWAVPath, fileName: "raw_mic.wav")
+        let systemOutputRelativePath = copyOptionalTrack(sourcePath: record.systemOutputAudioWAVPath, fileName: "system_output.wav")
+
         let needsGroundTruth = resolvedExpected.isEmpty
         let category: String
         switch record.flag?.reason {
@@ -322,7 +344,13 @@ public enum FlaggedLogPromoter {
                 selectedCandidateModelID: previous?.selectedCandidateModelID,
                 consensusAlignmentRatio: previous?.consensusAlignmentRatio,
                 preprocessedAt: previous?.preprocessedAt,
-                reviewedAt: needsGroundTruth ? previous?.reviewedAt : Date()
+                reviewedAt: needsGroundTruth ? previous?.reviewedAt : Date(),
+                rawMicAudioRelativePath: rawMicRelativePath ?? previous?.rawMicAudioRelativePath,
+                systemOutputAudioRelativePath: systemOutputRelativePath ?? previous?.systemOutputAudioRelativePath,
+                audioIsolationMode: record.audioCaptureDiagnostics?.audioProcessingMode ?? previous?.audioIsolationMode,
+                outputDeviceTransport: record.audioCaptureDiagnostics?.outputTransport ?? previous?.outputDeviceTransport,
+                systemOutputPeakDBFS: record.audioCaptureDiagnostics?.systemOutputPeakDBFS ?? previous?.systemOutputPeakDBFS,
+                systemOutputAlignmentOffsetMs: record.audioCaptureDiagnostics?.systemOutputAlignmentOffsetMs ?? previous?.systemOutputAlignmentOffsetMs
             )
         )
         try GoldenBenchmarks.writeJSONL(existing, to: targetURL)

@@ -73,6 +73,10 @@ public struct SkydiveStateSnapshot: Sendable, Equatable {
     public var isProcessing: Bool
     public var activeBackendName: String
     public var activeSpeechBackendName: String
+    public var activeSpeechOutputBackendName: String
+    public var speechVoice: String
+    public var speechSpeed: Float
+    public var availableSpeechVoices: [SpeechVoiceOption]
     public var livePartialTranscript: String
     public var lastRawTranscript: String
     public var lastRefinedText: String
@@ -96,6 +100,7 @@ public struct SkydiveStateSnapshot: Sendable, Equatable {
     public var whisperGPUAccelerationEnabled: Bool
     public var lowMemoryModeEnabled: Bool
     public var windowContextLLMEnabled: Bool
+    public var captureSystemAudioForFlagging: Bool
     public var lowMemoryAllocationPlan: LowMemoryAllocationPlan?
     public var memoryUsage: SkydiveMemoryUsageSnapshot?
     public var lastTurnPerfSummary: String?
@@ -110,6 +115,10 @@ public struct SkydiveStateSnapshot: Sendable, Equatable {
         isProcessing: Bool = false,
         activeBackendName: String = "Local Stochastic Engine",
         activeSpeechBackendName: String = "Apple SpeechAnalyzer (ANE · 0% GPU)",
+        activeSpeechOutputBackendName: String = "Supertonic 3 Native ANE",
+        speechVoice: String = SpeechOutputPreferences.defaultVoice,
+        speechSpeed: Float = SpeechOutputPreferences.defaultSpeed,
+        availableSpeechVoices: [SpeechVoiceOption] = SpeechVoiceOption.supertonicDefaults,
         livePartialTranscript: String = "",
         lastRawTranscript: String = "",
         lastRefinedText: String = "",
@@ -133,6 +142,7 @@ public struct SkydiveStateSnapshot: Sendable, Equatable {
         whisperGPUAccelerationEnabled: Bool = false,
         lowMemoryModeEnabled: Bool = false,
         windowContextLLMEnabled: Bool = true,
+        captureSystemAudioForFlagging: Bool = true,
         lowMemoryAllocationPlan: LowMemoryAllocationPlan? = nil,
         memoryUsage: SkydiveMemoryUsageSnapshot? = nil,
         lastTurnPerfSummary: String? = nil
@@ -146,6 +156,10 @@ public struct SkydiveStateSnapshot: Sendable, Equatable {
         self.isProcessing = isProcessing
         self.activeBackendName = activeBackendName
         self.activeSpeechBackendName = activeSpeechBackendName
+        self.activeSpeechOutputBackendName = activeSpeechOutputBackendName
+        self.speechVoice = SpeechOutputPreferences.normalizeVoice(speechVoice)
+        self.speechSpeed = SpeechOutputPreferences.clampSpeed(speechSpeed)
+        self.availableSpeechVoices = availableSpeechVoices.isEmpty ? SpeechVoiceOption.supertonicDefaults : availableSpeechVoices
         self.livePartialTranscript = livePartialTranscript
         self.lastRawTranscript = lastRawTranscript
         self.lastRefinedText = lastRefinedText
@@ -169,6 +183,7 @@ public struct SkydiveStateSnapshot: Sendable, Equatable {
         self.whisperGPUAccelerationEnabled = whisperGPUAccelerationEnabled
         self.lowMemoryModeEnabled = lowMemoryModeEnabled
         self.windowContextLLMEnabled = windowContextLLMEnabled
+        self.captureSystemAudioForFlagging = captureSystemAudioForFlagging
         self.lowMemoryAllocationPlan = lowMemoryAllocationPlan
         self.memoryUsage = memoryUsage
         self.lastTurnPerfSummary = lastTurnPerfSummary
@@ -311,6 +326,13 @@ public struct ImmediateAbortToken: Sendable {
     internal let cancelledInjectionTask: Task<TextInjectionResult, Error>?
 }
 
+/// Opaque token bridging synchronous Reader-Mode stop invalidation (safe to call inside `CGEventTap`)
+/// with async speech-output teardown and flight-recorder logging.
+public struct ImmediateStopReadingToken: Sendable {
+    internal let stopEpoch: UInt64
+    internal let transitionRecord: FSMTransitionRecord?
+}
+
 /// Canonical effect-interpreting coordinator driven by pure `SkydiveControlFSM`.
 /// Unites Mode 1 (Guided Hotkey) & Mode 2 (Live Hands-Free), VAD barge-in interruption,
 /// Whisper+AEC speech input, stochastic speech refinement, intent routing, universal cursor
@@ -333,7 +355,8 @@ public final class SkydiveOrchestrator {
     private let integrityGate: any ActuatorIntegrityChecking
     private var reader: StochasticContentReader
     private var speechInput: any SpeechInputBackend
-    private let speechOutput: any SpeechOutputBackend
+    private var speechOutput: any SpeechOutputBackend
+    private let selectedTextCapture: any SelectedTextCaptureProvider
     private let cursorInspector: any CursorInspector
     private let textInjector: any TextInjector
     private let terminalProvider: any TerminalSurfaceProvider
@@ -359,6 +382,9 @@ public final class SkydiveOrchestrator {
     private var cachedUserGlossary: [String] = []
     private var backgroundContextRefreshTask: Task<Void, Never>?
     private var backgroundPrewarmTask: Task<Void, Never>?
+    private var speakingMonitorTask: Task<Void, Never>?
+    private var readingEpoch: UInt64 = 0
+    private var isReadingStartupInFlight: Bool = false
     private var focusDebounceTask: Task<Void, Never>?
     private var terminalContextRefreshTask: Task<Void, Never>?
     private var isFocusMonitoringActive: Bool = false
@@ -393,6 +419,7 @@ public final class SkydiveOrchestrator {
         backend: any StochasticModelBackend,
         speechInput: any SpeechInputBackend,
         speechOutput: any SpeechOutputBackend,
+        selectedTextCapture: any SelectedTextCaptureProvider = AppleNativeSelectedTextCaptureProvider(),
         executionHarness: (any ExecutionHarnessProtocol)? = nil,
         integrityGate: any ActuatorIntegrityChecking = ActuatorIntegrityGate(),
         cursorInspector: any CursorInspector = AXCursorInspector(),
@@ -418,6 +445,10 @@ public final class SkydiveOrchestrator {
         initialWhisperGPUAccelerationEnabled: Bool = false,
         initialLowMemoryModeEnabled: Bool = false,
         initialWindowContextLLMEnabled: Bool = true,
+        initialCaptureSystemAudioForFlagging: Bool = SystemAudioFlaggingPreference.isEnabled(),
+        initialSpeechVoice: String = SpeechOutputPreferences.defaultVoice,
+        initialSpeechSpeed: Float = SpeechOutputPreferences.defaultSpeed,
+        initialAvailableSpeechVoices: [SpeechVoiceOption] = SpeechVoiceOption.supertonicDefaults,
         nowProvider: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.backend = backend
@@ -430,6 +461,7 @@ public final class SkydiveOrchestrator {
         self.reader = StochasticContentReader(backend: backend)
         self.speechInput = speechInput
         self.speechOutput = speechOutput
+        self.selectedTextCapture = selectedTextCapture
         self.cursorInspector = cursorInspector
         self.textInjector = textInjector
         self.terminalProvider = terminalProvider
@@ -491,12 +523,17 @@ public final class SkydiveOrchestrator {
             fsmPhase: .idle,
             activeBackendName: backend.backendName,
             activeSpeechBackendName: speechInput.backendName,
+            activeSpeechOutputBackendName: speechOutput.backendName,
+            speechVoice: initialSpeechVoice,
+            speechSpeed: initialSpeechSpeed,
+            availableSpeechVoices: initialAvailableSpeechVoices,
             evalDatasetDirectoryPath: resolvedBenchmarksDir.path,
             customVocabularyTerms: initialGlossary,
             windowContextMaxCharacters: initialWindowContextMaxCharacters,
             whisperGPUAccelerationEnabled: initialWhisperGPUAccelerationEnabled,
             lowMemoryModeEnabled: initialLowMemoryModeEnabled,
             windowContextLLMEnabled: initialWindowContextLLMEnabled,
+            captureSystemAudioForFlagging: initialCaptureSystemAudioForFlagging,
             lowMemoryAllocationPlan: initialPlan
         )
     }
@@ -532,7 +569,12 @@ public final class SkydiveOrchestrator {
             memoryMode: memoryMode,
             lowMemoryPlan: lowMemPlan
         )
-        let speechOut: any SpeechOutputBackend = LocalHTTPNeuralTTSBackend.makeFromEnvironment(env)
+        let speechVoice = SpeechOutputPreferences.resolveVoice(environment: env)
+        let speechSpeed = SpeechOutputPreferences.resolveSpeed(environment: env)
+        let availableVoices = SpeechVoiceOption.discoverInstalledVoices(
+            in: Supertonic3ANEConfiguration.fromEnvironment(env)?.voiceStylesDirectoryURL
+        )
+        let speechOut: any SpeechOutputBackend = SpeechOutputBackendFactory.makeDefault(environment: env)
         let recorder = InteractionFlightRecorder()
         let benchmarksDir = FlaggedLogPromoter.defaultBenchmarksDirectory(
             environment: env,
@@ -600,7 +642,11 @@ public final class SkydiveOrchestrator {
             initialWindowContextMaxCharacters: initialContextChars,
             initialWhisperGPUAccelerationEnabled: whisperComputePref.isGPUAccelerated,
             initialLowMemoryModeEnabled: memoryMode.isLowMemory,
-            initialWindowContextLLMEnabled: windowContextLLMEnabled
+            initialWindowContextLLMEnabled: windowContextLLMEnabled,
+            initialCaptureSystemAudioForFlagging: SystemAudioFlaggingPreference.isEnabled(environment: env),
+            initialSpeechVoice: speechVoice,
+            initialSpeechSpeed: speechSpeed,
+            initialAvailableSpeechVoices: availableVoices
         )
     }
 
@@ -675,8 +721,14 @@ public final class SkydiveOrchestrator {
     public func shutdownBackendsImmediately() {
         backgroundPrewarmTask?.cancel()
         backgroundPrewarmTask = nil
+        invalidateReadingSessionSynchronously()
         backend.terminateImmediately()
         windowContextSummarizer?.terminateImmediately()
+        let output = self.speechOutput
+        Task {
+            await output.stopImmediately()
+            await output.unloadModels()
+        }
     }
 
     /// Emits a privacy-safe hardware & active-configuration session header into `perf.jsonl`.
@@ -758,6 +810,20 @@ public final class SkydiveOrchestrator {
                 _ = await self.reloadDefaultBackends()
             }
         }
+    }
+
+    public func setCaptureSystemAudioForFlagging(
+        _ enabled: Bool,
+        persistTo defaults: UserDefaults? = SkydiveMemoryBudgetMode.sharedPreferencesStore()
+    ) {
+        state.captureSystemAudioForFlagging = enabled
+        if let defaults {
+            SystemAudioFlaggingPreference.persist(enabled, to: defaults)
+        }
+        state.lastOverlayMessage = enabled
+            ? "Speaker audio capture on flag enabled"
+            : "Speaker audio capture on flag disabled"
+        SkydiveRuntimeLogger.shared.info("orchestrator", "captureSystemAudioForFlagging -> \(enabled)")
     }
 
     public func setWhisperGPUAccelerationEnabled(
@@ -1196,6 +1262,8 @@ public final class SkydiveOrchestrator {
     public func prewarmSpeechBackend() {
         guard backgroundPrewarmTask == nil else { return }
         let input = self.speechInput
+        let output = self.speechOutput
+        let shouldPrewarmTTS = !state.lowMemoryModeEnabled
         let store = self.vocabularyStore
         let expectedVocabGen = vocabularyMutationGeneration
         backgroundPrewarmTask = Task { [weak self] in
@@ -1209,7 +1277,13 @@ public final class SkydiveOrchestrator {
                     self.state.customVocabularyTerms = glossary
                 }
             }
-            await input.prewarm()
+            if shouldPrewarmTTS && !Task.isCancelled {
+                async let inputWarm: Void = input.prewarm()
+                async let outputWarm: Void = output.prewarm()
+                _ = await (inputWarm, outputWarm)
+            } else {
+                await input.prewarm()
+            }
         }
     }
 
@@ -1273,6 +1347,7 @@ public final class SkydiveOrchestrator {
         windowContextSummaryTask = nil
 
         let oldSpeech = self.speechInput
+        let oldSpeechOutput = self.speechOutput
         let oldBackend = self.backend
         let oldSummarizer = self.windowContextSummarizer
 
@@ -1289,6 +1364,11 @@ public final class SkydiveOrchestrator {
             computePreference: computePref,
             memoryMode: memoryMode,
             lowMemoryPlan: lowMemPlan
+        )
+        let newSpeechOutput = SpeechOutputBackendFactory.makeDefault(environment: environment)
+        await newSpeechOutput.applyVoicePreferences(voice: state.speechVoice, speed: state.speechSpeed)
+        self.state.availableSpeechVoices = SpeechVoiceOption.discoverInstalledVoices(
+            in: Supertonic3ANEConfiguration.fromEnvironment(environment)?.voiceStylesDirectoryURL
         )
         let contextBackend: any StochasticModelBackend
         if let ctxCfg = MetalDecodeBackendConfiguration.forContextSummarizer(
@@ -1317,6 +1397,8 @@ public final class SkydiveOrchestrator {
 
         self.backend = compositeBackend
         self.speechInput = newSpeech
+        self.speechOutput = newSpeechOutput
+        self.state.activeSpeechOutputBackendName = newSpeechOutput.backendName
         self.executionHarness = SkydiveExecutionHarness(backend: compositeBackend)
         self.directDictationHarness = SkydiveExecutionHarness(
             backend: compositeBackend,
@@ -1342,6 +1424,7 @@ public final class SkydiveOrchestrator {
 
         // Reclaim old CoreML weights and terminate old LLM subprocesses immediately.
         await oldSpeech.unloadModels()
+        await oldSpeechOutput.unloadModels()
         await oldBackend.shutdown()
         await oldSummarizer?.shutdown()
 
@@ -1380,14 +1463,16 @@ public final class SkydiveOrchestrator {
 
         // Synchronously invalidate continuous dictation BEFORE any `await` when stopping the mic so
         // no queued speech event, in-flight LLM refinement, or pending paste can run after hotkey stop.
-        let isImmediateMicTransition = effects.contains(.startMicrophone) || effects.contains(.stopMicrophone)
+        let isImmediateTransition = effects.contains(.startMicrophone)
+            || effects.contains(.stopMicrophone)
+            || effects.contains(.stopSpeakingImmediately)
         if effects.contains(.stopMicrophone), activeSessionCaptureMode != .manualToggle {
             invalidateContinuousDictationForImmediateStop()
         }
 
-        // Run `.startMicrophone` / `.stopMicrophone` BEFORE awaiting the flight-recorder actor
-        // so zero actor-hop latency sits between hotkey press and opening/stopping CoreAudio capture.
-        if isImmediateMicTransition {
+        // Run immediate hardware transitions BEFORE awaiting the flight-recorder actor
+        // so zero actor-hop latency sits between hotkey/barge-in press and audio start/stop.
+        if isImmediateTransition {
             for effect in effects {
                 await performEffect(effect)
             }
@@ -1436,6 +1521,7 @@ public final class SkydiveOrchestrator {
             await speechInput.discardBufferedVoice()
 
         case .stopSpeakingImmediately:
+            invalidateReadingSessionSynchronously()
             await speechOutput.stopImmediately()
             state.isSpeaking = false
             state.lastOverlayMessage = "Reading interrupted"
@@ -2187,6 +2273,7 @@ public final class SkydiveOrchestrator {
     /// instead of silently falling back to an older transcription.
     private func recordMissedSpeechAudio(_ wavData: Data) async {
         guard !wavData.isEmpty else { return }
+        let capturedAudio = await speechInput.consumeCapturedAudio()
         let recorded = await flightRecorder.recordInteraction(
             mode: fsmContext.mode,
             activeLLMBackend: backend.backendName,
@@ -2207,6 +2294,9 @@ public final class SkydiveOrchestrator {
             errorMessage: nil,
             latenciesMs: InteractionLatencyBreakdown(),
             audioWAVData: wavData,
+            rawMicWAVData: capturedAudio?.rawMicWAV,
+            systemOutputWAVData: capturedAudio?.systemOutputWAV,
+            audioCaptureDiagnostics: capturedAudio?.diagnostics,
             windowPNGData: nil,
             harnessSpans: []
         )
@@ -2249,7 +2339,7 @@ public final class SkydiveOrchestrator {
 
         // Snapshot this utterance's captured audio & STT perf metrics IMMEDIATELY before LLM refinement
         // / actuator latency so rapid follow-up speech can never overwrite this interaction's data.
-        let capturedWAV = await speechInput.consumeCapturedWAVData()
+        let capturedAudio = await speechInput.consumeCapturedAudio()
         let capturedSTTPerf = await speechInput.consumeLastUtterancePerfMetrics()
 
         // If awaiting destructive confirmation and user speaks explicit confirm/cancel, let FSM handle it.
@@ -2279,7 +2369,7 @@ public final class SkydiveOrchestrator {
         return await runNNInference(
             rawTranscript: trimmed,
             attachActiveWindowScreenshot: attachActiveWindowScreenshot,
-            preCapturedWAV: capturedWAV,
+            preCapturedAudio: capturedAudio,
             preCapturedSTTPerf: capturedSTTPerf
         )
     }
@@ -2287,7 +2377,7 @@ public final class SkydiveOrchestrator {
     private func runNNInference(
         rawTranscript: String,
         attachActiveWindowScreenshot: Bool,
-        preCapturedWAV: Data? = nil,
+        preCapturedAudio: CapturedUtteranceAudio? = nil,
         preCapturedSTTPerf: STTUtterancePerfSnapshot? = nil
     ) async -> RoutedSkydiveAction {
         inferenceBarrier.enter()
@@ -2318,12 +2408,13 @@ public final class SkydiveOrchestrator {
 
         state.lastRawTranscript = effectiveRawTranscript
         state.lastError = nil
-        let capturedWAV: Data?
-        if let preCapturedWAV {
-            capturedWAV = preCapturedWAV
+        let capturedAudio: CapturedUtteranceAudio?
+        if let preCapturedAudio {
+            capturedAudio = preCapturedAudio
         } else {
-            capturedWAV = await speechInput.consumeCapturedWAVData()
+            capturedAudio = await speechInput.consumeCapturedAudio()
         }
+        let capturedWAV = capturedAudio?.utteranceWAV
         let sttPerf: STTUtterancePerfSnapshot?
         if let preCapturedSTTPerf {
             sttPerf = preCapturedSTTPerf
@@ -2590,6 +2681,9 @@ public final class SkydiveOrchestrator {
                 totalMs: totalMs
             ),
             audioWAVData: capturedWAV,
+            rawMicWAVData: capturedAudio?.rawMicWAV,
+            systemOutputWAVData: capturedAudio?.systemOutputWAV,
+            audioCaptureDiagnostics: capturedAudio?.diagnostics,
             windowPNGData: imageAttachment?.pngData,
             harnessSpans: spans
         )
@@ -2704,15 +2798,291 @@ public final class SkydiveOrchestrator {
         )
         state.lastOverlayMessage = synthesis.headline
         if speakAudio {
-            await speechOutput.speak(synthesis.spokenText, rate: nil)
-            let stillSpeaking = await speechOutput.isSpeaking
-            if stillSpeaking {
-                _ = await dispatch(.readingStarted(headline: synthesis.headline))
-            } else {
+            await startSpeakingText(synthesis.spokenText, headline: synthesis.headline)
+        }
+        return synthesis
+    }
+
+    private var isSpeakingPhase: Bool {
+        if case .speaking = fsmContext.phase { return true }
+        return false
+    }
+
+    /// True whenever Reader Mode or spoken output is actively playing or starting up.
+    public var isReadingActiveOrStarting: Bool {
+        state.isSpeaking || isSpeakingPhase || isReadingStartupInFlight
+    }
+
+    @discardableResult
+    private func invalidateReadingSessionSynchronously() -> UInt64 {
+        readingEpoch &+= 1
+        isReadingStartupInFlight = false
+        speakingMonitorTask?.cancel()
+        speakingMonitorTask = nil
+        state.isSpeaking = false
+        return readingEpoch
+    }
+
+    /// Performs synchronous Reader-Mode stop invalidation immediately (safe to call directly from
+    /// the `CGEventTap` callback before returning) so pressing the read hotkey again during capture,
+    /// startup, or playback always stops reading cleanly without restarting.
+    public func beginImmediateStopReadingIfActive() -> ImmediateStopReadingToken? {
+        guard isReadingActiveOrStarting else {
+            return nil
+        }
+        let previousPhase = fsmContext.phase
+        let wasSpeakingPhase = isSpeakingPhase
+        let stopEpoch = invalidateReadingSessionSynchronously()
+        var record: FSMTransitionRecord?
+        if wasSpeakingPhase {
+            let (nextContext, _) = SkydiveControlFSM.reduce(state: fsmContext, event: .ttsFinished)
+            fsmContext = nextContext
+            syncStateFromFSM()
+            record = FSMTransitionRecord(
+                eventDescription: String(describing: SkydiveFSMEvent.stopReadingRequested),
+                fromPhase: previousPhase,
+                toPhase: nextContext.phase,
+                effectsSummary: [String(describing: SkydiveFSMEffect.stopSpeakingImmediately)]
+            )
+        }
+        state.lastOverlayMessage = "Reading stopped"
+        return ImmediateStopReadingToken(stopEpoch: stopEpoch, transitionRecord: record)
+    }
+
+    /// Completes the async portion of a synchronous Reader-Mode stop.
+    public func finishImmediateStopReading(token: ImmediateStopReadingToken) async {
+        await speechOutput.stopImmediately()
+        if let record = token.transitionRecord {
+            await flightRecorder.recordFSMTransition(record)
+        }
+        if readingEpoch == token.stopEpoch {
+            state.isSpeaking = false
+            state.lastOverlayMessage = "Reading stopped"
+        }
+        SkydiveRuntimeLogger.shared.info("reader", "read_selected_text stopped")
+    }
+
+    /// Stops any active Reader Mode or spoken output immediately.
+    public func stopReadingAloud() async {
+        if let token = beginImmediateStopReadingIfActive() {
+            await finishImmediateStopReading(token: token)
+            return
+        }
+        let stopEpoch = invalidateReadingSessionSynchronously()
+        await speechOutput.stopImmediately()
+        if readingEpoch == stopEpoch {
+            state.isSpeaking = false
+            state.lastOverlayMessage = "Reading stopped"
+        }
+        SkydiveRuntimeLogger.shared.info("reader", "read_selected_text stopped")
+    }
+
+    /// Sets the active TTS voice immediately across backends (zero reload) and optionally persists it.
+    public func setSpeechVoice(
+        _ voice: String,
+        persistTo defaults: UserDefaults? = SkydiveMemoryBudgetMode.sharedPreferencesStore()
+    ) {
+        let normalized = SpeechOutputPreferences.normalizeVoice(voice)
+        state.speechVoice = normalized
+        if let defaults {
+            SpeechOutputPreferences.persistVoice(normalized, to: defaults)
+        }
+        let speed = state.speechSpeed
+        state.lastOverlayMessage = "Voice set to \(normalized)"
+        SkydiveRuntimeLogger.shared.info("tts", "voice -> \(normalized) speed=\(String(format: "%.2f", speed))")
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.speechOutput.applyVoicePreferences(voice: normalized, speed: speed)
+            self.state.activeSpeechOutputBackendName = self.speechOutput.backendName
+        }
+    }
+
+    /// Sets the active TTS speaking speed immediately across backends (zero reload) and optionally persists it.
+    public func setSpeechSpeed(
+        _ speed: Float,
+        persistTo defaults: UserDefaults? = SkydiveMemoryBudgetMode.sharedPreferencesStore()
+    ) {
+        let clamped = SpeechOutputPreferences.clampSpeed(speed)
+        state.speechSpeed = clamped
+        if let defaults {
+            SpeechOutputPreferences.persistSpeed(clamped, to: defaults)
+        }
+        let voice = state.speechVoice
+        let label = String(format: "%.2fx", clamped)
+        state.lastOverlayMessage = "Voice speed set to \(label)"
+        SkydiveRuntimeLogger.shared.info("tts", "speed -> \(label) voice=\(voice)")
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.speechOutput.applyVoicePreferences(voice: voice, speed: clamped)
+            self.state.activeSpeechOutputBackendName = self.speechOutput.backendName
+        }
+    }
+
+    /// Toggles a short spoken preview using the currently selected voice & speed.
+    public func previewSpeechVoice() async {
+        if isReadingActiveOrStarting {
+            await stopReadingAloud()
+            return
+        }
+        readingEpoch &+= 1
+        let myEpoch = readingEpoch
+        isReadingStartupInFlight = true
+        defer {
+            if readingEpoch == myEpoch {
+                isReadingStartupInFlight = false
+            }
+        }
+        let outputSpeaking = await speechOutput.isSpeaking
+        guard readingEpoch == myEpoch else { return }
+        if outputSpeaking {
+            await stopReadingAloud()
+            return
+        }
+        let voice = state.speechVoice
+        let speed = state.speechSpeed
+        await speechOutput.applyVoicePreferences(voice: voice, speed: speed)
+        guard readingEpoch == myEpoch else { return }
+        state.activeSpeechOutputBackendName = speechOutput.backendName
+        let sample = String(format: "Skydive voice %@, speaking at %.2f speed.", voice, speed)
+        await startSpeakingText(sample, headline: "Voice Preview (\(voice))", expectedEpoch: myEpoch)
+    }
+
+    private func startSpeakingText(_ text: String, headline: String, expectedEpoch: UInt64? = nil) async {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        let myEpoch: UInt64
+        if let expectedEpoch {
+            guard readingEpoch == expectedEpoch else { return }
+            myEpoch = expectedEpoch
+        } else {
+            readingEpoch &+= 1
+            myEpoch = readingEpoch
+        }
+
+        isReadingStartupInFlight = true
+        defer {
+            if readingEpoch == myEpoch {
+                isReadingStartupInFlight = false
+            }
+        }
+
+        speakingMonitorTask?.cancel()
+        speakingMonitorTask = nil
+
+        state.lastOverlayMessage = headline
+        state.isSpeaking = true
+        await speechOutput.speak(trimmed, rate: nil)
+        guard readingEpoch == myEpoch else {
+            if !isReadingActiveOrStarting {
+                await speechOutput.stopImmediately()
+            }
+            return
+        }
+        let stillSpeaking = await speechOutput.isSpeaking
+        guard readingEpoch == myEpoch else {
+            if !isReadingActiveOrStarting {
+                await speechOutput.stopImmediately()
+            }
+            return
+        }
+        if stillSpeaking {
+            _ = await dispatch(.readingStarted(headline: headline))
+            guard readingEpoch == myEpoch else {
+                if !isReadingActiveOrStarting {
+                    await speechOutput.stopImmediately()
+                }
+                return
+            }
+            let output = self.speechOutput
+            speakingMonitorTask = Task { @MainActor [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                    guard !Task.isCancelled, let self, self.readingEpoch == myEpoch else { return }
+                    let active = await output.isSpeaking
+                    guard !Task.isCancelled, self.readingEpoch == myEpoch else { return }
+                    if !active {
+                        self.speakingMonitorTask = nil
+                        self.state.isSpeaking = false
+                        if self.isSpeakingPhase {
+                            _ = await self.dispatch(.ttsFinished)
+                        }
+                        return
+                    }
+                }
+            }
+        } else {
+            state.isSpeaking = false
+            if isSpeakingPhase {
                 _ = await dispatch(.ttsFinished)
             }
         }
-        return synthesis
+    }
+
+    /// Global hotkey toggle for Reader Mode:
+    /// - If Skydive is currently speaking (or starting/capturing text to read), stops playback immediately.
+    /// - Otherwise captures highlighted text in the frontmost macOS app via Apple-native
+    ///   Accessibility (with non-destructive clipboard fallback) and reads it aloud on ANE.
+    @discardableResult
+    public func handleReadSelectedTextHotkey() async -> SelectedTextCaptureResult {
+        if isReadingActiveOrStarting {
+            await stopReadingAloud()
+            return .empty()
+        }
+
+        readingEpoch &+= 1
+        let myEpoch = readingEpoch
+        isReadingStartupInFlight = true
+        defer {
+            if readingEpoch == myEpoch {
+                isReadingStartupInFlight = false
+            }
+        }
+
+        let outputSpeaking = await speechOutput.isSpeaking
+        guard readingEpoch == myEpoch else {
+            return .empty()
+        }
+        if outputSpeaking {
+            await stopReadingAloud()
+            return .empty()
+        }
+
+        let captureStartNs = DispatchTime.now().uptimeNanoseconds
+        let captured = await selectedTextCapture.captureSelectedText()
+        let captureMs = Double(DispatchTime.now().uptimeNanoseconds - captureStartNs) / 1_000_000.0
+        guard readingEpoch == myEpoch else {
+            return .empty()
+        }
+        let trimmed = captured.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            state.lastOverlayMessage = "No text selected to read"
+            SkydiveRuntimeLogger.shared.info(
+                "reader",
+                String(
+                    format: "read_selected_text empty app=\"%@\" source=%@ captureMs=%.1f",
+                    captured.appName, captured.source.rawValue, captureMs
+                )
+            )
+            return captured
+        }
+
+        let headline = captured.appName.isEmpty
+            ? "Reading selected text"
+            : "Reading selection (\(captured.appName))"
+        SkydiveRuntimeLogger.shared.info(
+            "reader",
+            String(
+                format: "read_selected_text app=\"%@\" source=%@ chars=%d restoredClipboard=%@ captureMs=%.1f",
+                captured.appName,
+                captured.source.rawValue,
+                trimmed.count,
+                captured.restoredPasteboard ? "true" : "false",
+                captureMs
+            )
+        )
+        await startSpeakingText(trimmed, headline: headline, expectedEpoch: myEpoch)
+        return captured
     }
 
     // MARK: - Deterministic Actuator Execution

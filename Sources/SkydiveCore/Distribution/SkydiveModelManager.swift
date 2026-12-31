@@ -47,6 +47,7 @@ public enum SHA256ChecksumVerifier {
 public enum DefaultModelID: String, Codable, Sendable, CaseIterable, Identifiable {
     case cohere2NanoANE = "cohere-transcribe-2.0-nano-ane"
     case qwen3Instruct1_7BQ4 = "qwen3-1.7b-4bit"
+    case supertonic3ANE = "supertonic-3-ane"
     case sileroVAD = "silero-vad-coreml"
 
     public var id: String { rawValue }
@@ -102,6 +103,14 @@ public struct DefaultModelDescriptor: Codable, Sendable, Equatable, Identifiable
         ]
     )
 
+    public static let supertonic3ANE = DefaultModelDescriptor(
+        id: .supertonic3ANE,
+        displayName: "Supertonic 3 TTS (Pure ANE · 0% GPU)",
+        roleSummary: "Default native neural speech & selected-text reader · 207x RTFx · ~197 MB disk",
+        approximateDownloadMB: 400,
+        requiredRelativeFiles: Supertonic3ANEConfiguration.requiredRelativeFiles
+    )
+
     public static let sileroVAD = DefaultModelDescriptor(
         id: .sileroVAD,
         displayName: "Silero VAD v6.2 (Neural Speech · CPU)",
@@ -115,27 +124,15 @@ public struct DefaultModelDescriptor: Codable, Sendable, Equatable, Identifiable
         ]
     )
 
-    public static let allDefaults: [DefaultModelDescriptor] = [
-        .cohere2NanoANE,
-        .qwen3Instruct1_7BQ4,
-        .sileroVAD,
-    ]
+    public static var allDefaults: [DefaultModelDescriptor] {
+        NativeModelRegistry.defaultRegistry.descriptors
+    }
 
     public static func defaults(
         for memoryMode: SkydiveMemoryBudgetMode,
         allocation: LowMemoryAllocationPlan? = nil
     ) -> [DefaultModelDescriptor] {
-        switch memoryMode {
-        case .fullPerformance:
-            return allDefaults
-        case .lowMemory4GB:
-            guard let allocation else {
-                return allDefaults
-            }
-            return allocation.features.requiresAnyLLM
-                ? allDefaults
-                : [.cohere2NanoANE, .sileroVAD]
-        }
+        NativeModelRegistry.defaultRegistry.descriptors(for: memoryMode, allocation: allocation)
     }
 }
 
@@ -239,6 +236,7 @@ public enum ModelDownloadError: Error, LocalizedError, Sendable, Equatable {
     case unsafeRelativePath(String)
     case emptyDownload(String)
     case checksumMismatch(file: String, expected: String, actual: String)
+    case incompleteInstall(model: String, missingFiles: [String])
     case cancelled
 
     public var errorDescription: String? {
@@ -253,6 +251,8 @@ public enum ModelDownloadError: Error, LocalizedError, Sendable, Equatable {
             return "Downloaded file is empty: \(file)"
         case .checksumMismatch(let file, let expected, let actual):
             return "SHA-256 mismatch for \(file) (expected \(expected.prefix(12))..., got \(actual.prefix(12))...)"
+        case .incompleteInstall(let model, let missingFiles):
+            return "Incomplete install for \(model); missing required files: \(missingFiles.joined(separator: ", "))"
         case .cancelled:
             return "Model download was cancelled"
         }
@@ -401,16 +401,16 @@ public struct SkydiveModelManager: Sendable {
         "whisper-large-v3",
     ]
 
-    public static let cohere2NanoHFRepo = "CohereLabs/cohere-transcribe-2.0-nano"
-    public static let qwen3InstructRepo = "mlx-community/Qwen3-1.7B-4bit"
-    public static let sileroVADHFRepo = "aufklarer/Silero-VAD-v6.2.1-CoreML"
-    public static let sileroVADSubdir = "silero_vad.mlmodelc"
+    public static let cohere2NanoHFRepo = Cohere2NanoModelHandler.defaultHFRepo
+    public static let qwen3InstructRepo = Qwen3InstructQ4ModelHandler.defaultHFRepo
+    public static let supertonic3HFRepo = Supertonic3ANEModelHandler.defaultHFRepo
+    public static let sileroVADHFRepo = SileroVADModelHandler.defaultHFRepo
+    public static let sileroVADSubdir = SileroVADModelHandler.subdir
 
     private let transport: any ModelDownloadTransport
     private let environment: [String: String]
     private let bundle: Bundle
-    private let llmLayout: Qwen3Q4ModelLayout
-    private let cohere2NanoLayout: Cohere2NanoV2ModelLayout
+    public let registry: NativeModelRegistry
 
     public init(
         transport: any ModelDownloadTransport = URLSessionModelDownloadTransport(),
@@ -422,17 +422,32 @@ public struct SkydiveModelManager: Sendable {
         self.transport = transport
         self.environment = environment
         self.bundle = bundle
-        self.llmLayout = llmLayout
-        self.cohere2NanoLayout = cohere2NanoLayout
+        self.registry = NativeModelRegistry.makeDefault(
+            llmLayout: llmLayout,
+            cohere2NanoLayout: cohere2NanoLayout
+        )
+    }
+
+    public init(
+        transport: any ModelDownloadTransport = URLSessionModelDownloadTransport(),
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        bundle: Bundle = .main,
+        registry: NativeModelRegistry
+    ) {
+        self.transport = transport
+        self.environment = environment
+        self.bundle = bundle
+        self.registry = registry
     }
 
     public var modelsDirectory: URL {
         SkydiveArtifactPaths.modelsDirectory(environment: environment)
     }
 
-    /// Returns installation status for every default Skydive model.
+    /// Returns installation status for every registered default Skydive model.
     public func statusSnapshot() -> [ModelArtifactStatus] {
-        DefaultModelDescriptor.allDefaults.map { status(for: $0) }
+        let ctx = NativeModelStatusContext(environment: environment, bundle: bundle)
+        return registry.handlers.map { $0.status(in: ctx) }
     }
 
     /// Returns installation status for the default models required by `memoryMode`.
@@ -440,7 +455,10 @@ public struct SkydiveModelManager: Sendable {
         for memoryMode: SkydiveMemoryBudgetMode,
         allocation: LowMemoryAllocationPlan? = nil
     ) -> [ModelArtifactStatus] {
-        DefaultModelDescriptor.defaults(for: memoryMode, allocation: allocation).map { status(for: $0) }
+        let ctx = NativeModelStatusContext(environment: environment, bundle: bundle)
+        return registry.handlers
+            .filter { $0.isRequired(for: memoryMode, allocation: allocation) }
+            .map { $0.status(in: ctx) }
     }
 
     public func areAllDefaultModelsInstalled() -> Bool {
@@ -455,89 +473,24 @@ public struct SkydiveModelManager: Sendable {
     }
 
     public func status(for descriptor: DefaultModelDescriptor) -> ModelArtifactStatus {
-        switch descriptor.id {
-        case .cohere2NanoANE:
-            let resolved = SkydiveArtifactPaths.resolveModelArtifactWithSource(
-                modelRelativeSubpath: "cohere-transcribe-2.0-nano-ane",
-                legacyRelativePath: "experiments/models/cohere-transcribe-2.0-nano-ane",
-                environment: environment,
-                bundle: bundle
-            )
-            let dirURL = URL(fileURLWithPath: resolved.path)
-            let fm = FileManager.default
-            let missing = descriptor.requiredRelativeFiles.filter { rel in
-                !fm.fileExists(atPath: dirURL.appendingPathComponent(rel).path)
-            }
-            let installed = resolved.source != .missing && missing.isEmpty
-            return ModelArtifactStatus(
-                descriptor: descriptor,
-                isInstalled: installed,
-                installedDirectoryPath: resolved.source == .missing ? nil : resolved.path,
-                resolvedSource: installed ? resolved.source : .missing,
-                missingFiles: missing
-            )
-
-        case .qwen3Instruct1_7BQ4:
-            let weightsResolved = SkydiveArtifactPaths.resolveModelArtifactWithSource(
-                modelRelativeSubpath: "qwen3-1.7b-4bit/qwen3_base_instruct_q4_g64.bin",
-                legacyRelativePath: ".build/qwen3_base_instruct_q4_g64.bin",
-                environment: environment,
-                bundle: bundle
-            )
-            let tokResolved = SkydiveArtifactPaths.resolveModelArtifactWithSource(
-                modelRelativeSubpath: "qwen3-1.7b-4bit/tokenizer.json",
-                legacyRelativePath: "experiments/models/qwen3-1.7b-4bit/tokenizer.json",
-                environment: environment,
-                bundle: bundle
-            )
-            var missing: [String] = []
-            if weightsResolved.source == .missing {
-                missing.append("qwen3_base_instruct_q4_g64.bin")
-            }
-            if tokResolved.source == .missing {
-                missing.append("tokenizer.json")
-            }
-            let installed = missing.isEmpty
-            let installedDir = weightsResolved.source != .missing
-                ? URL(fileURLWithPath: weightsResolved.path).deletingLastPathComponent().path
-                : (tokResolved.source != .missing ? URL(fileURLWithPath: tokResolved.path).deletingLastPathComponent().path : nil)
-            let source: ArtifactResolutionSource = installed ? weightsResolved.source : .missing
-            return ModelArtifactStatus(
-                descriptor: descriptor,
-                isInstalled: installed,
-                installedDirectoryPath: installedDir,
-                resolvedSource: source,
-                missingFiles: missing
-            )
-
-        case .sileroVAD:
-            let resolved = SkydiveArtifactPaths.resolveModelArtifactWithSource(
-                modelRelativeSubpath: "silero-vad-coreml",
-                legacyRelativePath: "experiments/models/silero-vad-coreml",
-                environment: environment,
-                bundle: bundle
-            )
-            let dirURL = URL(fileURLWithPath: resolved.path)
-            let fm = FileManager.default
-            let missing = descriptor.requiredRelativeFiles.filter { rel in
-                !fm.fileExists(atPath: dirURL.appendingPathComponent(rel).path)
-            }
-            let installed = resolved.source != .missing && missing.isEmpty
-            return ModelArtifactStatus(
-                descriptor: descriptor,
-                isInstalled: installed,
-                installedDirectoryPath: resolved.source == .missing ? nil : resolved.path,
-                resolvedSource: installed ? resolved.source : .missing,
-                missingFiles: missing
-            )
+        let ctx = NativeModelStatusContext(environment: environment, bundle: bundle)
+        if let handler = registry.handler(for: descriptor.id) {
+            return handler.status(in: ctx)
         }
+        return ModelArtifactStatus(
+            descriptor: descriptor,
+            isInstalled: false,
+            installedDirectoryPath: nil,
+            resolvedSource: .missing,
+            missingFiles: descriptor.requiredRelativeFiles
+        )
     }
 
     public func downloadDefaultModels(
         force: Bool = false,
         onProgress: @escaping @Sendable (ModelDownloadProgress) -> Void = { _ in }
     ) async throws -> [ModelArtifactStatus] {
-        let statuses = try await downloadModels(DefaultModelID.allCases, force: force, onProgress: onProgress)
+        let statuses = try await downloadModels(registry.handlers.map(\.id), force: force, onProgress: onProgress)
         if status(for: .cohere2NanoANE).isInstalled {
             _ = pruneRetiredModels()
         }
@@ -550,7 +503,7 @@ public struct SkydiveModelManager: Sendable {
         force: Bool = false,
         onProgress: @escaping @Sendable (ModelDownloadProgress) -> Void = { _ in }
     ) async throws -> [ModelArtifactStatus] {
-        let ids = DefaultModelDescriptor.defaults(for: memoryMode, allocation: allocation).map(\.id)
+        let ids = registry.descriptors(for: memoryMode, allocation: allocation).map(\.id)
         let allStatuses = try await downloadModels(ids, force: force, onProgress: onProgress)
         if status(for: .cohere2NanoANE).isInstalled {
             _ = pruneRetiredModels()
@@ -689,8 +642,12 @@ public struct SkydiveModelManager: Sendable {
         force: Bool = false,
         onProgress: @escaping @Sendable (ModelDownloadProgress) -> Void = { _ in }
     ) async throws -> ModelArtifactStatus {
-        let descriptor = DefaultModelDescriptor.allDefaults.first { $0.id == id }!
-        let current = status(for: descriptor)
+        guard let handler = registry.handler(for: id) else {
+            throw ModelDownloadError.invalidManifest("No native model handler registered for '\(id.rawValue)'")
+        }
+        let descriptor = handler.descriptor
+        let statusCtx = NativeModelStatusContext(environment: environment, bundle: bundle)
+        let current = handler.status(in: statusCtx)
         if !force && current.isInstalled {
             onProgress(ModelDownloadProgress(
                 modelID: id,
@@ -709,32 +666,33 @@ public struct SkydiveModelManager: Sendable {
             try? fm.removeItem(at: stagingDir)
         }
 
-        let headers = huggingFaceHeaders()
+        let targetDir = modelsDirectory.appendingPathComponent(handler.modelRelativeSubpath, isDirectory: true)
+        let installCtx = NativeModelInstallContext(
+            modelsDirectory: modelsDirectory,
+            environment: environment,
+            bundle: bundle,
+            transport: transport,
+            headers: huggingFaceHeaders()
+        )
 
         do {
-            switch id {
-            case .cohere2NanoANE:
-                try await downloadCohere2NanoBundle(
-                    stagingDir: stagingDir,
-                    targetDir: modelsDirectory.appendingPathComponent(id.rawValue, isDirectory: true),
-                    headers: headers,
-                    onProgress: onProgress
-                )
-            case .qwen3Instruct1_7BQ4:
-                try await downloadQwen3InstructQ4(
-                    stagingDir: stagingDir,
-                    targetDir: modelsDirectory.appendingPathComponent(id.rawValue, isDirectory: true),
-                    headers: headers,
-                    onProgress: onProgress
-                )
-            case .sileroVAD:
-                try await downloadSileroVAD(
-                    stagingDir: stagingDir,
-                    targetDir: modelsDirectory.appendingPathComponent(id.rawValue, isDirectory: true),
-                    headers: headers,
-                    onProgress: onProgress
-                )
+            try await handler.stageCleanInstall(into: stagingDir, context: installCtx, onProgress: onProgress)
+
+            // Canonical post-stage completeness gate: refuse atomic swap if any required artifact is missing.
+            let missing = descriptor.requiredRelativeFiles.filter { rel in
+                !fm.fileExists(atPath: stagingDir.appendingPathComponent(rel).path)
             }
+            guard missing.isEmpty else {
+                throw ModelDownloadError.incompleteInstall(model: descriptor.displayName, missingFiles: missing)
+            }
+
+            onProgress(ModelDownloadProgress(
+                modelID: id,
+                phase: .installing,
+                fractionCompleted: 0.98,
+                message: "Installing \(descriptor.displayName)..."
+            ))
+            try Self.atomicReplaceDirectory(stagingDir: stagingDir, targetDir: targetDir)
         } catch {
             let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             onProgress(ModelDownloadProgress(
@@ -746,7 +704,7 @@ public struct SkydiveModelManager: Sendable {
             throw error
         }
 
-        let updated = status(for: descriptor)
+        let updated = handler.status(in: statusCtx)
         onProgress(ModelDownloadProgress(
             modelID: id,
             phase: .completed,
@@ -754,241 +712,6 @@ public struct SkydiveModelManager: Sendable {
             message: "\(descriptor.displayName) installed"
         ))
         return updated
-    }
-
-    // MARK: - Cohere Transcribe 2 Nano CoreML V2 Bundle
-
-    private func downloadCohere2NanoBundle(
-        stagingDir: URL,
-        targetDir: URL,
-        headers: [String: String],
-        onProgress: @escaping @Sendable (ModelDownloadProgress) -> Void
-    ) async throws {
-        let modelID = DefaultModelID.cohere2NanoANE
-        let displayName = DefaultModelDescriptor.cohere2NanoANE.displayName
-
-        // 1. Optional direct Hugging Face precompiled bundle override (`SKYDIVE_COHERE2_NANO_V2_HF_REPO`).
-        if let hfRepo = environment["SKYDIVE_COHERE2_NANO_V2_HF_REPO"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !hfRepo.isEmpty
-        {
-            let hfSubdir = "cohere-transcribe-2.0-nano-ane"
-            onProgress(ModelDownloadProgress(
-                modelID: modelID,
-                phase: .listing,
-                fractionCompleted: 0.02,
-                message: "Listing \(displayName) files..."
-            ))
-            let treeURL = URL(string: "https://huggingface.co/api/models/\(hfRepo)/tree/main/\(hfSubdir)?recursive=true")!
-            let (treeData, treeStatus) = try await transport.fetchData(from: treeURL, headers: headers)
-            guard (200...299).contains(treeStatus) else {
-                throw ModelDownloadError.httpError(statusCode: treeStatus, url: treeURL.absoluteString)
-            }
-            let entries = try Self.parseHuggingFaceTree(data: treeData)
-            guard !entries.isEmpty else {
-                throw ModelDownloadError.invalidManifest("No files found in \(hfRepo)/\(hfSubdir)")
-            }
-            let prefix = hfSubdir + "/"
-            let totalExpectedBytes = max(1, entries.reduce(Int64(0)) { $0 + max(0, $1.size) })
-            var completedBytes: Int64 = 0
-            for entry in entries {
-                if Task.isCancelled { throw ModelDownloadError.cancelled }
-                guard entry.path.hasPrefix(prefix) else { continue }
-                let relativePath = String(entry.path.dropFirst(prefix.count))
-                try Self.validateRelativePath(relativePath)
-                let dstURL = stagingDir.appendingPathComponent(relativePath)
-                let fileURL = URL(string: "https://huggingface.co/\(hfRepo)/resolve/main/\(Self.encodeURLPath(entry.path))")!
-                let baseCompleted = completedBytes
-                try await transport.downloadFile(from: fileURL, to: dstURL, headers: headers) { fileBytes, _ in
-                    let overall = min(0.94, Double(baseCompleted + fileBytes) / Double(totalExpectedBytes) * 0.92)
-                    onProgress(ModelDownloadProgress(
-                        modelID: modelID,
-                        phase: .downloading,
-                        fractionCompleted: overall,
-                        bytesDownloaded: baseCompleted + fileBytes,
-                        totalBytes: totalExpectedBytes,
-                        message: "Downloading \(URL(fileURLWithPath: relativePath).lastPathComponent)..."
-                    ))
-                }
-                try verifyNonEmptyAndChecksum(
-                    fileURL: dstURL,
-                    relativePath: relativePath,
-                    expectedSHA256: entry.lfsSHA256,
-                    modelID: modelID,
-                    fraction: min(0.95, Double(baseCompleted + max(0, entry.size)) / Double(totalExpectedBytes) * 0.92),
-                    onProgress: onProgress
-                )
-                completedBytes += max(0, entry.size)
-            }
-            onProgress(ModelDownloadProgress(
-                modelID: modelID,
-                phase: .installing,
-                fractionCompleted: 0.98,
-                message: "Installing \(displayName)..."
-            ))
-            try Self.atomicReplaceDirectory(stagingDir: stagingDir, targetDir: targetDir)
-            return
-        }
-
-        // 2. Optional direct archive URL override (`SKYDIVE_COHERE2_NANO_V2_URL`).
-        if let rawOverride = environment["SKYDIVE_COHERE2_NANO_V2_URL"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !rawOverride.isEmpty
-        {
-            guard let archiveURL = URL(string: rawOverride) else {
-                throw ModelDownloadError.invalidManifest("Invalid Cohere 2 Nano archive URL: \(rawOverride)")
-            }
-            let tmpArchive = modelsDirectory.appendingPathComponent(".archive-\(UUID().uuidString)-\(archiveURL.lastPathComponent)")
-            defer { try? FileManager.default.removeItem(at: tmpArchive) }
-            onProgress(ModelDownloadProgress(
-                modelID: modelID,
-                phase: .downloading,
-                fractionCompleted: 0.04,
-                message: "Downloading \(displayName)..."
-            ))
-            try await transport.downloadFile(from: archiveURL, to: tmpArchive, headers: headers) { done, total in
-                let ratio = total.map { $0 > 0 ? min(1.0, Double(done) / Double($0)) : 0 } ?? 0
-                onProgress(ModelDownloadProgress(
-                    modelID: modelID,
-                    phase: .downloading,
-                    fractionCompleted: 0.04 + ratio * 0.80,
-                    bytesDownloaded: done,
-                    totalBytes: total,
-                    message: "Downloading \(displayName)..."
-                ))
-            }
-            try verifyNonEmptyAndChecksum(
-                fileURL: tmpArchive,
-                relativePath: archiveURL.lastPathComponent,
-                expectedSHA256: nil,
-                modelID: modelID,
-                fraction: 0.86,
-                onProgress: onProgress
-            )
-            onProgress(ModelDownloadProgress(
-                modelID: modelID,
-                phase: .packing,
-                fractionCompleted: 0.88,
-                message: "Extracting \(displayName)..."
-            ))
-            try Self.extractArchiveSafely(archiveURL: tmpArchive, into: stagingDir)
-            onProgress(ModelDownloadProgress(
-                modelID: modelID,
-                phase: .installing,
-                fractionCompleted: 0.98,
-                message: "Installing \(displayName)..."
-            ))
-            try Self.atomicReplaceDirectory(stagingDir: stagingDir, targetDir: targetDir)
-            return
-        }
-
-        // 3. Default: official Hugging Face `CohereLabs/cohere-transcribe-2.0-nano` + pure-Swift CoreML V2 conversion.
-        let sourceRepo: String
-        if let rawSource = environment["SKYDIVE_COHERE2_NANO_HF_REPO"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !rawSource.isEmpty
-        {
-            sourceRepo = rawSource
-        } else {
-            sourceRepo = Self.cohere2NanoHFRepo
-        }
-
-        onProgress(ModelDownloadProgress(
-            modelID: modelID,
-            phase: .listing,
-            fractionCompleted: 0.02,
-            message: "Checking \(sourceRepo) manifest..."
-        ))
-
-        let tokDst = stagingDir.appendingPathComponent("tokenizer.json")
-        let tokURL = URL(string: "https://huggingface.co/\(sourceRepo)/resolve/main/tokenizer.json")!
-        try await transport.downloadFile(from: tokURL, to: tokDst, headers: headers) { _, _ in }
-        try verifyNonEmptyAndChecksum(
-            fileURL: tokDst,
-            relativePath: "tokenizer.json",
-            expectedSHA256: nil,
-            modelID: modelID,
-            fraction: 0.04,
-            onProgress: onProgress
-        )
-
-        for metaFile in ["config.json", "generation_config.json", "preprocessor_config.json"] {
-            if let metaURL = URL(string: "https://huggingface.co/\(sourceRepo)/resolve/main/\(metaFile)") {
-                let dst = stagingDir.appendingPathComponent(metaFile)
-                try? await transport.downloadFile(from: metaURL, to: dst, headers: headers) { _, _ in }
-            }
-        }
-
-        let repoTreeURL = URL(string: "https://huggingface.co/api/models/\(sourceRepo)/tree/main")!
-        let (repoTreeData, repoTreeStatus) = try await transport.fetchData(from: repoTreeURL, headers: headers)
-        var safetensorsSHA256: String?
-        var safetensorsSize: Int64?
-        if (200...299).contains(repoTreeStatus),
-           let entries = try? Self.parseHuggingFaceTree(data: repoTreeData),
-           let modelSF = entries.first(where: { $0.path == "model.safetensors" })
-        {
-            safetensorsSHA256 = modelSF.lfsSHA256
-            safetensorsSize = modelSF.size > 0 ? modelSF.size : nil
-        }
-
-        let safetensorsDst = stagingDir.appendingPathComponent("model.safetensors")
-        let safetensorsURL = URL(string: "https://huggingface.co/\(sourceRepo)/resolve/main/model.safetensors")!
-        let expectedSize = safetensorsSize
-        onProgress(ModelDownloadProgress(
-            modelID: modelID,
-            phase: .downloading,
-            fractionCompleted: 0.06,
-            totalBytes: expectedSize,
-            message: "Downloading \(sourceRepo)/model.safetensors..."
-        ))
-        try await transport.downloadFile(from: safetensorsURL, to: safetensorsDst, headers: headers) { done, total in
-            let denom = max(1, total ?? expectedSize ?? 1)
-            let ratio = min(1.0, Double(done) / Double(denom))
-            onProgress(ModelDownloadProgress(
-                modelID: modelID,
-                phase: .downloading,
-                fractionCompleted: 0.06 + ratio * 0.62,
-                bytesDownloaded: done,
-                totalBytes: total ?? expectedSize,
-                message: "Downloading \(displayName)..."
-            ))
-        }
-        try verifyNonEmptyAndChecksum(
-            fileURL: safetensorsDst,
-            relativePath: "model.safetensors",
-            expectedSHA256: safetensorsSHA256,
-            modelID: modelID,
-            fraction: 0.70,
-            onProgress: onProgress
-        )
-
-        onProgress(ModelDownloadProgress(
-            modelID: modelID,
-            phase: .packing,
-            fractionCompleted: 0.72,
-            message: "Converting \(displayName) for Apple Neural Engine..."
-        ))
-        try Cohere2NanoSafetensorsToCoreMLV2Converter.convert(
-            safetensorsURL: safetensorsDst,
-            outputDirectory: stagingDir,
-            layout: cohere2NanoLayout
-        ) { frac, msg in
-            onProgress(ModelDownloadProgress(
-                modelID: modelID,
-                phase: .packing,
-                fractionCompleted: 0.72 + frac * 0.24,
-                message: msg
-            ))
-        }
-        try? FileManager.default.removeItem(at: safetensorsDst)
-
-        onProgress(ModelDownloadProgress(
-            modelID: modelID,
-            phase: .installing,
-            fractionCompleted: 0.98,
-            message: "Installing \(displayName)..."
-        ))
-        try Self.atomicReplaceDirectory(stagingDir: stagingDir, targetDir: targetDir)
     }
 
     public static func extractArchiveSafely(archiveURL: URL, into destinationDir: URL) throws {
@@ -1035,242 +758,6 @@ public struct SkydiveModelManager: Sendable {
         }
     }
 
-    // MARK: - Qwen3-1.7B-4bit Metal+ANE
-
-    private func downloadQwen3InstructQ4(
-        stagingDir: URL,
-        targetDir: URL,
-        headers: [String: String],
-        onProgress: @escaping @Sendable (ModelDownloadProgress) -> Void
-    ) async throws {
-        // Always download tokenizer.json (and config.json when available).
-        let tokURL = URL(string: "https://huggingface.co/\(Self.qwen3InstructRepo)/resolve/main/tokenizer.json")!
-        let tokDst = stagingDir.appendingPathComponent("tokenizer.json")
-        onProgress(ModelDownloadProgress(
-            modelID: .qwen3Instruct1_7BQ4,
-            phase: .downloading,
-            fractionCompleted: 0.03,
-            message: "Downloading Qwen3-1.7B tokenizer.json..."
-        ))
-        try await transport.downloadFile(from: tokURL, to: tokDst, headers: headers) { _, _ in }
-        try verifyNonEmptyAndChecksum(
-            fileURL: tokDst,
-            relativePath: "tokenizer.json",
-            expectedSHA256: nil,
-            modelID: .qwen3Instruct1_7BQ4,
-            fraction: 0.05,
-            onProgress: onProgress
-        )
-
-        let packedDst = stagingDir.appendingPathComponent("qwen3_base_instruct_q4_g64.bin")
-
-        // Support optional direct prepacked Q3Q4 download URL override.
-        if let rawOverride = environment["SKYDIVE_LLM_WEIGHTS_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !rawOverride.isEmpty,
-           let overrideURL = URL(string: rawOverride)
-        {
-            onProgress(ModelDownloadProgress(
-                modelID: .qwen3Instruct1_7BQ4,
-                phase: .downloading,
-                fractionCompleted: 0.10,
-                message: "Downloading prepacked Qwen3-1.7B Q3Q4 weights..."
-            ))
-            try await transport.downloadFile(from: overrideURL, to: packedDst, headers: headers) { done, total in
-                let ratio = (total.map { $0 > 0 ? Double(done) / Double($0) : 0 } ?? 0)
-                onProgress(ModelDownloadProgress(
-                    modelID: .qwen3Instruct1_7BQ4,
-                    phase: .downloading,
-                    fractionCompleted: 0.10 + ratio * 0.85,
-                    bytesDownloaded: done,
-                    totalBytes: total,
-                    message: "Downloading Qwen3-1.7B Q3Q4 weights..."
-                ))
-            }
-            try verifyNonEmptyAndChecksum(
-                fileURL: packedDst,
-                relativePath: "qwen3_base_instruct_q4_g64.bin",
-                expectedSHA256: nil,
-                modelID: .qwen3Instruct1_7BQ4,
-                fraction: 0.96,
-                onProgress: onProgress
-            )
-        } else {
-            // Fetch repo tree for optional LFS SHA-256 verification.
-            let treeURL = URL(string: "https://huggingface.co/api/models/\(Self.qwen3InstructRepo)/tree/main")!
-            let (treeData, treeStatus) = try await transport.fetchData(from: treeURL, headers: headers)
-            var safetensorsSHA256: String?
-            var safetensorsSize: Int64?
-            if (200...299).contains(treeStatus),
-               let entries = try? Self.parseHuggingFaceTree(data: treeData),
-               let sfEntry = entries.first(where: { $0.path == "model.safetensors" })
-            {
-                safetensorsSHA256 = sfEntry.lfsSHA256
-                safetensorsSize = sfEntry.size > 0 ? sfEntry.size : nil
-            }
-
-            let expectedSafetensorsSize = safetensorsSize
-            let safetensorsDst = stagingDir.appendingPathComponent("model.safetensors")
-            let safetensorsURL = URL(string: "https://huggingface.co/\(Self.qwen3InstructRepo)/resolve/main/model.safetensors")!
-            onProgress(ModelDownloadProgress(
-                modelID: .qwen3Instruct1_7BQ4,
-                phase: .downloading,
-                fractionCompleted: 0.08,
-                totalBytes: expectedSafetensorsSize,
-                message: "Downloading Qwen3-1.7B-4bit weights..."
-            ))
-            try await transport.downloadFile(from: safetensorsURL, to: safetensorsDst, headers: headers) { done, total in
-                let denom = max(1, total ?? expectedSafetensorsSize ?? 1)
-                let ratio = min(1.0, Double(done) / Double(denom))
-                onProgress(ModelDownloadProgress(
-                    modelID: .qwen3Instruct1_7BQ4,
-                    phase: .downloading,
-                    fractionCompleted: 0.08 + ratio * 0.72,
-                    bytesDownloaded: done,
-                    totalBytes: total ?? expectedSafetensorsSize,
-                    message: "Downloading Qwen3-1.7B-4bit weights..."
-                ))
-            }
-
-            try verifyNonEmptyAndChecksum(
-                fileURL: safetensorsDst,
-                relativePath: "model.safetensors",
-                expectedSHA256: safetensorsSHA256,
-                modelID: .qwen3Instruct1_7BQ4,
-                fraction: 0.82,
-                onProgress: onProgress
-            )
-
-            onProgress(ModelDownloadProgress(
-                modelID: .qwen3Instruct1_7BQ4,
-                phase: .packing,
-                fractionCompleted: 0.84,
-                message: "Packing Qwen3-1.7B-4bit for Metal + ANE..."
-            ))
-            try Qwen3SafetensorsToQ4Packer.pack(
-                sourceURL: safetensorsDst,
-                destinationURL: packedDst,
-                layout: llmLayout
-            ) { packFrac in
-                onProgress(ModelDownloadProgress(
-                    modelID: .qwen3Instruct1_7BQ4,
-                    phase: .packing,
-                    fractionCompleted: 0.84 + packFrac * 0.13,
-                    message: "Packing Qwen3-1.7B-4bit for Metal + ANE..."
-                ))
-            }
-
-            // Remove raw safetensors staging file to save ~934 MB of disk space.
-            try? FileManager.default.removeItem(at: safetensorsDst)
-        }
-
-        // Best-effort config.json download (non-fatal if absent)
-        if let cfgURL = URL(string: "https://huggingface.co/\(Self.qwen3InstructRepo)/resolve/main/config.json") {
-            let cfgDst = stagingDir.appendingPathComponent("config.json")
-            try? await transport.downloadFile(from: cfgURL, to: cfgDst, headers: headers) { _, _ in }
-        }
-
-        onProgress(ModelDownloadProgress(
-            modelID: .qwen3Instruct1_7BQ4,
-            phase: .installing,
-            fractionCompleted: 0.98,
-            message: "Installing Qwen3-1.7B-4bit..."
-        ))
-        try Self.atomicReplaceDirectory(stagingDir: stagingDir, targetDir: targetDir)
-    }
-
-    // MARK: - Silero VAD v6.2 CoreML (CPU-only, ~640 KB)
-
-    private func downloadSileroVAD(
-        stagingDir: URL,
-        targetDir: URL,
-        headers: [String: String],
-        onProgress: @escaping @Sendable (ModelDownloadProgress) -> Void
-    ) async throws {
-        let repo: String
-        if let rawOverride = environment["SKYDIVE_SILERO_VAD_HF_REPO"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !rawOverride.isEmpty
-        {
-            repo = rawOverride
-        } else {
-            repo = Self.sileroVADHFRepo
-        }
-
-        onProgress(ModelDownloadProgress(
-            modelID: .sileroVAD,
-            phase: .listing,
-            fractionCompleted: 0.05,
-            message: "Listing Silero VAD files from \(repo)..."
-        ))
-
-        let treeURL = URL(string: "https://huggingface.co/api/models/\(repo)/tree/main/\(Self.sileroVADSubdir)?recursive=true")!
-        let (treeData, treeStatus) = try await transport.fetchData(from: treeURL, headers: headers)
-        guard (200...299).contains(treeStatus) else {
-            throw ModelDownloadError.httpError(statusCode: treeStatus, url: treeURL.absoluteString)
-        }
-        let entries = try Self.parseHuggingFaceTree(data: treeData)
-        guard !entries.isEmpty else {
-            throw ModelDownloadError.invalidManifest("No files found in \(repo)/\(Self.sileroVADSubdir)")
-        }
-
-        let prefix = Self.sileroVADSubdir + "/"
-        let modelEntries = entries.filter { $0.path.hasPrefix(prefix) }
-        guard !modelEntries.isEmpty else {
-            throw ModelDownloadError.invalidManifest("No files under \(prefix) in \(repo)")
-        }
-
-        let modelDstDir = stagingDir.appendingPathComponent(Self.sileroVADSubdir, isDirectory: true)
-        let totalExpectedBytes = max(1, modelEntries.reduce(Int64(0)) { $0 + max(0, $1.size) })
-        var completedBytes: Int64 = 0
-
-        for entry in modelEntries {
-            if Task.isCancelled { throw ModelDownloadError.cancelled }
-            let relativePath = String(entry.path.dropFirst(prefix.count))
-            try Self.validateRelativePath(relativePath)
-
-            let dstURL = modelDstDir.appendingPathComponent(relativePath)
-            let encodedPath = Self.encodeURLPath(entry.path)
-            let fileURL = URL(string: "https://huggingface.co/\(repo)/resolve/main/\(encodedPath)")!
-
-            let baseCompleted = completedBytes
-            try await transport.downloadFile(from: fileURL, to: dstURL, headers: headers) { fileBytes, _ in
-                let overall = min(0.92, 0.08 + Double(baseCompleted + fileBytes) / Double(totalExpectedBytes) * 0.82)
-                onProgress(ModelDownloadProgress(
-                    modelID: .sileroVAD,
-                    phase: .downloading,
-                    fractionCompleted: overall,
-                    bytesDownloaded: baseCompleted + fileBytes,
-                    totalBytes: totalExpectedBytes,
-                    message: "Downloading \(URL(fileURLWithPath: relativePath).lastPathComponent)..."
-                ))
-            }
-
-            try verifyNonEmptyAndChecksum(
-                fileURL: dstURL,
-                relativePath: "\(Self.sileroVADSubdir)/\(relativePath)",
-                expectedSHA256: entry.lfsSHA256,
-                modelID: .sileroVAD,
-                fraction: min(0.94, 0.08 + Double(baseCompleted + max(0, entry.size)) / Double(totalExpectedBytes) * 0.84),
-                onProgress: onProgress
-            )
-            completedBytes += max(0, entry.size)
-        }
-
-        // Best-effort config.json metadata (non-fatal if absent).
-        if let cfgURL = URL(string: "https://huggingface.co/\(repo)/resolve/main/config.json") {
-            let cfgDst = stagingDir.appendingPathComponent("config.json")
-            try? await transport.downloadFile(from: cfgURL, to: cfgDst, headers: headers) { _, _ in }
-        }
-
-        onProgress(ModelDownloadProgress(
-            modelID: .sileroVAD,
-            phase: .installing,
-            fractionCompleted: 0.98,
-            message: "Installing Silero VAD v6.2..."
-        ))
-        try Self.atomicReplaceDirectory(stagingDir: stagingDir, targetDir: targetDir)
-    }
-
     // MARK: - Helpers
 
     private func huggingFaceHeaders() -> [String: String] {
@@ -1283,32 +770,6 @@ public struct SkydiveModelManager: Sendable {
         return headers
     }
 
-    private func verifyNonEmptyAndChecksum(
-        fileURL: URL,
-        relativePath: String,
-        expectedSHA256: String?,
-        modelID: DefaultModelID,
-        fraction: Double,
-        onProgress: @escaping @Sendable (ModelDownloadProgress) -> Void
-    ) throws {
-        let attrs = try FileManager.default.attributesOfItem(atPath: fileURL.path)
-        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
-        guard size > 0 else {
-            throw ModelDownloadError.emptyDownload(relativePath)
-        }
-        if let expected = expectedSHA256?.lowercased(), !expected.isEmpty {
-            onProgress(ModelDownloadProgress(
-                modelID: modelID,
-                phase: .verifying,
-                fractionCompleted: fraction,
-                message: "Verifying \(URL(fileURLWithPath: relativePath).lastPathComponent)..."
-            ))
-            let actual = try SHA256ChecksumVerifier.sha256Hex(fileURL: fileURL)
-            guard actual == expected else {
-                throw ModelDownloadError.checksumMismatch(file: relativePath, expected: expected, actual: actual)
-            }
-        }
-    }
 
     /// Parses Hugging Face `/api/models/.../tree/...` JSON array returning file entries only.
     public static func parseHuggingFaceTree(data: Data) throws -> [HuggingFaceTreeEntry] {
@@ -1350,7 +811,7 @@ public struct SkydiveModelManager: Sendable {
         }
     }
 
-    private static func encodeURLPath(_ path: String) -> String {
+    static func encodeURLPath(_ path: String) -> String {
         path.split(separator: "/", omittingEmptySubsequences: true)
             .map { seg in
                 String(seg).addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String(seg)

@@ -32,6 +32,8 @@ struct SkydiveCLI {
             await runEval(args: rest)
         case "eval-cohere":
             await runEvalCohere(args: rest)
+        case "eval-isolation":
+            await runEvalIsolation(args: rest)
         case "export-finetune":
             runExportFineTune(args: rest)
         case "logs":
@@ -243,8 +245,8 @@ struct SkydiveCLI {
         print(output.spokenText)
 
         if !printOnly {
-            let speaker = await MainActor.run { AVSpeechOutputBackend() }
-            await speaker.speak(output.spokenText)
+            let speaker = await MainActor.run { SpeechOutputBackendFactory.makeDefault() }
+            await speaker.speak(output.spokenText, rate: nil)
             while await speaker.isSpeaking {
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
@@ -3662,16 +3664,12 @@ struct SkydiveCLI {
                     selectedModel = nil
                 case "--model":
                     if idx + 1 < rest.count {
-                        let raw = rest[idx + 1].lowercased()
+                        let raw = rest[idx + 1]
                         idx += 1
-                        if raw == "cohere" || raw == "cohere2" || raw == "cohere-nano" || raw == DefaultModelID.cohere2NanoANE.rawValue {
-                            selectedModel = .cohere2NanoANE
-                        } else if raw == "llm" || raw == "qwen" || raw == "qwen3" || raw == DefaultModelID.qwen3Instruct1_7BQ4.rawValue {
-                            selectedModel = .qwen3Instruct1_7BQ4
-                        } else if raw == "vad" || raw == "silero" || raw == "silero-vad" || raw == DefaultModelID.sileroVAD.rawValue {
-                            selectedModel = .sileroVAD
+                        if let resolvedID = manager.registry.resolveCLIAlias(raw) {
+                            selectedModel = resolvedID
                         } else {
-                            fputs("Unknown model '\(raw)'. Expected: cohere | llm | silero-vad\n", stderr)
+                            fputs("Unknown model '\(raw)'. Expected: \(manager.registry.cliModelAliasSummary)\n", stderr)
                             exit(1)
                         }
                     }
@@ -3728,7 +3726,7 @@ struct SkydiveCLI {
             }
 
         default:
-            fputs("Usage: skydive models <status|download [--default|--low-memory|--all|--model cohere|llm|silero-vad] [--force]|prune>\n", stderr)
+            fputs("Usage: skydive models <status|download [--default|--low-memory|--all|--model cohere|llm|supertonic|silero-vad] [--force]|prune>\n", stderr)
             exit(1)
         }
     }
@@ -4241,6 +4239,498 @@ struct SkydiveCLI {
         print(String(format: "Footprint  : phys=%.1f MB | peakRSS=%.1f MB", rssMB, peakRSSMB))
     }
 
+    // MARK: - Dual-Path Layer 2 AEC3 Benchmark (Full vs Linear-Only vs Dual-Path VAD Gate)
+
+    private struct EvalIsolationClip: Codable, Sendable {
+        let id: String
+        let dataset: String
+        let cohort: String
+        let micWav: String
+        let refWav: String?
+        let cleanSpeechWav: String?
+        let expectedTranscript: String?
+        let isSpeechExpected: Bool
+        let contextualTerms: [String]?
+    }
+
+    private struct EvalIsolationClipArmResult: Codable, Sendable {
+        let id: String
+        let dataset: String
+        let cohort: String
+        let arm: String
+        let isSpeechExpected: Bool
+        let durationSeconds: Double
+        let isolationMs: Double
+        let rtfx: Double
+        let transcript: String
+        let suppressedAsSilence: Bool
+        let expectedTranscript: String?
+        let wer: Double?
+        let edits: Int?
+        let refWords: Int?
+        let hallucinatedWords: Int?
+        let vadSpeechRatio: Double
+        let erleDB: Double?
+        let siSDRDB: Double?
+    }
+
+    private struct EvalIsolationCohortArmSummary: Codable, Sendable {
+        let dataset: String
+        let cohort: String
+        let arm: String
+        let clipCount: Int
+        let isSpeechExpected: Bool
+        let corpusWER: Double?
+        let meanWER: Double?
+        let totalEdits: Int
+        let totalRefWords: Int
+        let hallucinationClipRate: Double?
+        let avgHallucinatedWords: Double?
+        let meanVADSpeechRatio: Double
+        let meanERLEDB: Double?
+        let meanSISDRDB: Double?
+        let avgIsolationMs: Double
+        let meanRTFx: Double
+    }
+
+    private struct EvalIsolationReport: Codable, Sendable {
+        let generatedAt: String
+        let manifestPath: String
+        let aec3BinaryPath: String
+        let sttEngine: String
+        let vadEngine: String
+        let clipCount: Int
+        let arms: [String]
+        let summary: [EvalIsolationCohortArmSummary]
+        let results: [EvalIsolationClipArmResult]
+    }
+
+    private struct SonoraDualResult {
+        let fullSamples: [Float]
+        let linearSamples: [Float]
+        let elapsedMs: Double
+        let erleDB: Double
+        let delayMs: Int
+    }
+
+    private static func runSonoraDualLinear(
+        binaryPath: String,
+        micWavPath: String,
+        refWavPath: String?,
+        tempDir: URL
+    ) -> SonoraDualResult? {
+        let id = UUID().uuidString
+        let fullURL = tempDir.appendingPathComponent("aec3-full-\(id).wav")
+        let linearURL = tempDir.appendingPathComponent("aec3-lin-\(id).wav")
+        defer {
+            try? FileManager.default.removeItem(at: fullURL)
+            try? FileManager.default.removeItem(at: linearURL)
+        }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: binaryPath)
+        var arguments = ["--mic", micWavPath, "--out", fullURL.path, "--dual-linear", linearURL.path]
+        if let refWavPath, !refWavPath.isEmpty, FileManager.default.fileExists(atPath: refWavPath) {
+            arguments += ["--ref", refWavPath]
+        }
+        proc.arguments = arguments
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+
+        do {
+            try proc.run()
+        } catch {
+            fputs("Failed to launch sonora-aec3-cli: \(error.localizedDescription)\n", stderr)
+            return nil
+        }
+        let stdoutData = outPipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        guard proc.terminationStatus == 0,
+              let fullData = try? Data(contentsOf: fullURL),
+              let fullSamples = CohereMelSpectrogramExtractor.decodePCM16WAVToMono16k(fullData),
+              let linearData = try? Data(contentsOf: linearURL),
+              let linearSamples = CohereMelSpectrogramExtractor.decodePCM16WAVToMono16k(linearData)
+        else {
+            let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            fputs("sonora-aec3-cli (--dual-linear) failed (\(proc.terminationStatus)): \(errText)\n", stderr)
+            return nil
+        }
+
+        var elapsedMs = 0.0
+        var erleDB = 0.0
+        var delayMs = 0
+        if let obj = try? JSONSerialization.jsonObject(with: stdoutData) as? [String: Any] {
+            elapsedMs = (obj["elapsedMs"] as? Double) ?? 0.0
+            erleDB = (obj["erleDB"] as? Double) ?? 0.0
+            delayMs = (obj["delayMs"] as? Int) ?? 0
+        }
+        return SonoraDualResult(
+            fullSamples: fullSamples,
+            linearSamples: linearSamples,
+            elapsedMs: elapsedMs,
+            erleDB: erleDB,
+            delayMs: delayMs
+        )
+    }
+
+    private static func runEvalIsolation(args: [String]) async {
+        var manifestPath: String?
+        var aec3BinPath = "experiments/sonora-aec3-cli/target/release/sonora-aec3-cli"
+        var outPath = "Benchmarks/results/dual_path_layer2_eval.json"
+
+        var i = 0
+        while i < args.count {
+            switch args[i] {
+            case "--manifest":
+                if i + 1 < args.count { manifestPath = args[i + 1]; i += 1 }
+            case "--aec3-bin":
+                if i + 1 < args.count { aec3BinPath = args[i + 1]; i += 1 }
+            case "--out":
+                if i + 1 < args.count { outPath = args[i + 1]; i += 1 }
+            default:
+                break
+            }
+            i += 1
+        }
+
+        guard let manifestPath else {
+            fputs("Usage: skydive eval-isolation --manifest <manifest.json> [--aec3-bin <path>] [--out <out.json>]\n", stderr)
+            exit(1)
+        }
+        let manifestURL = URL(fileURLWithPath: manifestPath)
+        guard let manifestData = try? Data(contentsOf: manifestURL),
+              let clips = try? JSONDecoder().decode([EvalIsolationClip].self, from: manifestData)
+        else {
+            fputs("Failed to decode manifest JSON at \(manifestPath)\n", stderr)
+            exit(1)
+        }
+
+        let env = ProcessInfo.processInfo.environment
+        guard let cfg = Cohere2NanoANEConfiguration.fromEnvironment(env) else {
+            fputs("Cohere 2 Nano CoreML ANE bundle not found.\n", stderr)
+            exit(1)
+        }
+        let engine: Cohere2NanoANEEngine
+        do {
+            engine = try Cohere2NanoANEEngine(configuration: cfg)
+        } catch {
+            fputs("Failed to load Cohere 2 Nano engine: \(error.localizedDescription)\n", stderr)
+            exit(1)
+        }
+
+        guard let sileroVAD = SileroCoreMLSpeechScorer.loadDefault(environment: env) else {
+            fputs("Silero VAD CoreML model required for dual-path eval.\n", stderr)
+            exit(1)
+        }
+        let hasAEC3 = FileManager.default.isExecutableFile(atPath: aec3BinPath)
+        guard hasAEC3 else {
+            fputs("Error: sonora-aec3-cli not found or not executable at \(aec3BinPath)\n", stderr)
+            exit(1)
+        }
+
+        let armNames = [
+            "baseline",
+            "layer2_full",
+            "layer2_linear",
+            "dual_vad_raw",
+            "dual_vad_linear",
+            "dual_adaptive",
+        ]
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-eval-iso-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        var allResults: [EvalIsolationClipArmResult] = []
+        let totalClips = clips.count
+
+        for (clipIdx, clip) in clips.enumerated() {
+            autoreleasepool {
+                fputs("[macq:progress] \(clipIdx + 1)/\(totalClips) msg=\(clip.cohort)/\(clip.id)\n", stderr)
+                fflush(stderr)
+
+                guard let micData = try? Data(contentsOf: URL(fileURLWithPath: clip.micWav)),
+                      let micSamples = CohereMelSpectrogramExtractor.decodePCM16WAVToMono16k(micData),
+                      !micSamples.isEmpty
+                else {
+                    fputs("Skipping unreadable mic WAV: \(clip.micWav)\n", stderr)
+                    return
+                }
+
+                let durationSeconds = Double(micSamples.count) / 16_000.0
+                var cleanSamples: [Float]?
+                if let cleanPath = clip.cleanSpeechWav,
+                   let cleanData = try? Data(contentsOf: URL(fileURLWithPath: cleanPath))
+                {
+                    cleanSamples = CohereMelSpectrogramExtractor.decodePCM16WAVToMono16k(cleanData)
+                }
+
+                // Resolve reference transcript: explicit expectedTranscript, or pseudo-GT from cleanSpeechWav
+                var expectedText = clip.expectedTranscript?.trimmingCharacters(in: .whitespacesAndNewlines)
+                if (expectedText == nil || expectedText?.isEmpty == true),
+                   clip.isSpeechExpected,
+                   let clean = cleanSamples, !clean.isEmpty
+                {
+                    if let refRes = try? engine.transcribe(
+                        samples: clean,
+                        contextGraph: nil,
+                        applyOfflineVADGate: false,
+                        beamSizeOverride: 4
+                    ) {
+                        let t = refRes.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !t.isEmpty { expectedText = t }
+                    }
+                }
+
+                guard let dual = runSonoraDualLinear(
+                    binaryPath: aec3BinPath,
+                    micWavPath: clip.micWav,
+                    refWavPath: clip.refWav,
+                    tempDir: tempDir
+                ) else {
+                    return
+                }
+
+                let hasRef = (clip.refWav?.isEmpty == false) && FileManager.default.fileExists(atPath: clip.refWav ?? "")
+                let isBluetoothSimulated = (clip.cohort == "d3_bt_speaker_jitter")
+                let bypassAECForAdaptive = (!hasRef || isBluetoothSimulated)
+
+                // Compute dual-path VAD gates once per clip
+                let gateRaw = DualPathVADGate.apply(
+                    vadSignal16k: dual.fullSamples,
+                    sttSignal16k: micSamples,
+                    scorer: sileroVAD
+                )
+                let gateLinear = DualPathVADGate.apply(
+                    vadSignal16k: dual.fullSamples,
+                    sttSignal16k: dual.linearSamples,
+                    scorer: sileroVAD
+                )
+
+                // Compute empirical ERLE of linear output to decide adaptive routing (locked vs fallback)
+                let linearERLE = MusicIsolationMetrics.erleDB(input: micSamples, output: dual.linearSamples) ?? 0.0
+                let useLinearInAdaptive = (dual.erleDB >= 3.0 || linearERLE >= 3.0)
+
+                for arm in armNames {
+                    let processed: [Float]
+                    let isoMs: Double
+                    let vadRatio: Double
+                    let skipSTT: Bool
+
+                    switch arm {
+                    case "baseline":
+                        processed = micSamples
+                        isoMs = 0.0
+                        vadRatio = MusicIsolationMetrics.vadSpeechFrameRatio(samples16k: processed, scorer: sileroVAD)
+                        skipSTT = false
+                    case "layer2_full":
+                        processed = dual.fullSamples
+                        isoMs = dual.elapsedMs
+                        vadRatio = MusicIsolationMetrics.vadSpeechFrameRatio(samples16k: processed, scorer: sileroVAD)
+                        skipSTT = false
+                    case "layer2_linear":
+                        processed = dual.linearSamples
+                        isoMs = dual.elapsedMs
+                        vadRatio = MusicIsolationMetrics.vadSpeechFrameRatio(samples16k: processed, scorer: sileroVAD)
+                        skipSTT = false
+                    case "dual_vad_raw":
+                        processed = gateRaw.hasSustainedSpeech ? gateRaw.maskedSamples : [Float](repeating: 0.0, count: micSamples.count)
+                        isoMs = dual.elapsedMs
+                        vadRatio = gateRaw.speechFrameRatio
+                        skipSTT = !gateRaw.hasSustainedSpeech
+                    case "dual_vad_linear":
+                        processed = gateLinear.hasSustainedSpeech ? gateLinear.maskedSamples : [Float](repeating: 0.0, count: micSamples.count)
+                        isoMs = dual.elapsedMs
+                        vadRatio = gateLinear.speechFrameRatio
+                        skipSTT = !gateLinear.hasSustainedSpeech
+                    case "dual_adaptive":
+                        if bypassAECForAdaptive {
+                            processed = micSamples
+                            isoMs = 0.0
+                            vadRatio = MusicIsolationMetrics.vadSpeechFrameRatio(samples16k: processed, scorer: sileroVAD)
+                            skipSTT = false
+                        } else if useLinearInAdaptive {
+                            processed = gateLinear.hasSustainedSpeech ? gateLinear.maskedSamples : [Float](repeating: 0.0, count: micSamples.count)
+                            isoMs = dual.elapsedMs
+                            vadRatio = gateLinear.speechFrameRatio
+                            skipSTT = !gateLinear.hasSustainedSpeech
+                        } else {
+                            processed = gateRaw.hasSustainedSpeech ? gateRaw.maskedSamples : [Float](repeating: 0.0, count: micSamples.count)
+                            isoMs = dual.elapsedMs
+                            vadRatio = gateRaw.speechFrameRatio
+                            skipSTT = !gateRaw.hasSustainedSpeech
+                        }
+                    default:
+                        continue
+                    }
+
+                    let predText: String
+                    let suppressed: Bool
+                    if skipSTT {
+                        predText = ""
+                        suppressed = true
+                    } else {
+                        let sttRes = try? engine.transcribe(
+                            samples: processed,
+                            contextGraph: nil,
+                            applyOfflineVADGate: true,
+                            beamSizeOverride: 4
+                        )
+                        predText = (sttRes?.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        suppressed = sttRes?.suppressedAsSilence ?? true
+                    }
+
+                    let erle = MusicIsolationMetrics.erleDB(input: micSamples, output: processed)
+                    let sisdr: Double? = cleanSamples.flatMap { MusicIsolationMetrics.lagAlignedSISDRDB(reference: $0, estimate: processed) }
+
+                    var werVal: Double?
+                    var editsVal: Int?
+                    var refWordsVal: Int?
+                    var hallucWords: Int?
+
+                    if clip.isSpeechExpected {
+                        if let exp = expectedText, !exp.isEmpty {
+                            let w = MusicIsolationMetrics.wordErrorRate(reference: exp, hypothesis: predText)
+                            werVal = w.wer
+                            editsVal = w.edits
+                            refWordsVal = w.refWords
+                        }
+                    } else {
+                        hallucWords = MusicIsolationMetrics.normalizeWords(predText).count
+                    }
+
+                    let rtfx = isoMs > 0.01 ? (durationSeconds / (isoMs / 1000.0)) : 0.0
+                    allResults.append(
+                        EvalIsolationClipArmResult(
+                            id: clip.id,
+                            dataset: clip.dataset,
+                            cohort: clip.cohort,
+                            arm: arm,
+                            isSpeechExpected: clip.isSpeechExpected,
+                            durationSeconds: durationSeconds,
+                            isolationMs: isoMs,
+                            rtfx: rtfx,
+                            transcript: predText,
+                            suppressedAsSilence: suppressed,
+                            expectedTranscript: expectedText,
+                            wer: werVal,
+                            edits: editsVal,
+                            refWords: refWordsVal,
+                            hallucinatedWords: hallucWords,
+                            vadSpeechRatio: vadRatio,
+                            erleDB: erle,
+                            siSDRDB: sisdr
+                        )
+                    )
+                }
+            }
+        }
+
+        // Aggregate per (dataset, cohort, arm)
+        var cohortOrder: [(String, String)] = []
+        var seenCohorts = Set<String>()
+        for clip in clips {
+            let key = "\(clip.dataset)|\(clip.cohort)"
+            if seenCohorts.insert(key).inserted {
+                cohortOrder.append((clip.dataset, clip.cohort))
+            }
+        }
+
+        var summaries: [EvalIsolationCohortArmSummary] = []
+        for (dataset, cohort) in cohortOrder {
+            for arm in armNames {
+                let rows = allResults.filter { $0.dataset == dataset && $0.cohort == cohort && $0.arm == arm }
+                guard !rows.isEmpty else { continue }
+                let isSpeech = rows[0].isSpeechExpected
+                let werRows = rows.compactMap { r -> (Double, Int, Int)? in
+                    guard let w = r.wer, let e = r.edits, let rw = r.refWords else { return nil }
+                    return (w, e, rw)
+                }
+                let totEdits = werRows.reduce(0) { $0 + $1.1 }
+                let totRef = werRows.reduce(0) { $0 + $1.2 }
+                let corpusWER: Double? = totRef > 0 ? Double(totEdits) / Double(totRef) : nil
+                let meanWER: Double? = werRows.isEmpty ? nil : werRows.reduce(0.0) { $0 + $1.0 } / Double(werRows.count)
+
+                let hallucRows = rows.compactMap(\.hallucinatedWords)
+                let hallucRate: Double? = hallucRows.isEmpty ? nil : Double(hallucRows.filter { $0 > 0 }.count) / Double(hallucRows.count)
+                let avgHalluc: Double? = hallucRows.isEmpty ? nil : Double(hallucRows.reduce(0, +)) / Double(hallucRows.count)
+
+                let meanVAD = rows.reduce(0.0) { $0 + $1.vadSpeechRatio } / Double(rows.count)
+                let erleVals = rows.compactMap(\.erleDB)
+                let meanERLE: Double? = erleVals.isEmpty ? nil : erleVals.reduce(0.0, +) / Double(erleVals.count)
+                let sisdrVals = rows.compactMap(\.siSDRDB)
+                let meanSISDR: Double? = sisdrVals.isEmpty ? nil : sisdrVals.reduce(0.0, +) / Double(sisdrVals.count)
+                let avgIsoMs = rows.reduce(0.0) { $0 + $1.isolationMs } / Double(rows.count)
+                let rtfxVals = rows.filter { $0.rtfx > 0 }.map(\.rtfx)
+                let meanRTFx = rtfxVals.isEmpty ? 0.0 : rtfxVals.reduce(0.0, +) / Double(rtfxVals.count)
+
+                summaries.append(
+                    EvalIsolationCohortArmSummary(
+                        dataset: dataset,
+                        cohort: cohort,
+                        arm: arm,
+                        clipCount: rows.count,
+                        isSpeechExpected: isSpeech,
+                        corpusWER: corpusWER,
+                        meanWER: meanWER,
+                        totalEdits: totEdits,
+                        totalRefWords: totRef,
+                        hallucinationClipRate: hallucRate,
+                        avgHallucinatedWords: avgHalluc,
+                        meanVADSpeechRatio: meanVAD,
+                        meanERLEDB: meanERLE,
+                        meanSISDRDB: meanSISDR,
+                        avgIsolationMs: avgIsoMs,
+                        meanRTFx: meanRTFx
+                    )
+                )
+            }
+        }
+
+        let report = EvalIsolationReport(
+            generatedAt: ISO8601DateFormatter().string(from: Date()),
+            manifestPath: manifestPath,
+            aec3BinaryPath: aec3BinPath,
+            sttEngine: cfg.modelDirectory,
+            vadEngine: sileroVAD.name,
+            clipCount: clips.count,
+            arms: armNames,
+            summary: summaries,
+            results: allResults
+        )
+
+        let outURL = URL(fileURLWithPath: outPath)
+        try? FileManager.default.createDirectory(at: outURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let jsonData = try? enc.encode(report) {
+            try? jsonData.write(to: outURL)
+        }
+
+        print("\n| Cohort | Arm | n | WER% | Halluc% (w) | VAD% | ERLE dB | SI-SDR dB | Iso ms | RTFx |")
+        print("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+        for s in summaries {
+            let werStr = s.corpusWER.map { String(format: "%.1f", $0 * 100.0) } ?? "—"
+            let halStr: String
+            if let hr = s.hallucinationClipRate, let hw = s.avgHallucinatedWords {
+                halStr = String(format: "%.0f%% (%.1f)", hr * 100.0, hw)
+            } else {
+                halStr = "—"
+            }
+            let erleStr = s.meanERLEDB.map { String(format: "%+.1f", $0) } ?? "—"
+            let sisdrStr = s.meanSISDRDB.map { String(format: "%+.1f", $0) } ?? "—"
+            let rtfxStr = s.meanRTFx > 0 ? String(format: "%.0fx", s.meanRTFx) : "—"
+            print(String(
+                format: "| %@ | %@ | %d | %@ | %@ | %.1f | %@ | %@ | %.1f | %@ |",
+                s.cohort, s.arm, s.clipCount, werStr, halStr, s.meanVADSpeechRatio * 100.0, erleStr, sisdrStr, s.avgIsolationMs, rtfxStr
+            ))
+        }
+        print("\nWrote full results to \(outURL.path)")
+    }
+
     private static func printUsage() {
         print("""
         Skydive CLI — Small-Footprint Local Stochastic Desktop, Cursor Dictation & Antigravity Agent
@@ -4268,6 +4758,8 @@ struct SkydiveCLI {
           eval [--suite all|speech|control|use-cases] [--benchmarks-dir Benchmarks] [--json]
                                               Benchmark local LLMs on Speech Cleanup, Control Routing & Use Cases
           eval-cohere [--wav <path>]          Evaluate Cohere 2 Nano Pure-ANE + AC Ctx (B=4) + VAD on flagged clips or a WAV
+          eval-isolation --manifest <json> [--aec3-bin <path>] [--out <json>]
+                                              Benchmark Dual-Path Layer 2 (WebRTC AEC3 full vs linear vs VAD-gated)
           export-finetune [--modality all|vision|voice|speech|transcription|llm_control] [--output-dir ./finetune-data]
                                               Export compact 5-modality fine-tuning datasets & MLX LoRA recipes
           logs <list|show|flag|analyze|promote>
@@ -4279,7 +4771,7 @@ struct SkydiveCLI {
           version                             Print version, git commit, bundle path, and models directory
           update [--check] [--channel releases|head|nightly] [--force]
                                               Check or install latest Skydive version over public HTTPS (no auth/git required)
-          models <status|download>            Inspect or download default models (Cohere 2 Nano Pure-ANE, Qwen3-1.7B-4bit, Silero VAD; `--low-memory` skips LLM when unused)
+          models <status|download>            Inspect or download default models (Cohere 2 Nano Pure-ANE, Qwen3-1.7B-4bit, Supertonic 3 TTS ANE, Silero VAD; `--low-memory` skips LLM when unused)
 
         ENV:
           SKYDIVE_LOW_MEMORY=1                Enable ≤ 4 GB Low-Memory Mode (Cohere 2 Nano Pure-ANE + Silero VAD + shared Q4 LLM w/ idle unload)

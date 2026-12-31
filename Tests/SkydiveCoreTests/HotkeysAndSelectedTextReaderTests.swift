@@ -1,0 +1,896 @@
+import Foundation
+import XCTest
+@testable import SkydiveCore
+
+final class HotkeysAndSelectedTextReaderTests: XCTestCase {
+    // MARK: - Version 0.5.0
+
+    func testVersionBumpedTo0_5_0() throws {
+        XCTAssertEqual(SkydiveBuildInfo.defaultVersion, "0.5.0")
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let versionText = try String(contentsOf: repoRoot.appendingPathComponent("VERSION"), encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        XCTAssertEqual(versionText, "0.5.0")
+    }
+
+    // MARK: - All-Action Configurable Hotkeys & Matcher
+
+    func testDefaultBindingsCoverAllFourConfigurableActions() {
+        let cfg = SkydiveHotkeyConfiguration.default
+        var matcher = GlobalHotkeyEventMatcher(bindings: cfg.buildBindings())
+
+        // 1. Primary voice toggle (Fn + Space)
+        let primary = matcher.handleKeyEvent(keyCode: HotkeyChord.spacebarKeyCode, kind: .keyDown, modifiers: [.fn])
+        XCTAssertTrue(primary.shouldConsumeEvent)
+        XCTAssertEqual(primary.triggeredAction, .primaryVoiceToggle)
+        // Autorepeat swallowed without duplicate trigger
+        let repeatEvt = matcher.handleKeyEvent(keyCode: HotkeyChord.spacebarKeyCode, kind: .keyDown, modifiers: [.fn], isAutorepeat: true)
+        XCTAssertTrue(repeatEvt.shouldConsumeEvent)
+        XCTAssertNil(repeatEvt.triggeredAction)
+        // Orphaned keyUp consumed even after modifiers released
+        let upEvt = matcher.handleKeyEvent(keyCode: HotkeyChord.spacebarKeyCode, kind: .keyUp, modifiers: [])
+        XCTAssertTrue(upEvt.shouldConsumeEvent)
+
+        // 2. Read selected text (Option + Shift + R) — works with both Left and Right Option
+        let readLeft = matcher.handleKeyEvent(keyCode: HotkeyChord.keyRCode, kind: .keyDown, modifiers: [.option, .shift], optionSide: .left)
+        XCTAssertEqual(readLeft.triggeredAction, .readSelectedText)
+        XCTAssertTrue(matcher.handleKeyEvent(keyCode: HotkeyChord.keyRCode, kind: .keyUp, modifiers: []).shouldConsumeEvent)
+
+        let readRight = matcher.handleKeyEvent(keyCode: HotkeyChord.keyRCode, kind: .keyDown, modifiers: [.option, .shift], optionSide: .right)
+        XCTAssertEqual(readRight.triggeredAction, .readSelectedText)
+        XCTAssertTrue(matcher.handleKeyEvent(keyCode: HotkeyChord.keyRCode, kind: .keyUp, modifiers: []).shouldConsumeEvent)
+
+        // 3. Switch mode (Option + Shift + Space)
+        XCTAssertEqual(
+            matcher.handleKeyEvent(keyCode: HotkeyChord.spacebarKeyCode, kind: .keyDown, modifiers: [.option, .shift]).triggeredAction,
+            .toggleInteractionMode
+        )
+        _ = matcher.handleKeyEvent(keyCode: HotkeyChord.spacebarKeyCode, kind: .keyUp, modifiers: [])
+
+        // 4. Flag last interaction (Option + Shift + F)
+        XCTAssertEqual(
+            matcher.handleKeyEvent(keyCode: HotkeyChord.keyFCode, kind: .keyDown, modifiers: [.option, .shift]).triggeredAction,
+            .flagLastInteraction
+        )
+    }
+
+    func testRebindingConflictsResetAndLegacyMigration() throws {
+        var cfg = SkydiveHotkeyConfiguration.default
+        let f8 = HotkeyChord(keyCode: 100, modifiers: [], displayName: "F8")
+        let ctrlOptR = HotkeyChord(keyCode: HotkeyChord.keyRCode, modifiers: [.control, .option], displayName: "Ctrl + Option + R")
+        let optK = HotkeyChord(keyCode: 40, modifiers: [.option], displayName: "Option + K")
+
+        // Rebind Read Selected Text to F8
+        cfg.setChord(f8, optionSide: .left, for: .readSelectedText)
+        XCTAssertTrue(cfg.isCustomized(action: .readSelectedText))
+        XCTAssertNil(cfg.optionSide(for: .readSelectedText))
+
+        // Multi-modifier Option chord normalizes optionSide to nil
+        cfg.setChord(ctrlOptR, optionSide: .right, for: .flagLastInteraction)
+        XCTAssertNil(cfg.optionSide(for: .flagLastInteraction))
+
+        // Single-modifier Option chord preserves side
+        cfg.setChord(optK, optionSide: .left, for: .toggleInteractionMode)
+        XCTAssertEqual(cfg.optionSide(for: .toggleInteractionMode), .left)
+
+        var matcher = GlobalHotkeyEventMatcher(bindings: cfg.buildBindings())
+        // Old Option+Shift+R passes through
+        XCTAssertEqual(
+            matcher.handleKeyEvent(keyCode: HotkeyChord.keyRCode, kind: .keyDown, modifiers: [.option, .shift]),
+            .passThrough
+        )
+        // New F8 triggers readSelectedText
+        XCTAssertEqual(
+            matcher.handleKeyEvent(keyCode: 100, kind: .keyDown, modifiers: []).triggeredAction,
+            .readSelectedText
+        )
+        // Ctrl+Option+R fires with either side
+        XCTAssertEqual(
+            matcher.handleKeyEvent(keyCode: HotkeyChord.keyRCode, kind: .keyDown, modifiers: [.control, .option], optionSide: .left).triggeredAction,
+            .flagLastInteraction
+        )
+        // Option+K strictly requires left Option
+        XCTAssertEqual(
+            matcher.handleKeyEvent(keyCode: 40, kind: .keyDown, modifiers: [.option], optionSide: .right),
+            .passThrough
+        )
+        XCTAssertEqual(
+            matcher.handleKeyEvent(keyCode: 40, kind: .keyDown, modifiers: [.option], optionSide: .left).triggeredAction,
+            .toggleInteractionMode
+        )
+
+        // Conflict detection ignores self and catches collisions
+        XCTAssertNil(cfg.conflictingAction(for: f8, optionSide: nil, excluding: .readSelectedText))
+        XCTAssertEqual(cfg.conflictingAction(for: f8, optionSide: nil, excluding: .flagLastInteraction), .readSelectedText)
+        XCTAssertEqual(cfg.conflictingAction(for: ctrlOptR, optionSide: .left, excluding: .readSelectedText), .flagLastInteraction)
+
+        // Single-action reset leaves other customizations intact
+        cfg.resetChord(for: .readSelectedText)
+        XCTAssertFalse(cfg.isCustomized(action: .readSelectedText))
+        XCTAssertTrue(cfg.isCustomized(action: .flagLastInteraction))
+        XCTAssertTrue(cfg.isCustomized(action: .toggleInteractionMode))
+
+        // Carbon modifier mapping
+        XCTAssertNil(HotkeyKeyCodeCatalog.carbonModifiers(for: [.fn, .option]))
+        XCTAssertEqual(HotkeyKeyCodeCatalog.carbonModifiers(for: [.option, .shift]), 2048 | 512)
+        XCTAssertEqual(HotkeyKeyCodeCatalog.carbonModifiers(for: [.command, .control]), 256 | 4096)
+        XCTAssertEqual(HotkeyKeyCodeCatalog.carbonModifiers(for: []), 0)
+
+        // Legacy v0.4.0 JSON migration
+        let legacyJSON = """
+        {
+          "defaultPrimaryChord": { "keyCode": 49, "modifiers": 1, "displayName": "Fn + Space" },
+          "keyboardOverrides": [],
+          "enablePerKeyboardOverrides": true,
+          "syncWithKarabiner": false
+        }
+        """
+        let migrated = try JSONDecoder().decode(SkydiveHotkeyConfiguration.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(migrated.readSelectedTextChord, .optionShiftR)
+        XCTAssertEqual(migrated.toggleInteractionModeChord, .optionShiftSpace)
+        XCTAssertEqual(migrated.flagLastInteractionChord, .optionShiftF)
+        XCTAssertFalse(migrated.syncWithKarabiner)
+    }
+
+    // MARK: - Apple-Native SelectedTextReader Edge Cases
+
+    func testSelectedTextReaderAXTiersAndClipboardFallback() async {
+        // Tier 1: Direct AX skips pasteboard entirely
+        let pbDirect = MockReaderPasteboard(items: [PasteboardItemSnapshot(payloads: ["public.utf8-plain-text": Data("keep".utf8)])], initialCount: 10)
+        let copyCounter = CopyCallCounter()
+        let directReader = AppleNativeSelectedTextCaptureProvider(
+            axReader: { ("Hello AX Direct", .accessibilityDirect, "Notes") },
+            pasteboard: pbDirect,
+            copyKeystroke: { await copyCounter.increment() }
+        )
+        let r1 = await directReader.captureSelectedText()
+        XCTAssertEqual(r1.text, "Hello AX Direct")
+        XCTAssertEqual(r1.source, .accessibilityDirect)
+        XCTAssertEqual(r1.appName, "Notes")
+        XCTAssertFalse(r1.restoredPasteboard)
+        let directCopies = await copyCounter.count
+        XCTAssertEqual(directCopies, 0)
+
+        // Tier 2 & 3 pass through without clipboard touch
+        let paramReader = AppleNativeSelectedTextCaptureProvider(
+            axReader: { ("Range text", .accessibilityParameterizedRange, "Xcode") },
+            pasteboard: pbDirect,
+            copyKeystroke: { await copyCounter.increment() }
+        )
+        let paramResult = await paramReader.captureSelectedText()
+        XCTAssertEqual(paramResult.source, .accessibilityParameterizedRange)
+
+        let webReader = AppleNativeSelectedTextCaptureProvider(
+            axReader: { ("Safari paragraph", .accessibilityWebMarkerRange, "Safari") },
+            pasteboard: pbDirect,
+            copyKeystroke: { await copyCounter.increment() }
+        )
+        let webResult = await webReader.captureSelectedText()
+        XCTAssertEqual(webResult.source, .accessibilityWebMarkerRange)
+
+        // Tier 4: Clipboard fallback restores multi-UTI clipboard intact
+        let original = [
+            PasteboardItemSnapshot(payloads: [
+                "public.utf8-plain-text": Data("Original clipboard".utf8),
+                "public.html": Data("<b>Original</b>".utf8),
+            ])
+        ]
+        let pbFallback = MockReaderPasteboard(items: original, initialCount: 5)
+        let fallbackReader = AppleNativeSelectedTextCaptureProvider(
+            axReader: { ("", .none, "PDFViewer") },
+            pasteboard: pbFallback,
+            copyKeystroke: {
+                await pbFallback.simulateAppCopy("Copied PDF passage")
+            },
+            pollIntervalNanoseconds: 1_000_000,
+            maxPollAttempts: 3
+        )
+        let r4 = await fallbackReader.captureSelectedText()
+        XCTAssertEqual(r4.text, "Copied PDF passage")
+        XCTAssertEqual(r4.source, .pasteboardCopyFallback)
+        XCTAssertTrue(r4.restoredPasteboard)
+        let restoredAfter = await pbFallback.currentItems
+        XCTAssertEqual(restoredAfter, original)
+
+        // Empty selection: changeCount never moves -> clipboard untouched, returns .none
+        let pbEmpty = MockReaderPasteboard(items: original, initialCount: 7)
+        let emptyReader = AppleNativeSelectedTextCaptureProvider(
+            axReader: { ("", .none, "Finder") },
+            pasteboard: pbEmpty,
+            copyKeystroke: {},
+            pollIntervalNanoseconds: 1_000_000,
+            maxPollAttempts: 2
+        )
+        let rEmpty = await emptyReader.captureSelectedText()
+        XCTAssertTrue(rEmpty.isEmpty)
+        XCTAssertEqual(rEmpty.source, .none)
+        XCTAssertFalse(rEmpty.restoredPasteboard)
+        let restoreCallsEmpty = await pbEmpty.restoreCalls
+        XCTAssertEqual(restoreCallsEmpty, 0)
+
+        // Whitespace-only copied text -> restores clipboard and returns .none
+        let pbWS = MockReaderPasteboard(items: original, initialCount: 9)
+        let wsReader = AppleNativeSelectedTextCaptureProvider(
+            axReader: { ("", .none, "Chrome") },
+            pasteboard: pbWS,
+            copyKeystroke: { await pbWS.simulateAppCopy("   \n\t  ") },
+            pollIntervalNanoseconds: 1_000_000,
+            maxPollAttempts: 2
+        )
+        let rWS = await wsReader.captureSelectedText()
+        XCTAssertTrue(rWS.isEmpty)
+        XCTAssertTrue(rWS.restoredPasteboard)
+        let restoredWS = await pbWS.currentItems
+        XCTAssertEqual(restoredWS, original)
+
+        // Disabled fallback never invokes copyKeystroke
+        let noFallbackCounter = CopyCallCounter()
+        let noFallback = AppleNativeSelectedTextCaptureProvider(
+            axReader: { ("", .none, "Terminal") },
+            pasteboard: pbEmpty,
+            copyKeystroke: { await noFallbackCounter.increment() },
+            allowPasteboardFallback: false
+        )
+        let nfResult = await noFallback.captureSelectedText()
+        XCTAssertTrue(nfResult.isEmpty)
+        let nfCount = await noFallbackCounter.count
+        XCTAssertEqual(nfCount, 0)
+
+        // Throwing copyKeystroke degrades cleanly
+        let throwingReader = AppleNativeSelectedTextCaptureProvider(
+            axReader: { ("", .none, "App") },
+            pasteboard: pbEmpty,
+            copyKeystroke: { throw KeystrokeSynthesisError.accessibilityPermissionRequired }
+        )
+        let throwResult = await throwingReader.captureSelectedText()
+        XCTAssertEqual(throwResult.source, .none)
+    }
+
+    // MARK: - Orchestrator Reader Mode Toggle & Edge Cases
+
+    @MainActor
+    func testOrchestratorReadSelectedTextStartsAndTogglesStop() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("skydive-reader-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let mockTTS = MockToggleSpeechOutput()
+        let mockCapture = MockSelectedTextProvider(nextResult: .empty(appName: "Notes"))
+        let orchestrator = SkydiveOrchestrator(
+            backend: ReaderDummyBackend(),
+            speechInput: ReaderDummySpeechInput(),
+            speechOutput: mockTTS,
+            selectedTextCapture: mockCapture,
+            screenCapture: nil,
+            flightRecorder: InteractionFlightRecorder(rootDirectory: tmp),
+            benchmarksDirectory: tmp
+        )
+
+        // Empty selection is a safe no-op
+        let empty = await orchestrator.handleReadSelectedTextHotkey()
+        XCTAssertTrue(empty.isEmpty)
+        XCTAssertEqual(orchestrator.state.lastOverlayMessage, "No text selected to read")
+        let spokenCount0 = await mockTTS.spokenTexts.count
+        XCTAssertEqual(spokenCount0, 0)
+
+        // Non-empty selection speaks text and enters speaking state
+        await mockCapture.setNext(SelectedTextCaptureResult(text: "Read this aloud.", source: .accessibilityDirect, appName: "Safari"))
+        let captured = await orchestrator.handleReadSelectedTextHotkey()
+        XCTAssertEqual(captured.text, "Read this aloud.")
+        XCTAssertTrue(orchestrator.state.isSpeaking)
+        XCTAssertEqual(orchestrator.state.lastOverlayMessage, "Reading selection (Safari)")
+        let spokenTexts = await mockTTS.spokenTexts
+        XCTAssertEqual(spokenTexts, ["Read this aloud."])
+
+        // Pressing hotkey again while speaking stops playback immediately
+        _ = await orchestrator.handleReadSelectedTextHotkey()
+        XCTAssertFalse(orchestrator.state.isSpeaking)
+        let stopCount = await mockTTS.stopCalls
+        XCTAssertEqual(stopCount, 1)
+    }
+
+    @MainActor
+    func testSecondReadHotkeyDuringCaptureAbortsWithoutSpeaking() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("skydive-reader-cap-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let mockTTS = MockToggleSpeechOutput()
+        let gatedCapture = GatedSelectedTextProvider()
+        let orchestrator = SkydiveOrchestrator(
+            backend: ReaderDummyBackend(),
+            speechInput: ReaderDummySpeechInput(),
+            speechOutput: mockTTS,
+            selectedTextCapture: gatedCapture,
+            screenCapture: nil,
+            flightRecorder: InteractionFlightRecorder(rootDirectory: tmp),
+            benchmarksDirectory: tmp
+        )
+
+        let firstPress = Task { @MainActor in
+            await orchestrator.handleReadSelectedTextHotkey()
+        }
+        await gatedCapture.waitUntilCaptureStarted()
+        XCTAssertTrue(orchestrator.isReadingActiveOrStarting)
+
+        // Second press arrives while captureSelectedText() is still suspended
+        let second = await orchestrator.handleReadSelectedTextHotkey()
+        XCTAssertTrue(second.isEmpty)
+        XCTAssertFalse(orchestrator.isReadingActiveOrStarting)
+        XCTAssertFalse(orchestrator.state.isSpeaking)
+        XCTAssertEqual(orchestrator.state.lastOverlayMessage, "Reading stopped")
+
+        // Now capture resolves with non-empty text -> must NOT start speaking
+        await gatedCapture.resume(with: SelectedTextCaptureResult(text: "Should never be spoken", source: .accessibilityDirect, appName: "Safari"))
+        let firstResult = await firstPress.value
+        XCTAssertTrue(firstResult.isEmpty)
+
+        let spokenTexts = await mockTTS.spokenTexts
+        XCTAssertTrue(spokenTexts.isEmpty)
+        XCTAssertFalse(orchestrator.state.isSpeaking)
+        XCTAssertEqual(orchestrator.fsmContext.phase, .idle)
+        XCTAssertEqual(orchestrator.state.lastOverlayMessage, "Reading stopped")
+    }
+
+    @MainActor
+    func testSecondReadHotkeyWhileSpeakSuspendedStopsAndStaysIdle() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("skydive-reader-spk-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let gatedTTS = GatedSpeechOutput()
+        let capture = MockSelectedTextProvider(
+            nextResult: SelectedTextCaptureResult(text: "Delayed start text.", source: .accessibilityDirect, appName: "Notes")
+        )
+        let orchestrator = SkydiveOrchestrator(
+            backend: ReaderDummyBackend(),
+            speechInput: ReaderDummySpeechInput(),
+            speechOutput: gatedTTS,
+            selectedTextCapture: capture,
+            screenCapture: nil,
+            flightRecorder: InteractionFlightRecorder(rootDirectory: tmp),
+            benchmarksDirectory: tmp
+        )
+
+        let firstPress = Task { @MainActor in
+            await orchestrator.handleReadSelectedTextHotkey()
+        }
+        await gatedTTS.waitUntilSpeakStarted()
+        XCTAssertTrue(orchestrator.isReadingActiveOrStarting)
+        XCTAssertTrue(orchestrator.state.isSpeaking)
+
+        // Second press stops immediately while speak() is still suspended
+        _ = await orchestrator.handleReadSelectedTextHotkey()
+        XCTAssertFalse(orchestrator.state.isSpeaking)
+        XCTAssertFalse(orchestrator.isReadingActiveOrStarting)
+        let stopsAfterPress2 = await gatedTTS.stopCalls
+        XCTAssertGreaterThanOrEqual(stopsAfterPress2, 1)
+
+        // Unwind speak() -> state must remain stopped and idle
+        await gatedTTS.resumeSpeak(stillSpeaking: true)
+        _ = await firstPress.value
+
+        XCTAssertFalse(orchestrator.state.isSpeaking)
+        XCTAssertEqual(orchestrator.fsmContext.phase, .idle)
+        let finalSpeaking = await gatedTTS.isSpeaking
+        XCTAssertFalse(finalSpeaking)
+    }
+
+    @MainActor
+    func testImmediateStopReadingTokenLifecycle() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("skydive-reader-tok-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let mockTTS = MockToggleSpeechOutput()
+        let capture = MockSelectedTextProvider(
+            nextResult: SelectedTextCaptureResult(text: "Hello token stop.", source: .accessibilityDirect, appName: "Xcode")
+        )
+        let orchestrator = SkydiveOrchestrator(
+            backend: ReaderDummyBackend(),
+            speechInput: ReaderDummySpeechInput(),
+            speechOutput: mockTTS,
+            selectedTextCapture: capture,
+            screenCapture: nil,
+            flightRecorder: InteractionFlightRecorder(rootDirectory: tmp),
+            benchmarksDirectory: tmp
+        )
+
+        // Idle -> returns nil
+        XCTAssertNil(orchestrator.beginImmediateStopReadingIfActive())
+
+        // Active speaking -> returns non-nil token and synchronously clears state + FSM phase
+        _ = await orchestrator.handleReadSelectedTextHotkey()
+        XCTAssertTrue(orchestrator.state.isSpeaking)
+        XCTAssertEqual(orchestrator.fsmContext.phase, .speaking(headline: "Reading selection (Xcode)"))
+
+        let token = orchestrator.beginImmediateStopReadingIfActive()
+        XCTAssertNotNil(token)
+        XCTAssertFalse(orchestrator.state.isSpeaking)
+        XCTAssertEqual(orchestrator.fsmContext.phase, .idle)
+        XCTAssertEqual(orchestrator.state.lastOverlayMessage, "Reading stopped")
+
+        if let token {
+            await orchestrator.finishImmediateStopReading(token: token)
+        }
+        let stopCalls = await mockTTS.stopCalls
+        XCTAssertEqual(stopCalls, 1)
+        let ttsSpeaking = await mockTTS.isSpeaking
+        XCTAssertFalse(ttsSpeaking)
+    }
+
+    @MainActor
+    func testReadHotkeyStopsReadSourceAloudAndPreviewAndNaturalCompletionClearsState() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("skydive-reader-src-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let mockTTS = MockToggleSpeechOutput()
+        let orchestrator = SkydiveOrchestrator(
+            backend: MockReaderJSONBackend(),
+            speechInput: ReaderDummySpeechInput(),
+            speechOutput: mockTTS,
+            selectedTextCapture: MockSelectedTextProvider(nextResult: .empty()),
+            screenCapture: nil,
+            flightRecorder: InteractionFlightRecorder(rootDirectory: tmp),
+            benchmarksDirectory: tmp
+        )
+
+        // 1. readSourceAloud() -> read hotkey stops it
+        _ = await orchestrator.readSourceAloud(source: .allSessionsOverview, speakAudio: true)
+        XCTAssertTrue(orchestrator.state.isSpeaking)
+        _ = await orchestrator.handleReadSelectedTextHotkey()
+        XCTAssertFalse(orchestrator.state.isSpeaking)
+        let stopAfterSource = await mockTTS.stopCalls
+        XCTAssertEqual(stopAfterSource, 1)
+
+        // 2. readSourceAloud() natural completion clears state.isSpeaking via speakingMonitorTask
+        _ = await orchestrator.readSourceAloud(source: .allSessionsOverview, speakAudio: true)
+        XCTAssertTrue(orchestrator.state.isSpeaking)
+        await mockTTS.setSpeaking(false)
+        for _ in 0..<15 {
+            if !orchestrator.state.isSpeaking { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertFalse(orchestrator.state.isSpeaking)
+        XCTAssertEqual(orchestrator.fsmContext.phase, .idle)
+
+        // 3. previewSpeechVoice() -> read hotkey stops it
+        await orchestrator.previewSpeechVoice()
+        XCTAssertTrue(orchestrator.state.isSpeaking)
+        _ = await orchestrator.handleReadSelectedTextHotkey()
+        XCTAssertFalse(orchestrator.state.isSpeaking)
+        let stopAfterPreview = await mockTTS.stopCalls
+        XCTAssertEqual(stopAfterPreview, 2)
+    }
+
+    @MainActor
+    func testSupertonic3BackendMultiChunkStopAndGenerationIsolation() async throws {
+        let controller = GatedSupertonic3Controller()
+        let playerSpy = ChunkPlayerSpy()
+        let cfg = Supertonic3ANEConfiguration(
+            modelDirectory: "/nonexistent/supertonic-3-ane",
+            maxChunkCharacters: 45
+        )
+        let backend = Supertonic3NativeANESpeechOutputBackend(
+            configuration: cfg,
+            engineController: controller,
+            testChunkPlayer: { data, gen in
+                await playerSpy.play(data: data, generation: gen)
+            }
+        )
+
+        // Idempotent stop when idle
+        await backend.stopImmediately()
+        await backend.stopImmediately()
+        let idleSpeaking = await backend.isSpeaking
+        XCTAssertFalse(idleSpeaking)
+
+        // Part A: Multi-chunk stop during chunk 0 -> chunks 1 & 2 never play
+        let multiChunkText = "First sentence is long enough to be chunk zero. Second sentence is another distinct chunk. Third sentence should never play aloud."
+        await backend.speak(multiChunkText, rate: nil)
+        await playerSpy.waitUntilPlayedCount(atLeast: 1)
+        let speakingMid = await backend.isSpeaking
+        XCTAssertTrue(speakingMid)
+
+        await backend.stopImmediately()
+        await playerSpy.releaseCurrentPlay()
+        try await Task.sleep(nanoseconds: 80_000_000)
+
+        let playedCountAfterStop = await playerSpy.playedEvents.count
+        XCTAssertEqual(playedCountAfterStop, 1, "Chunks 1 and 2 must never play after stopImmediately()")
+        let speakingAfterStop = await backend.isSpeaking
+        XCTAssertFalse(speakingAfterStop)
+
+        // Part B: Slow synth #1 -> stop -> start #2 -> slow synth #1 finishes late -> must NOT clobber #2
+        await playerSpy.reset()
+        await controller.enableGateForNextSynth()
+        await backend.speak("Old slow session one.", rate: nil)
+        await controller.waitUntilGatedSynthStarted()
+
+        await backend.stopImmediately()
+        await backend.speak(multiChunkText, rate: nil)
+        await playerSpy.waitUntilPlayedCount(atLeast: 1)
+        let gen2 = await playerSpy.playedEvents[0].generation
+
+        // Release old slow synth #1; its defer MUST NOT wipe #2's speakingState or playbackTask
+        await controller.releaseGatedSynth()
+        try await Task.sleep(nanoseconds: 60_000_000)
+
+        let speakingGen2StillAlive = await backend.isSpeaking
+        XCTAssertTrue(speakingGen2StillAlive, "Stale playback #1 defer must not clear active playback #2 state")
+
+        // Now stop #2 -> must cancel #2's loop immediately so chunk 1 never plays
+        await backend.stopImmediately()
+        await playerSpy.releaseCurrentPlay()
+        try await Task.sleep(nanoseconds: 80_000_000)
+
+        let finalEvents = await playerSpy.playedEvents
+        XCTAssertEqual(finalEvents.count, 1)
+        XCTAssertEqual(finalEvents.first?.generation, gen2)
+        let finalSpeaking = await backend.isSpeaking
+        XCTAssertFalse(finalSpeaking)
+    }
+
+    @MainActor
+    func testLocalHTTPBackendMultiChunkStopAndGenerationIsolation() async throws {
+        let fakeWAV = PCM16WAVEncoder.encodeMonoWAV(samples: [0.0, 0.1, -0.1, 0.0], sampleRate: 24_000)
+        let synthGate = SlowHTTPSynthGate(wavData: fakeWAV)
+        let playerSpy = ChunkPlayerSpy()
+        let backend = LocalHTTPNeuralTTSBackend(
+            maxChunkCharacters: 45,
+            firstChunkTargetCharacters: 28,
+            testChunkSynthesizer: { text, _, _ in
+                await synthGate.synthesize(text: text)
+            },
+            testChunkPlayer: { data, gen in
+                await playerSpy.play(data: data, generation: gen)
+            }
+        )
+
+        // Idempotent stop when idle
+        await backend.stopImmediately()
+        await backend.stopImmediately()
+        let idleSpeaking = await backend.isSpeaking
+        XCTAssertFalse(idleSpeaking)
+
+        let multiChunkText = "Alpha chunk one is long enough to stand alone. Beta chunk two should not play after stop. Gamma chunk three must stay silent."
+
+        // Start slow synth #1 -> stop -> start #2 -> release #1 -> #2 remains active and stoppable
+        await synthGate.enableGateForNextCall()
+        await backend.speak("Slow HTTP session one.", rate: nil)
+        await synthGate.waitUntilGatedCallStarted()
+
+        await backend.stopImmediately()
+        await backend.speak(multiChunkText, rate: nil)
+        await playerSpy.waitUntilPlayedCount(atLeast: 1)
+
+        await synthGate.releaseGatedCall()
+        try await Task.sleep(nanoseconds: 60_000_000)
+
+        let speakingStillActive = await backend.isSpeaking
+        XCTAssertTrue(speakingStillActive, "Stale HTTP playback #1 defer must not clear active playback #2")
+
+        await backend.stopImmediately()
+        await playerSpy.releaseCurrentPlay()
+        try await Task.sleep(nanoseconds: 80_000_000)
+
+        let playedAfterStop = await playerSpy.playedEvents.count
+        XCTAssertEqual(playedAfterStop, 1, "Subsequent chunks must never play after stopImmediately()")
+        let speakingAfterStop = await backend.isSpeaking
+        XCTAssertFalse(speakingAfterStop)
+    }
+
+    @MainActor
+    func testAVSpeechOutputBackendIdleStopIsIdempotent() async {
+        let backend = AVSpeechOutputBackend()
+        let before = await backend.isSpeaking
+        XCTAssertFalse(before)
+        await backend.stopImmediately()
+        await backend.stopImmediately()
+        let after = await backend.isSpeaking
+        XCTAssertFalse(after)
+    }
+}
+
+private actor CopyCallCounter {
+    private(set) var count = 0
+    func increment() { count += 1 }
+}
+
+private actor MockReaderPasteboard: PasteboardDriver {
+    private(set) var currentItems: [PasteboardItemSnapshot]
+    private var changeCount: Int
+    private var stringValue: String?
+    private(set) var restoreCalls = 0
+
+    init(items: [PasteboardItemSnapshot], initialCount: Int) {
+        self.currentItems = items
+        self.changeCount = initialCount
+    }
+
+    func currentChangeCount() async -> Int { changeCount }
+    func snapshotItems() async -> [PasteboardItemSnapshot] { currentItems }
+    func writeString(_ text: String) async -> Int {
+        stringValue = text
+        changeCount += 1
+        return changeCount
+    }
+    func readString() async -> String? { stringValue }
+    func simulateAppCopy(_ text: String) {
+        stringValue = text
+        currentItems = [PasteboardItemSnapshot(payloads: ["public.utf8-plain-text": Data(text.utf8)])]
+        changeCount += 1
+    }
+    func restoreItems(_ items: [PasteboardItemSnapshot]) async {
+        restoreCalls += 1
+        currentItems = items
+        changeCount += 1
+    }
+}
+
+private actor MockSelectedTextProvider: SelectedTextCaptureProvider {
+    private var nextResult: SelectedTextCaptureResult
+    init(nextResult: SelectedTextCaptureResult) { self.nextResult = nextResult }
+    func setNext(_ r: SelectedTextCaptureResult) { nextResult = r }
+    func captureSelectedText() async -> SelectedTextCaptureResult { nextResult }
+}
+
+private actor MockToggleSpeechOutput: SpeechOutputBackend {
+    nonisolated let backendName = "Mock TTS"
+    private(set) var spokenTexts: [String] = []
+    private(set) var stopCalls = 0
+    private var speaking = false
+    var isSpeaking: Bool { speaking }
+    func setSpeaking(_ value: Bool) { speaking = value }
+    func speak(_ text: String, rate: Float?) async {
+        spokenTexts.append(text)
+        speaking = true
+    }
+    func stopImmediately() async {
+        stopCalls += 1
+        speaking = false
+    }
+}
+
+private struct ReaderDummyBackend: StochasticModelBackend {
+    let backendName = "Dummy"
+    func checkHealth() async -> StochasticBackendStatus {
+        StochasticBackendStatus(backendName: backendName, isAvailable: false, detail: "dummy")
+    }
+    func generateStructured<T: StructuredGenerable>(
+        _ type: T.Type,
+        request: StochasticGenerationRequest
+    ) async throws -> T {
+        throw StochasticBackendError.invalidResponse("dummy")
+    }
+}
+
+private struct ReaderDummySpeechInput: SpeechInputBackend {
+    let backendName = "Dummy STT"
+    func startListening(onEvent: @escaping @Sendable (SpeechInputEvent) -> Void) async throws {}
+    func stopListening() async {}
+}
+
+private actor GatedSelectedTextProvider: SelectedTextCaptureProvider {
+    private var started = false
+    private var startWaiters: [CheckedContinuation<Void, Never>] = []
+    private var captureContinuation: CheckedContinuation<SelectedTextCaptureResult, Never>?
+
+    func captureSelectedText() async -> SelectedTextCaptureResult {
+        started = true
+        let waiters = startWaiters
+        startWaiters.removeAll()
+        for w in waiters { w.resume() }
+        return await withCheckedContinuation { cont in
+            captureContinuation = cont
+        }
+    }
+
+    func waitUntilCaptureStarted() async {
+        if started { return }
+        await withCheckedContinuation { cont in
+            startWaiters.append(cont)
+        }
+    }
+
+    func resume(with result: SelectedTextCaptureResult) {
+        captureContinuation?.resume(returning: result)
+        captureContinuation = nil
+    }
+}
+
+private actor GatedSpeechOutput: SpeechOutputBackend {
+    nonisolated let backendName = "Gated TTS"
+    private var speaking = false
+    private var speakStarted = false
+    private(set) var stopCalls = 0
+    private var startWaiters: [CheckedContinuation<Void, Never>] = []
+    private var speakContinuation: CheckedContinuation<Bool, Never>?
+
+    var isSpeaking: Bool { speaking }
+
+    func speak(_ text: String, rate: Float?) async {
+        speakStarted = true
+        let waiters = startWaiters
+        startWaiters.removeAll()
+        for w in waiters { w.resume() }
+        let shouldBeSpeaking = await withCheckedContinuation { cont in
+            speakContinuation = cont
+        }
+        speaking = shouldBeSpeaking
+    }
+
+    func waitUntilSpeakStarted() async {
+        if speakStarted { return }
+        await withCheckedContinuation { cont in
+            startWaiters.append(cont)
+        }
+    }
+
+    func resumeSpeak(stillSpeaking: Bool) {
+        speakContinuation?.resume(returning: stillSpeaking)
+        speakContinuation = nil
+    }
+
+    func stopImmediately() async {
+        stopCalls += 1
+        speaking = false
+    }
+}
+
+private struct MockReaderJSONBackend: StochasticModelBackend {
+    let backendName = "MockReaderJSON"
+    func checkHealth() async -> StochasticBackendStatus {
+        StochasticBackendStatus(backendName: backendName, isAvailable: true, detail: "mock")
+    }
+    func generateStructured<T: StructuredGenerable>(
+        _ type: T.Type,
+        request: StochasticGenerationRequest
+    ) async throws -> T {
+        let json = #"{"spokenText":"All sessions look healthy.","headline":"Overview","hasUrgentQuestionOrError":false}"#
+        return try JSONDecoder().decode(T.self, from: Data(json.utf8))
+    }
+}
+
+private actor GatedSupertonic3Controller: Supertonic3ANEEngineControlling {
+    private let wav = PCM16WAVEncoder.encodeMonoWAV(samples: [0.0, 0.2, -0.2, 0.0], sampleRate: 44_100)
+    private var gateNext = false
+    private var gatedStarted = false
+    private var startWaiters: [CheckedContinuation<Void, Never>] = []
+    private var gateContinuation: CheckedContinuation<Void, Never>?
+
+    func prewarm() async {}
+    func unloadModels() async {}
+
+    func enableGateForNextSynth() {
+        gateNext = true
+        gatedStarted = false
+    }
+
+    func waitUntilGatedSynthStarted() async {
+        if gatedStarted { return }
+        await withCheckedContinuation { cont in
+            startWaiters.append(cont)
+        }
+    }
+
+    func releaseGatedSynth() {
+        gateContinuation?.resume()
+        gateContinuation = nil
+    }
+
+    func synthesizeWAV(text: String, voice: String?, speed: Float?) async -> Data? {
+        if gateNext {
+            gateNext = false
+            gatedStarted = true
+            let waiters = startWaiters
+            startWaiters.removeAll()
+            for w in waiters { w.resume() }
+            await withCheckedContinuation { cont in
+                gateContinuation = cont
+            }
+        }
+        return wav
+    }
+}
+
+private actor SlowHTTPSynthGate {
+    private let wavData: Data
+    private var gateNext = false
+    private var gatedStarted = false
+    private var startWaiters: [CheckedContinuation<Void, Never>] = []
+    private var gateContinuation: CheckedContinuation<Void, Never>?
+
+    init(wavData: Data) {
+        self.wavData = wavData
+    }
+
+    func enableGateForNextCall() {
+        gateNext = true
+        gatedStarted = false
+    }
+
+    func waitUntilGatedCallStarted() async {
+        if gatedStarted { return }
+        await withCheckedContinuation { cont in
+            startWaiters.append(cont)
+        }
+    }
+
+    func releaseGatedCall() {
+        gateContinuation?.resume()
+        gateContinuation = nil
+    }
+
+    func synthesize(text: String) async -> Data? {
+        if gateNext {
+            gateNext = false
+            gatedStarted = true
+            let waiters = startWaiters
+            startWaiters.removeAll()
+            for w in waiters { w.resume() }
+            await withCheckedContinuation { cont in
+                gateContinuation = cont
+            }
+        }
+        return wavData
+    }
+}
+
+private actor ChunkPlayerSpy {
+    struct Event: Sendable {
+        let data: Data
+        let generation: UInt64
+    }
+    private(set) var playedEvents: [Event] = []
+    private var countWaiters: [(target: Int, cont: CheckedContinuation<Void, Never>)] = []
+    private var currentPlay: (generation: UInt64, cont: CheckedContinuation<Void, Never>)?
+    private var cancelledGenerations: Set<UInt64> = []
+
+    func reset() {
+        playedEvents.removeAll()
+        cancelledGenerations.removeAll()
+        currentPlay?.cont.resume()
+        currentPlay = nil
+    }
+
+    func play(data: Data, generation: UInt64) async {
+        playedEvents.append(Event(data: data, generation: generation))
+        let ready = countWaiters.filter { playedEvents.count >= $0.target }
+        countWaiters.removeAll { playedEvents.count >= $0.target }
+        for r in ready { r.cont.resume() }
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                if Task.isCancelled || cancelledGenerations.contains(generation) {
+                    cont.resume()
+                    return
+                }
+                currentPlay = (generation: generation, cont: cont)
+            }
+        } onCancel: {
+            Task { await self.cancelPlay(generation: generation) }
+        }
+    }
+
+    func waitUntilPlayedCount(atLeast target: Int) async {
+        if playedEvents.count >= target { return }
+        await withCheckedContinuation { cont in
+            countWaiters.append((target: target, cont: cont))
+        }
+    }
+
+    func cancelPlay(generation: UInt64) {
+        cancelledGenerations.insert(generation)
+        if let active = currentPlay, active.generation == generation {
+            currentPlay = nil
+            active.cont.resume()
+        }
+    }
+
+    func releaseCurrentPlay() {
+        if let active = currentPlay {
+            cancelledGenerations.insert(active.generation)
+            currentPlay = nil
+            active.cont.resume()
+        }
+    }
+}

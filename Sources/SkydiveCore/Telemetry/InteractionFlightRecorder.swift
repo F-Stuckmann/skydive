@@ -142,6 +142,9 @@ public struct InteractionTraceRecord: Codable, Sendable, Equatable, Identifiable
     public let errorMessage: String?
     public let latenciesMs: InteractionLatencyBreakdown
     public var audioWAVPath: String?
+    public var rawMicAudioWAVPath: String?
+    public var systemOutputAudioWAVPath: String?
+    public var audioCaptureDiagnostics: CapturedAudioDiagnostics?
     public var windowPNGPath: String?
     public var flag: InteractionFlagInfo?
     public var expectedCorrection: InteractionExpectedCorrection?
@@ -164,6 +167,9 @@ public struct InteractionTraceRecord: Codable, Sendable, Equatable, Identifiable
         errorMessage: String? = nil,
         latenciesMs: InteractionLatencyBreakdown = InteractionLatencyBreakdown(),
         audioWAVPath: String? = nil,
+        rawMicAudioWAVPath: String? = nil,
+        systemOutputAudioWAVPath: String? = nil,
+        audioCaptureDiagnostics: CapturedAudioDiagnostics? = nil,
         windowPNGPath: String? = nil,
         flag: InteractionFlagInfo? = nil,
         expectedCorrection: InteractionExpectedCorrection? = nil,
@@ -185,6 +191,9 @@ public struct InteractionTraceRecord: Codable, Sendable, Equatable, Identifiable
         self.errorMessage = errorMessage
         self.latenciesMs = latenciesMs
         self.audioWAVPath = audioWAVPath
+        self.rawMicAudioWAVPath = rawMicAudioWAVPath
+        self.systemOutputAudioWAVPath = systemOutputAudioWAVPath
+        self.audioCaptureDiagnostics = audioCaptureDiagnostics
         self.windowPNGPath = windowPNGPath
         self.flag = flag
         self.expectedCorrection = expectedCorrection
@@ -202,6 +211,9 @@ public struct FlaggedInteractionBundle: Codable, Sendable, Equatable {
     public let agentViewMarkdownPath: String
     public let interactionJSONPath: String
     public let pinnedAudioPath: String?
+    public let pinnedRawMicAudioPath: String?
+    public let pinnedSystemOutputAudioPath: String?
+    public let audioCaptureDiagnostics: CapturedAudioDiagnostics?
     public let pinnedImagePath: String?
     public let detectedAnomalies: [String]
     public let suspectedModalities: [FineTuneModality]
@@ -219,6 +231,9 @@ public struct FlaggedInteractionBundle: Codable, Sendable, Equatable {
         agentViewMarkdownPath: String,
         interactionJSONPath: String,
         pinnedAudioPath: String?,
+        pinnedRawMicAudioPath: String? = nil,
+        pinnedSystemOutputAudioPath: String? = nil,
+        audioCaptureDiagnostics: CapturedAudioDiagnostics? = nil,
         pinnedImagePath: String?,
         detectedAnomalies: [String],
         suspectedModalities: [FineTuneModality],
@@ -235,6 +250,9 @@ public struct FlaggedInteractionBundle: Codable, Sendable, Equatable {
         self.agentViewMarkdownPath = agentViewMarkdownPath
         self.interactionJSONPath = interactionJSONPath
         self.pinnedAudioPath = pinnedAudioPath
+        self.pinnedRawMicAudioPath = pinnedRawMicAudioPath
+        self.pinnedSystemOutputAudioPath = pinnedSystemOutputAudioPath
+        self.audioCaptureDiagnostics = audioCaptureDiagnostics
         self.pinnedImagePath = pinnedImagePath
         self.detectedAnomalies = detectedAnomalies
         self.suspectedModalities = suspectedModalities
@@ -552,6 +570,9 @@ public actor InteractionFlightRecorder {
         errorMessage: String?,
         latenciesMs: InteractionLatencyBreakdown,
         audioWAVData: Data? = nil,
+        rawMicWAVData: Data? = nil,
+        systemOutputWAVData: Data? = nil,
+        audioCaptureDiagnostics: CapturedAudioDiagnostics? = nil,
         windowPNGData: Data? = nil,
         harnessSpans: [HarnessStepSpan] = []
     ) -> InteractionTraceRecord {
@@ -563,6 +584,8 @@ public actor InteractionFlightRecorder {
         recentFSMTransitions.removeAll(keepingCapacity: true)
 
         var savedAudioPath: String?
+        var savedRawMicAudioPath: String?
+        var savedSystemOutputAudioPath: String?
         var savedImagePath: String?
 
         let artDir = artifactsDirectoryURL.appendingPathComponent(interactionID)
@@ -571,6 +594,18 @@ public actor InteractionFlightRecorder {
             let wavURL = artDir.appendingPathComponent("utterance.wav")
             if (try? audioWAVData.write(to: wavURL)) != nil {
                 savedAudioPath = wavURL.path
+            }
+        }
+        if let rawMicWAVData, !rawMicWAVData.isEmpty {
+            let rawURL = artDir.appendingPathComponent("raw_mic.wav")
+            if (try? rawMicWAVData.write(to: rawURL)) != nil {
+                savedRawMicAudioPath = rawURL.path
+            }
+        }
+        if let systemOutputWAVData, !systemOutputWAVData.isEmpty {
+            let sysURL = artDir.appendingPathComponent("system_output.wav")
+            if (try? systemOutputWAVData.write(to: sysURL)) != nil {
+                savedSystemOutputAudioPath = sysURL.path
             }
         }
         if let windowPNGData, !windowPNGData.isEmpty {
@@ -596,6 +631,9 @@ public actor InteractionFlightRecorder {
             errorMessage: errorMessage,
             latenciesMs: latenciesMs,
             audioWAVPath: savedAudioPath,
+            rawMicAudioWAVPath: savedRawMicAudioPath,
+            systemOutputAudioWAVPath: savedSystemOutputAudioPath,
+            audioCaptureDiagnostics: audioCaptureDiagnostics,
             windowPNGPath: savedImagePath,
             promptContractVersion: CanonicalPromptContractRegistry.canonicalVersion,
             harnessSpans: harnessSpans.isEmpty ? nil : harnessSpans
@@ -763,6 +801,26 @@ public actor InteractionFlightRecorder {
             target.audioWAVPath = destAudio.path
         }
 
+        var pinnedRawMicAudioPath: String?
+        if let srcRawMic = target.rawMicAudioWAVPath, FileManager.default.fileExists(atPath: srcRawMic) {
+            let destRawMic = bundleDir.appendingPathComponent("raw_mic.wav")
+            if srcRawMic != destRawMic.path && !FileManager.default.fileExists(atPath: destRawMic.path) {
+                try? FileManager.default.copyItem(atPath: srcRawMic, toPath: destRawMic.path)
+            }
+            pinnedRawMicAudioPath = destRawMic.path
+            target.rawMicAudioWAVPath = destRawMic.path
+        }
+
+        var pinnedSystemOutputAudioPath: String?
+        if let srcSys = target.systemOutputAudioWAVPath, FileManager.default.fileExists(atPath: srcSys) {
+            let destSys = bundleDir.appendingPathComponent("system_output.wav")
+            if srcSys != destSys.path && !FileManager.default.fileExists(atPath: destSys.path) {
+                try? FileManager.default.copyItem(atPath: srcSys, toPath: destSys.path)
+            }
+            pinnedSystemOutputAudioPath = destSys.path
+            target.systemOutputAudioWAVPath = destSys.path
+        }
+
         var pinnedImagePath: String?
         if let srcImg = target.windowPNGPath, FileManager.default.fileExists(atPath: srcImg) {
             let destImg = bundleDir.appendingPathComponent("window.png")
@@ -871,6 +929,9 @@ public actor InteractionFlightRecorder {
             agentViewMarkdownPath: mdURL.path,
             interactionJSONPath: jsonURL.path,
             pinnedAudioPath: pinnedAudioPath,
+            pinnedRawMicAudioPath: pinnedRawMicAudioPath,
+            pinnedSystemOutputAudioPath: pinnedSystemOutputAudioPath,
+            audioCaptureDiagnostics: target.audioCaptureDiagnostics,
             pinnedImagePath: pinnedImagePath,
             detectedAnomalies: diagnosis.anomalies,
             suspectedModalities: diagnosis.suspectedModalities,
@@ -1033,7 +1094,10 @@ public actor InteractionFlightRecorder {
 
         ## Pinned Multimodal Artifacts
         - **Interaction JSON**: `\(bundleDir.appendingPathComponent("interaction.json").path)`
-        - **Audio WAV (16 kHz)**: `\(record.audioWAVPath ?? "not captured")`
+        - **Audio WAV (16 kHz, STT Input)**: `\(record.audioWAVPath ?? "not captured")`
+        - **Raw Mic WAV (pre-isolation)**: `\(record.rawMicAudioWAVPath ?? "not captured")`
+        - **System Speaker WAV (aligned reference)**: `\(record.systemOutputAudioWAVPath ?? "not captured")`
+        - **Audio Diagnostics**: `mode=\(record.audioCaptureDiagnostics?.audioProcessingMode ?? "raw")`, `output=\(record.audioCaptureDiagnostics?.outputDeviceName ?? "unknown") (\(record.audioCaptureDiagnostics?.outputTransport ?? "unknown"))`, `sysPeak=\(record.audioCaptureDiagnostics?.systemOutputPeakDBFS.map { String(format: "%.1fdBFS", $0) } ?? "n/a")`, `offset=\(record.audioCaptureDiagnostics?.systemOutputAlignmentOffsetMs.map { String(format: "%+.1fms", $0) } ?? "n/a")`
         - **Window PNG**: `\(record.windowPNGPath ?? "not captured")`
 
         ## Agent Reproduce & Promote Commands

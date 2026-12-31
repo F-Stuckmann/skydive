@@ -379,6 +379,21 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
             missingFiles: []
         )
 
+        let missingTTS = ModelArtifactStatus(
+            descriptor: .supertonic3ANE,
+            isInstalled: false,
+            installedDirectoryPath: nil,
+            resolvedSource: .missing,
+            missingFiles: ["ve_unroll8_fp16.mlmodelc"]
+        )
+        let installedTTS = ModelArtifactStatus(
+            descriptor: .supertonic3ANE,
+            isInstalled: true,
+            installedDirectoryPath: "/models/supertonic-3-ane",
+            resolvedSource: .userModelsStore,
+            missingFiles: []
+        )
+
         let missingVAD = ModelArtifactStatus(
             descriptor: .sileroVAD,
             isInstalled: false,
@@ -395,26 +410,26 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
         )
 
         // All missing, not suppressed
-        XCTAssertTrue(StartupModelPromptPolicy.shouldPresentPrompt(statuses: [missingCohere, missingLLM, missingVAD], userSuppressed: false))
+        XCTAssertTrue(StartupModelPromptPolicy.shouldPresentPrompt(statuses: [missingCohere, missingLLM, missingTTS, missingVAD], userSuppressed: false))
         XCTAssertEqual(
-            StartupModelPromptPolicy.defaultSelectedModelIDs(from: [missingCohere, missingLLM, missingVAD]),
-            [.cohere2NanoANE, .qwen3Instruct1_7BQ4, .sileroVAD]
+            StartupModelPromptPolicy.defaultSelectedModelIDs(from: [missingCohere, missingLLM, missingTTS, missingVAD]),
+            [.cohere2NanoANE, .qwen3Instruct1_7BQ4, .supertonic3ANE, .sileroVAD]
         )
         XCTAssertEqual(
-            StartupModelPromptPolicy.estimatedDownloadMB(for: [.cohere2NanoANE, .qwen3Instruct1_7BQ4, .sileroVAD, .cohere2NanoANE]),
-            870 + 950 + 1
+            StartupModelPromptPolicy.estimatedDownloadMB(for: [.cohere2NanoANE, .qwen3Instruct1_7BQ4, .supertonic3ANE, .sileroVAD, .cohere2NanoANE]),
+            870 + 950 + 400 + 1
         )
 
         // Partially missing
-        XCTAssertTrue(StartupModelPromptPolicy.shouldPresentPrompt(statuses: [installedCohere, missingLLM, installedVAD], userSuppressed: false))
+        XCTAssertTrue(StartupModelPromptPolicy.shouldPresentPrompt(statuses: [installedCohere, missingLLM, installedTTS, installedVAD], userSuppressed: false))
         XCTAssertEqual(
-            StartupModelPromptPolicy.defaultSelectedModelIDs(from: [installedCohere, missingLLM, installedVAD]),
+            StartupModelPromptPolicy.defaultSelectedModelIDs(from: [installedCohere, missingLLM, installedTTS, installedVAD]),
             [.qwen3Instruct1_7BQ4]
         )
 
         // All installed
-        XCTAssertFalse(StartupModelPromptPolicy.shouldPresentPrompt(statuses: [installedCohere, installedLLM, installedVAD], userSuppressed: false))
-        XCTAssertEqual(StartupModelPromptPolicy.defaultSelectedModelIDs(from: [installedCohere, installedLLM, installedVAD]), [])
+        XCTAssertFalse(StartupModelPromptPolicy.shouldPresentPrompt(statuses: [installedCohere, installedLLM, installedTTS, installedVAD], userSuppressed: false))
+        XCTAssertEqual(StartupModelPromptPolicy.defaultSelectedModelIDs(from: [installedCohere, installedLLM, installedTTS, installedVAD]), [])
 
         // Suppressed or empty
         XCTAssertFalse(StartupModelPromptPolicy.shouldPresentPrompt(statuses: [missingCohere, missingLLM], userSuppressed: true))
@@ -548,6 +563,102 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
         }
         XCTAssertTrue(swiftBuildLines.contains { $0.contains("--product skydive-app") })
         XCTAssertTrue(swiftBuildLines.contains { $0.contains("--product skydive") && !$0.contains("--product skydive-app") })
+    }
+
+    func testLocalDevBuildAheadOfGitHubHeadNeverAutoDowngrades() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let localSHA = "581315e296f22ca75102bba29011a3fe745e1116"
+        let olderRemoteSHA = "830e17227592f12dbea30a80a427b887d71c8ea6"
+        let olderHead = GitCommitInfo(sha: olderRemoteSHA, message: "Older GitHub master", date: "2026-12-30T20:00:00Z")
+        let olderManifest = NightlyReleaseManifest(
+            tag: "nightly",
+            version: "0.4.0",
+            commit: "830e172",
+            fullCommit: olderRemoteSHA,
+            publishedAt: "2026-12-30T20:05:00Z",
+            assetName: "Skydive-nightly-macos-arm64.zip",
+            sha256: String(repeating: "b", count: 64)
+        )
+
+        // 1. Local dev ahead via git merge-base --is-ancestor (exitCode 0) -> .upToDate, never downgrades.
+        let aheadUpdater = SkydiveUpdateManager(
+            buildInfo: SkydiveBuildInfo(version: "0.5.1", buildNumber: "2", gitCommit: localSHA, repoRootPath: dir.path),
+            transport: MockGitHubTransport(
+                latestRelease: nil,
+                nightlyManifest: olderManifest,
+                headCommit: olderHead,
+                fileData: [:],
+                dataByURL: [:]
+            ),
+            shell: MockShellRunner(
+                outputs: ["merge-base --is-ancestor": ShellCommandResult(exitCode: 0, stdout: "")],
+                swiftToolchainAvailable: true
+            )
+        )
+        let aheadPlan = try await aheadUpdater.checkForUpdates(channel: .head)
+        XCTAssertFalse(aheadPlan.hasUpdate)
+        if case .upToDate(_, _, _, let detail) = aheadPlan.strategy {
+            XCTAssertTrue(detail.contains("ahead of GitHub Head"), "Unexpected detail: \(detail)")
+        } else {
+            XCTFail("Expected .upToDate when local dev is ahead, got \(aheadPlan.strategy)")
+        }
+
+        // 2. Remote genuinely newer (same version, merge-base exitCode 1) -> .sourceTarballBuild triggers update.
+        let behindUpdater = SkydiveUpdateManager(
+            buildInfo: SkydiveBuildInfo(version: "0.4.0", buildNumber: "2", gitCommit: localSHA, repoRootPath: dir.path),
+            transport: MockGitHubTransport(
+                latestRelease: nil,
+                nightlyManifest: nil,
+                headCommit: olderHead,
+                fileData: [:],
+                dataByURL: [:]
+            ),
+            shell: MockShellRunner(
+                outputs: ["merge-base --is-ancestor": ShellCommandResult(exitCode: 1, stdout: "")],
+                swiftToolchainAvailable: true
+            )
+        )
+        let behindPlan = try await behindUpdater.checkForUpdates(channel: .head)
+        XCTAssertTrue(behindPlan.hasUpdate)
+
+        // 3. forceReinstall: true overrides ahead guard.
+        let forcedPlan = try await aheadUpdater.checkForUpdates(channel: .head, forceReinstall: true)
+        XCTAssertTrue(forcedPlan.hasUpdate)
+
+        // 4. Higher local SemanticVersion (0.5.1 > 0.4.0) blocks downgrade even with no repoRootPath.
+        let newerSemVerUpdater = SkydiveUpdateManager(
+            buildInfo: SkydiveBuildInfo(version: "0.5.1", buildNumber: "2", gitCommit: localSHA, repoRootPath: nil),
+            transport: MockGitHubTransport(
+                latestRelease: nil,
+                nightlyManifest: olderManifest,
+                headCommit: olderHead,
+                fileData: [:],
+                dataByURL: [:]
+            ),
+            shell: MockShellRunner(swiftToolchainAvailable: false)
+        )
+        let newerSemVerPlan = try await newerSemVerUpdater.checkForUpdates(channel: .head)
+        XCTAssertFalse(newerSemVerPlan.hasUpdate)
+    }
+
+    func testLocalDevAndInstallScriptsEnforceSingleCanonicalAppBundleRule() throws {
+        let testFileURL = URL(fileURLWithPath: #filePath)
+        let repoRoot = testFileURL.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+
+        let buildScript = try String(contentsOf: repoRoot.appendingPathComponent("scripts/build_app_bundle.sh"), encoding: .utf8)
+        XCTAssertTrue(buildScript.contains("if [[ -w \"/Applications\" ]]; then"))
+        XCTAssertTrue(buildScript.contains("INSTALL_DIR=\"/Applications\""))
+        XCTAssertTrue(buildScript.contains("launchctl bootout"))
+        XCTAssertTrue(buildScript.contains("rm -rf \"${OTHER_APP}\""))
+        XCTAssertTrue(buildScript.contains("pkill -f 'skydive-update-'"))
+
+        let installScript = try String(contentsOf: repoRoot.appendingPathComponent("scripts/install.sh"), encoding: .utf8)
+        XCTAssertTrue(installScript.contains("--local-dev"))
+        XCTAssertTrue(installScript.contains("if [[ -w \"/Applications\" ]]; then"))
+        XCTAssertTrue(installScript.contains("rm -rf \"${OTHER_APP}\""))
+        XCTAssertTrue(installScript.contains("exec \"${BUILD_DEV_SCRIPT}\""))
     }
 
     // MARK: - 6. UpdateChannel, GitCommitMatcher, GitHubPublicParsers, SkydiveUpdateManager & DetachedAppSwapScriptBuilder
@@ -1674,7 +1785,7 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
         }
         XCTAssertTrue(fm.fileExists(atPath: retiredDir.path), "Retired Whisper model must be preserved if Cohere fails")
 
-        // Case 2: All 3 active defaults already installed -> downloadDefaultModels auto-prunes retired Whisper dir.
+        // Case 2: All 4 active defaults already installed -> downloadDefaultModels auto-prunes retired Whisper dir.
         let cohereDir = modelsDir.appendingPathComponent(DefaultModelID.cohere2NanoANE.rawValue, isDirectory: true)
         for rel in DefaultModelDescriptor.cohere2NanoANE.requiredRelativeFiles {
             let dst = cohereDir.appendingPathComponent(rel)
@@ -1689,6 +1800,16 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
         try fm.createDirectory(at: llmDir, withIntermediateDirectories: true)
         for rel in DefaultModelDescriptor.qwen3Instruct1_7BQ4.requiredRelativeFiles {
             try Data("ok".utf8).write(to: llmDir.appendingPathComponent(rel))
+        }
+        let ttsDir = modelsDir.appendingPathComponent(DefaultModelID.supertonic3ANE.rawValue, isDirectory: true)
+        for rel in DefaultModelDescriptor.supertonic3ANE.requiredRelativeFiles {
+            let dst = ttsDir.appendingPathComponent(rel)
+            if rel.hasSuffix(".mlmodelc") {
+                try fm.createDirectory(at: dst, withIntermediateDirectories: true)
+            } else {
+                try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data("ok".utf8).write(to: dst)
+            }
         }
         let vadDir = modelsDir.appendingPathComponent(DefaultModelID.sileroVAD.rawValue, isDirectory: true)
         for rel in DefaultModelDescriptor.sileroVAD.requiredRelativeFiles {
@@ -1707,7 +1828,247 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
         XCTAssertEqual(noopTransport.downloadCallCount, 0)
         XCTAssertTrue(fm.fileExists(atPath: cohereDir.path))
         XCTAssertTrue(fm.fileExists(atPath: llmDir.path))
+        XCTAssertTrue(fm.fileExists(atPath: ttsDir.path))
         XCTAssertTrue(fm.fileExists(atPath: vadDir.path))
+    }
+
+    // MARK: - Canonical NativeModelRegistry Interface & Supertonic 3 Clean Install
+
+    func testNativeModelRegistryInterfaceAndCleanInstallContract() async throws {
+        let reg = NativeModelRegistry.defaultRegistry
+        XCTAssertEqual(reg.handlers.map(\.id), DefaultModelID.allCases)
+        XCTAssertEqual(Set(reg.handlers.map(\.id)).count, DefaultModelID.allCases.count)
+        for handler in reg.handlers {
+            XCTAssertFalse(handler.cliAliases.isEmpty, "Handler \(handler.id.rawValue) must declare CLI aliases")
+        }
+
+        // CLI alias resolution (case/whitespace insensitive + unknown/empty)
+        XCTAssertEqual(reg.resolveCLIAlias("cohere"), .cohere2NanoANE)
+        XCTAssertEqual(reg.resolveCLIAlias("  STT "), .cohere2NanoANE)
+        XCTAssertEqual(reg.resolveCLIAlias("llm"), .qwen3Instruct1_7BQ4)
+        XCTAssertEqual(reg.resolveCLIAlias("supertonic"), .supertonic3ANE)
+        XCTAssertEqual(reg.resolveCLIAlias("TTS"), .supertonic3ANE)
+        XCTAssertEqual(reg.resolveCLIAlias("voice"), .supertonic3ANE)
+        XCTAssertEqual(reg.resolveCLIAlias("supertonic-3-ane"), .supertonic3ANE)
+        XCTAssertEqual(reg.resolveCLIAlias("silero-vad"), .sileroVAD)
+        XCTAssertNil(reg.resolveCLIAlias(""))
+        XCTAssertNil(reg.resolveCLIAlias("   "))
+        XCTAssertNil(reg.resolveCLIAlias("unknown-model"))
+
+        // Post-stage completeness gate refuses atomic swap on incomplete staging without clobbering existing install
+        struct IncompleteHandler: NativeModelHandler {
+            let id: DefaultModelID = .supertonic3ANE
+            let descriptor: DefaultModelDescriptor = .supertonic3ANE
+            let cliAliases: [String] = ["supertonic"]
+            let modelRelativeSubpath: String = Supertonic3ANEConfiguration.defaultModelSubpath
+            let legacyRelativePath: String = Supertonic3ANEConfiguration.defaultRelativeDirectory
+
+            func stageCleanInstall(
+                into stagingDir: URL,
+                context: NativeModelInstallContext,
+                onProgress: @escaping @Sendable (ModelDownloadProgress) -> Void
+            ) async throws {
+                try Data("partial".utf8).write(to: stagingDir.appendingPathComponent("unicode_indexer.json"))
+            }
+        }
+
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let modelsDir = dir.appendingPathComponent("models", isDirectory: true)
+        let targetDir = modelsDir.appendingPathComponent("supertonic-3-ane", isDirectory: true)
+        try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+        let sentinelURL = targetDir.appendingPathComponent("sentinel.txt")
+        try Data("keep-me".utf8).write(to: sentinelURL)
+
+        let manager = SkydiveModelManager(
+            transport: MockModelDownloadTransport(jsonResponses: [:], fileResponses: [:]),
+            environment: [
+                "SKYDIVE_MODELS_DIR": modelsDir.path,
+                "SKYDIVE_REPO_ROOT": dir.appendingPathComponent("no-repo").path,
+            ],
+            registry: NativeModelRegistry(handlers: [IncompleteHandler()])
+        )
+        do {
+            _ = try await manager.downloadModel(.supertonic3ANE, force: true)
+            XCTFail("Expected incompleteInstall error")
+        } catch let err as ModelDownloadError {
+            guard case .incompleteInstall(_, let missing) = err else {
+                return XCTFail("Expected incompleteInstall, got \(err)")
+            }
+            XCTAssertTrue(missing.contains("ve_unroll8_fp16.mlmodelc"))
+            XCTAssertFalse(missing.contains("unicode_indexer.json"))
+        }
+        // Existing install untouched & zero leftover .staging-* directories
+        XCTAssertEqual(try Data(contentsOf: sentinelURL), Data("keep-me".utf8))
+        let leftovers = (try? FileManager.default.contentsOfDirectory(atPath: modelsDir.path)) ?? []
+        XCTAssertTrue(leftovers.filter { $0.hasPrefix(".staging-") }.isEmpty)
+    }
+
+    func testSupertonic3ANEModelManagerCleanInstallDownloadAndEdgeCases() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let modelsDir = dir.appendingPathComponent("models", isDirectory: true)
+        let noRepo = dir.appendingPathComponent("no-repo").path
+        let env = [
+            "SKYDIVE_MODELS_DIR": modelsDir.path,
+            "SKYDIVE_REPO_ROOT": noRepo,
+        ]
+
+        // 1. Missing status lists all 10 required artifacts
+        let emptyMgr = SkydiveModelManager(
+            transport: MockModelDownloadTransport(jsonResponses: [:], fileResponses: [:]),
+            environment: env
+        )
+        let missing = emptyMgr.status(for: .supertonic3ANE)
+        XCTAssertFalse(missing.isInstalled)
+        XCTAssertEqual(missing.missingFiles, Supertonic3ANEConfiguration.requiredRelativeFiles)
+
+        // 2. Default clean install via Supertone/supertonic-3 with injected pure-Swift converter
+        let indexerData = Data("[0,1,2]".utf8)
+        let styleData = Data("{\"style_ttl\":{},\"style_dp\":{}}".utf8)
+        let onnxData = Data("fake-onnx".utf8)
+        let indexerSHA = SHA256.hash(data: indexerData).map { String(format: "%02x", $0) }.joined()
+        let styleSHA = SHA256.hash(data: styleData).map { String(format: "%02x", $0) }.joined()
+        let onnxSHA = SHA256.hash(data: onnxData).map { String(format: "%02x", $0) }.joined()
+
+        let onnxTreeJSON = """
+        [
+          {"type":"file","path":"onnx/unicode_indexer.json","size":\(indexerData.count),"lfs":{"oid":"\(indexerSHA)"}},
+          {"type":"file","path":"onnx/duration_predictor.onnx","size":\(onnxData.count),"lfs":{"oid":"\(onnxSHA)"}},
+          {"type":"file","path":"onnx/text_encoder.onnx","size":\(onnxData.count),"lfs":{"oid":"\(onnxSHA)"}},
+          {"type":"file","path":"onnx/vector_estimator.onnx","size":\(onnxData.count),"lfs":{"oid":"\(onnxSHA)"}},
+          {"type":"file","path":"onnx/vocoder.onnx","size":\(onnxData.count),"lfs":{"oid":"\(onnxSHA)"}}
+        ]
+        """
+        let stylesTreeJSON = """
+        [
+          {"type":"file","path":"voice_styles/F4.json","size":\(styleData.count),"lfs":{"oid":"\(styleSHA)"}}
+        ]
+        """
+
+        let transport = MockModelDownloadTransport(
+            jsonResponses: [
+                "Supertone/supertonic-3/tree/main/onnx": (Data(onnxTreeJSON.utf8), 200),
+                "Supertone/supertonic-3/tree/main/voice_styles": (Data(stylesTreeJSON.utf8), 200),
+            ],
+            fileResponses: [
+                "resolve/main/onnx/unicode_indexer.json": indexerData,
+                "resolve/main/voice_styles/F4.json": styleData,
+                "resolve/main/onnx/duration_predictor.onnx": onnxData,
+                "resolve/main/onnx/text_encoder.onnx": onnxData,
+                "resolve/main/onnx/vector_estimator.onnx": onnxData,
+                "resolve/main/onnx/vocoder.onnx": onnxData,
+            ]
+        )
+
+        let fakeHandler = Supertonic3ANEModelHandler { onnxDir, outDir, onProgress in
+            let fm = FileManager.default
+            for fn in Supertonic3ANEModelHandler.onnxFiles {
+                XCTAssertTrue(fm.fileExists(atPath: onnxDir.appendingPathComponent(fn).path))
+            }
+            for rel in ["DurationPredictor_v2.mlmodelc", "TextEncoder_v2.mlmodelc", "CondPrecompute_v2.mlmodelc", "ve_unroll8_fp16.mlmodelc", "Vocoder_v2.mlmodelc"] {
+                try fm.createDirectory(at: outDir.appendingPathComponent(rel), withIntermediateDirectories: true)
+            }
+            for bin in ["dp_char_embed.bin", "te_char_embed.bin", "rope_theta.bin"] {
+                try Data([1, 2, 3, 4]).write(to: outDir.appendingPathComponent(bin))
+            }
+            onProgress?(1.0, "ok")
+        }
+
+        let mgr = SkydiveModelManager(
+            transport: transport,
+            environment: env,
+            registry: NativeModelRegistry(handlers: [fakeHandler])
+        )
+        let installed = try await mgr.downloadModel(.supertonic3ANE, force: false)
+        XCTAssertTrue(installed.isInstalled, "Missing: \(installed.missingFiles)")
+        XCTAssertEqual(installed.resolvedSource, .userModelsStore)
+        let installedDir = modelsDir.appendingPathComponent("supertonic-3-ane", isDirectory: true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: installedDir.appendingPathComponent(".onnx-staging").path))
+
+        // Idempotent skip when force == false
+        let callsAfterFirst = transport.downloadCallCount
+        let skipped = try await mgr.downloadModel(.supertonic3ANE, force: false)
+        XCTAssertTrue(skipped.isInstalled)
+        XCTAssertEqual(transport.downloadCallCount, callsAfterFirst)
+
+        // 3. Checksum mismatch aborts cleanly without replacing target or leaking .staging-*
+        let badModelsDir = dir.appendingPathComponent("bad-st3", isDirectory: true)
+        let badOnnxTree = """
+        [{"type":"file","path":"onnx/duration_predictor.onnx","size":\(onnxData.count),"lfs":{"oid":"\(String(repeating: "0", count: 64))"}}]
+        """
+        let badTransport = MockModelDownloadTransport(
+            jsonResponses: [
+                "Supertone/supertonic-3/tree/main/onnx": (Data(badOnnxTree.utf8), 200),
+                "Supertone/supertonic-3/tree/main/voice_styles": (Data(stylesTreeJSON.utf8), 200),
+            ],
+            fileResponses: [
+                "resolve/main/onnx/unicode_indexer.json": indexerData,
+                "resolve/main/voice_styles/F4.json": styleData,
+                "resolve/main/onnx/duration_predictor.onnx": onnxData,
+            ]
+        )
+        let badMgr = SkydiveModelManager(
+            transport: badTransport,
+            environment: ["SKYDIVE_MODELS_DIR": badModelsDir.path, "SKYDIVE_REPO_ROOT": noRepo],
+            registry: NativeModelRegistry(handlers: [fakeHandler])
+        )
+        do {
+            _ = try await badMgr.downloadModel(.supertonic3ANE, force: true)
+            XCTFail("Expected checksumMismatch")
+        } catch let err as ModelDownloadError {
+            guard case .checksumMismatch = err else {
+                return XCTFail("Expected checksumMismatch, got \(err)")
+            }
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: badModelsDir.appendingPathComponent("supertonic-3-ane").path))
+        let badLeftovers = (try? FileManager.default.contentsOfDirectory(atPath: badModelsDir.path)) ?? []
+        XCTAssertTrue(badLeftovers.filter { $0.hasPrefix(".staging-") }.isEmpty)
+
+        // 4. Precompiled HF repo override (SKYDIVE_SUPERTONIC3_V2_HF_REPO)
+        let hfModelsDir = dir.appendingPathComponent("hf-st3", isDirectory: true)
+        let hfEntries = Supertonic3ANEConfiguration.requiredRelativeFiles.map { rel in
+            let filePath = rel.hasSuffix(".mlmodelc") ? "supertonic-3-ane/\(rel)/model.mil" : "supertonic-3-ane/\(rel)"
+            return "{\"type\":\"file\",\"path\":\"\(filePath)\",\"size\":2}"
+        }.joined(separator: ",")
+        var hfFiles: [String: Data] = [:]
+        for rel in Supertonic3ANEConfiguration.requiredRelativeFiles {
+            let key = rel.hasSuffix(".mlmodelc") ? "supertonic-3-ane/\(rel)/model.mil" : "supertonic-3-ane/\(rel)"
+            hfFiles[key] = Data("ok".utf8)
+        }
+        let hfTransport = MockModelDownloadTransport(
+            jsonResponses: ["example/st3-v2/tree/main/supertonic-3-ane": (Data("[\(hfEntries)]".utf8), 200)],
+            fileResponses: hfFiles
+        )
+        let hfMgr = SkydiveModelManager(
+            transport: hfTransport,
+            environment: [
+                "SKYDIVE_MODELS_DIR": hfModelsDir.path,
+                "SKYDIVE_REPO_ROOT": noRepo,
+                "SKYDIVE_SUPERTONIC3_V2_HF_REPO": "example/st3-v2",
+            ]
+        )
+        let hfInstalled = try await hfMgr.downloadModel(.supertonic3ANE, force: true)
+        XCTAssertTrue(hfInstalled.isInstalled, "Missing: \(hfInstalled.missingFiles)")
+
+        // 5. Missing required F4.json fails cleanly without installing
+        let noF4Dir = dir.appendingPathComponent("nof4-st3", isDirectory: true)
+        let noF4Transport = MockModelDownloadTransport(
+            jsonResponses: [:],
+            fileResponses: ["resolve/main/onnx/unicode_indexer.json": indexerData]
+        )
+        let noF4Mgr = SkydiveModelManager(
+            transport: noF4Transport,
+            environment: ["SKYDIVE_MODELS_DIR": noF4Dir.path, "SKYDIVE_REPO_ROOT": noRepo],
+            registry: NativeModelRegistry(handlers: [fakeHandler])
+        )
+        do {
+            _ = try await noF4Mgr.downloadModel(.supertonic3ANE, force: true)
+            XCTFail("Expected HTTP error when F4.json is missing")
+        } catch {
+            // expected
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: noF4Dir.appendingPathComponent("supertonic-3-ane").path))
     }
 }
 

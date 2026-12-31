@@ -5,9 +5,16 @@ set -euo pipefail
 # Downloads the latest release bundle (or installs from --from-local-zip),
 # verifies SHA-256, installs Skydive.app atomically, applies persistent local
 # code signing if ad-hoc signed, links the `skydive` CLI, downloads default
-# local models (Cohere Transcribe 2 Nano Pure-ANE + Qwen3-1.7B-4bit Metal+ANE + Silero VAD v6.2),
+# local models (Cohere Transcribe 2 Nano Pure-ANE + Qwen3-1.7B-4bit Metal+ANE + Supertonic 3 TTS ANE + Silero VAD v6.2),
 # installs the LaunchAgent, and launches Skydive.
 
+# Canonical single-install rule:
+#   - Default destination is /Applications/Skydive.app when writable, else ~/Applications/Skydive.app.
+#   - Local dev builds (`--local-dev` or `scripts/build_app_bundle.sh`) overwrite the GitHub package
+#     at the canonical destination and remove any duplicate copy in the other Applications folder.
+#   - GitHub installs also prune any duplicate copy in the other Applications folder.
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 VERSION="latest"
 CHANNEL=""
 EXPLICIT_CHANNEL="0"
@@ -18,6 +25,8 @@ else
   INSTALL_DIR="${HOME}/Applications"
 fi
 FROM_LOCAL_ZIP=""
+LOCAL_DEV="0"
+DEBUG_BUILD="0"
 SKIP_MODELS="0"
 LOW_MEMORY="0"
 INSTALL_LAUNCH_AGENT="1"
@@ -46,6 +55,14 @@ while [[ $# -gt 0 ]]; do
       FROM_LOCAL_ZIP="$2"
       shift 2
       ;;
+    --local-dev)
+      LOCAL_DEV="1"
+      shift
+      ;;
+    --debug)
+      DEBUG_BUILD="1"
+      shift
+      ;;
     --skip-models)
       SKIP_MODELS="1"
       shift
@@ -70,8 +87,10 @@ Usage: install.sh [options]
   --repo <owner/repo>             GitHub repository (default: F-Stuckmann/skydive)
   --install-dir <dir>       Install destination (default: /Applications if writable else ~/Applications)
   --from-local-zip <path>   Install offline from a local Skydive-*.zip release bundle
+  --local-dev               Build local checkout & overwrite canonical Skydive.app (prunes duplicates)
+  --debug                   With --local-dev, build debug configuration instead of release
   --low-memory              Enable ≤ 4 GB Low-Memory Mode (Cohere 2 Nano Pure-ANE)
-  --skip-models             Skip downloading default Cohere 2 Nano ANE & Qwen3-1.7B-4bit models
+  --skip-models             Skip downloading default Cohere 2 Nano ANE, Qwen3-1.7B-4bit, Supertonic 3 TTS ANE & Silero VAD models
   --no-launch-agent         Do not register com.skydive.macos LaunchAgent
   --no-launch               Do not launch Skydive.app after installation
 USAGE
@@ -83,6 +102,26 @@ USAGE
       ;;
   esac
 done
+
+if [[ "${LOCAL_DEV}" == "1" ]]; then
+  BUILD_DEV_SCRIPT="${SCRIPT_DIR}/build_app_bundle.sh"
+  if [[ ! -x "${BUILD_DEV_SCRIPT}" ]]; then
+    echo "--local-dev requires ${BUILD_DEV_SCRIPT}" >&2
+    exit 1
+  fi
+  BUILD_DEV_ARGS=(--install-dir "${INSTALL_DIR}")
+  if [[ "${DEBUG_BUILD}" == "1" ]]; then
+    BUILD_DEV_ARGS+=(--debug)
+  fi
+  if [[ "${INSTALL_LAUNCH_AGENT}" == "0" ]]; then
+    BUILD_DEV_ARGS+=(--no-launch-agent)
+  fi
+  if [[ "${LAUNCH_APP}" == "0" ]]; then
+    BUILD_DEV_ARGS+=(--no-launch)
+  fi
+  echo "Installing local dev Skydive build (overwriting any GitHub package at ${INSTALL_DIR}/Skydive.app)..."
+  exec "${BUILD_DEV_SCRIPT}" "${BUILD_DEV_ARGS[@]}"
+fi
 
 TMP_DIR="$(mktemp -d /tmp/skydive-install-XXXXXX)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
@@ -400,7 +439,8 @@ fi
 
 for OTHER_APP in "/Applications/Skydive.app" "${HOME}/Applications/Skydive.app"; do
   if [[ "${OTHER_APP}" != "${TARGET_APP}" && -d "${OTHER_APP}" ]]; then
-    echo "Warning: Another Skydive.app exists at ${OTHER_APP}. Remove duplicates so macOS permissions apply to ${TARGET_APP}." >&2
+    rm -rf "${OTHER_APP}"
+    echo "Removed duplicate Skydive.app at ${OTHER_APP} (canonical install: ${TARGET_APP})"
   fi
 done
 
@@ -464,13 +504,13 @@ if [[ -n "${CHANNEL}" && ( "${EXPLICIT_CHANNEL}" == "1" || "${TAG}" == "nightly"
   echo "Persisted update channel: ${CHANNEL}"
 fi
 
-# Download default local models (Cohere 2 Nano Pure-ANE + Qwen3-1.7B-4bit Metal+ANE + Silero VAD)
+# Download default local models (Cohere 2 Nano Pure-ANE + Qwen3-1.7B-4bit Metal+ANE + Supertonic 3 TTS ANE + Silero VAD)
 if [[ "${SKIP_MODELS}" == "0" && -x "${CLI_BIN}" ]]; then
   if [[ "${LOW_MEMORY}" == "1" ]]; then
-    echo "Downloading low-memory default models (Cohere 2 Nano Pure-ANE + Silero VAD)..."
+    echo "Downloading low-memory default models (Cohere 2 Nano Pure-ANE + Supertonic 3 TTS ANE + Silero VAD)..."
     "${CLI_BIN}" models download --low-memory
   else
-    echo "Downloading default local models (Cohere 2 Nano Pure-ANE + Qwen3-1.7B-4bit + Silero VAD)..."
+    echo "Downloading default local models (Cohere 2 Nano Pure-ANE + Qwen3-1.7B-4bit + Supertonic 3 TTS ANE + Silero VAD)..."
     "${CLI_BIN}" models download --default
   fi
 fi

@@ -950,6 +950,14 @@ public actor Qwen3ASRHybridBackend: OfflineCapableSpeechInputBackend {
         captureBuffer.consumeNextUtteranceWAV()
     }
 
+    public func lastCapturedAudio() async -> CapturedUtteranceAudio? {
+        captureBuffer.latestCapturedAudio()
+    }
+
+    public func consumeCapturedAudio() async -> CapturedUtteranceAudio? {
+        captureBuffer.consumeNextUtteranceAudio()
+    }
+
     /// Starts single-flight off-actor CoreML loading without blocking `startListening` or VAD frame ingestion.
     @discardableResult
     private func ensureWarmUpTask() -> Task<Qwen3ASRLoadedModels, Error> {
@@ -1287,10 +1295,17 @@ public actor Qwen3ASRHybridBackend: OfflineCapableSpeechInputBackend {
         let capture = reusableCapture ?? VoiceProcessingAudioCapture()
         reusableCapture = capture
         let sink = self.frameSink
+        let ring = self.captureBuffer
         do {
             try capture.startBuffers(
                 outputFormat: VoiceProcessingAudioCapture.targetFormat,
                 requireEchoCancellation: requireEchoCancellation,
+                onRawMicSamples: { samples, sr, hostNs in
+                    ring.appendRawMicFloats(samples, sampleRate: sr, hostTimeNs: hostNs)
+                },
+                onSystemOutputSamples: { samples, hostNs in
+                    ring.appendSystemOutputFloats(samples, hostTimeNs: hostNs)
+                },
                 onCaptureError: { [weak self] message in
                     Task { [weak self] in
                         await self?.handleCaptureErrorIfCurrentEpoch(activeEpoch, message: message)
@@ -1485,9 +1500,11 @@ public actor Qwen3ASRHybridBackend: OfflineCapableSpeechInputBackend {
             SkydivePerformanceLogger.shared.recordSTTUtterance(snap)
 
             if !cleaned.isEmpty {
-                captureBuffer.recordUtteranceWAV(
+                let diag = (voiceCapture ?? reusableCapture)?.currentCaptureDiagnostics() ?? CapturedAudioDiagnostics()
+                captureBuffer.recordUtteranceAudio(
                     samples: job.samples,
                     sampleRate: VoiceProcessingAudioCapture.targetSampleRate,
+                    diagnostics: diag,
                     clearLiveBuffer: false
                 )
                 utterancePerfQueue.append(snap)
