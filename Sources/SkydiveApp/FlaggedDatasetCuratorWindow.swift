@@ -571,7 +571,7 @@ public final class FlaggedDatasetCuratorWindowController: NSWindowController, NS
 
     public func windowWillClose(_ notification: Notification) {
         viewModel.audioPlayer.stop()
-        NSApp.setActivationPolicy(.accessory)
+        restoreAccessoryPolicyIfNoStandardWindowsVisible(excluding: window)
         onCloseCallback?()
     }
 }

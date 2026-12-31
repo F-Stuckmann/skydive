@@ -1,0 +1,273 @@
+import XCTest
+@testable import SkydiveCore
+
+final class MenuBarAndSettingsLayoutTests: XCTestCase {
+    // MARK: - Settings Tabs
+
+    func testSettingsTabsHaveUniqueIDsAndNonEmptyMetadata() {
+        let tabs = SkydiveSettingsTab.allCases
+        XCTAssertEqual(tabs.count, 5)
+        XCTAssertEqual(Set(tabs.map(\.id)).count, tabs.count)
+        for tab in tabs {
+            XCTAssertFalse(tab.title.isEmpty, "title must not be empty for \(tab)")
+            XCTAssertFalse(tab.shortTitle.isEmpty, "shortTitle must not be empty for \(tab)")
+            XCTAssertFalse(tab.symbolName.isEmpty, "symbolName must not be empty for \(tab)")
+        }
+    }
+
+    // MARK: - Popover Sizing Policy
+
+    func testMaxScrollBodyHeightHandlesInvalidTinyZoomedAndLargeScreens() {
+        let defaultCap = MenuBarPopoverSizingPolicy.maxPopoverHeightCap
+            - MenuBarPopoverSizingPolicy.pinnedChromeReserveHeight
+
+        // Nil, zero, negative, NaN, and infinity fall back to the desktop cap.
+        for invalid: Double? in [nil, 0, -100, .nan, .infinity, -.infinity] {
+            XCTAssertEqual(
+                MenuBarPopoverSizingPolicy.maxScrollBodyHeight(screenVisibleHeight: invalid),
+                defaultCap,
+                "Expected defaultCap for screenVisibleHeight=\(String(describing: invalid))"
+            )
+        }
+
+        // Tiny screens clamp safely without negative/NaN height.
+        let tiny = MenuBarPopoverSizingPolicy.maxScrollBodyHeight(screenVisibleHeight: 200)
+        XCTAssertGreaterThanOrEqual(tiny, 76)
+        XCTAssertTrue(tiny.isFinite)
+
+        // Realistic zoomed & laptop screens fit within screen height minus margin.
+        let realisticHeights: [Double] = [320, 500, 600, 640, 800, 900]
+        var previous = 0.0
+        for height in realisticHeights {
+            let maxBody = MenuBarPopoverSizingPolicy.maxScrollBodyHeight(screenVisibleHeight: height)
+            XCTAssertGreaterThanOrEqual(maxBody, previous, "maxScrollBodyHeight must be monotonic")
+            XCTAssertLessThanOrEqual(
+                maxBody + MenuBarPopoverSizingPolicy.pinnedChromeReserveHeight,
+                height - MenuBarPopoverSizingPolicy.screenVerticalMargin,
+                "Popover must fit within visible height \(height) minus margin"
+            )
+            previous = maxBody
+        }
+
+        // Large external monitors stay capped at maxPopoverHeightCap.
+        XCTAssertEqual(MenuBarPopoverSizingPolicy.maxScrollBodyHeight(screenVisibleHeight: 1440), defaultCap)
+        XCTAssertEqual(MenuBarPopoverSizingPolicy.maxScrollBodyHeight(screenVisibleHeight: 2160), defaultCap)
+    }
+
+    func testResolveScrollContainerHeightHugsShortContentAndCapsOverflow() {
+        let screenHeight: Double = 600
+        let maxBody = MenuBarPopoverSizingPolicy.maxScrollBodyHeight(screenVisibleHeight: screenHeight)
+
+        // Unmeasured / invalid content uses fallback capped at maxBody.
+        let expectedFallback = min(MenuBarPopoverSizingPolicy.defaultScrollBodyFallbackHeight, maxBody)
+        for unmeasured: Double in [0, -25, .nan, .infinity] {
+            XCTAssertEqual(
+                MenuBarPopoverSizingPolicy.resolveScrollContainerHeight(
+                    measuredContentHeight: unmeasured,
+                    screenVisibleHeight: screenHeight
+                ),
+                expectedFallback
+            )
+        }
+
+        // Short content hugs tightly.
+        XCTAssertEqual(
+            MenuBarPopoverSizingPolicy.resolveScrollContainerHeight(
+                measuredContentHeight: 185,
+                screenVisibleHeight: screenHeight
+            ),
+            185
+        )
+
+        // Exact cap boundary.
+        XCTAssertEqual(
+            MenuBarPopoverSizingPolicy.resolveScrollContainerHeight(
+                measuredContentHeight: maxBody,
+                screenVisibleHeight: screenHeight
+            ),
+            maxBody
+        )
+
+        // Overflowing content caps cleanly so ScrollView scrolls internally.
+        XCTAssertEqual(
+            MenuBarPopoverSizingPolicy.resolveScrollContainerHeight(
+                measuredContentHeight: 1200,
+                screenVisibleHeight: screenHeight
+            ),
+            maxBody
+        )
+
+        // Very short screen caps even the fallback.
+        let tinyMax = MenuBarPopoverSizingPolicy.maxScrollBodyHeight(screenVisibleHeight: 260)
+        XCTAssertEqual(
+            MenuBarPopoverSizingPolicy.resolveScrollContainerHeight(
+                measuredContentHeight: 0,
+                screenVisibleHeight: 260
+            ),
+            min(MenuBarPopoverSizingPolicy.defaultScrollBodyFallbackHeight, tinyMax)
+        )
+    }
+
+    func testSettingsWindowDimensionsClampToScreenBoundsAndHandleInvalidInputs() {
+        // Invalid / nil screens use ideal defaults.
+        let defaults = MenuBarPopoverSizingPolicy.settingsWindowDimensions(
+            screenVisibleWidth: nil,
+            screenVisibleHeight: nil
+        )
+        XCTAssertEqual(defaults.width, MenuBarPopoverSizingPolicy.idealSettingsWidth)
+        XCTAssertEqual(defaults.height, MenuBarPopoverSizingPolicy.idealSettingsHeight)
+        XCTAssertEqual(defaults.minWidth, MenuBarPopoverSizingPolicy.idealSettingsMinWidth)
+        XCTAssertEqual(defaults.minHeight, MenuBarPopoverSizingPolicy.idealSettingsMinHeight)
+
+        let invalid = MenuBarPopoverSizingPolicy.settingsWindowDimensions(
+            screenVisibleWidth: .nan,
+            screenVisibleHeight: -400
+        )
+        XCTAssertEqual(invalid, defaults)
+
+        // Small / zoomed screens clamp cleanly inside margins with min <= size.
+        let small = MenuBarPopoverSizingPolicy.settingsWindowDimensions(
+            screenVisibleWidth: 640,
+            screenVisibleHeight: 480
+        )
+        XCTAssertLessThanOrEqual(small.width, 640 - MenuBarPopoverSizingPolicy.settingsHorizontalMargin)
+        XCTAssertLessThanOrEqual(small.height, 480 - MenuBarPopoverSizingPolicy.settingsVerticalMargin)
+        XCTAssertLessThanOrEqual(small.minWidth, small.width)
+        XCTAssertLessThanOrEqual(small.minHeight, small.height)
+
+        let medium = MenuBarPopoverSizingPolicy.settingsWindowDimensions(
+            screenVisibleWidth: 800,
+            screenVisibleHeight: 600
+        )
+        XCTAssertEqual(medium.width, MenuBarPopoverSizingPolicy.idealSettingsWidth)
+        XCTAssertEqual(medium.height, 540)
+        XCTAssertLessThanOrEqual(medium.minHeight, medium.height)
+
+        // Extreme tiny display respects minimum readable floor.
+        let extreme = MenuBarPopoverSizingPolicy.settingsWindowDimensions(
+            screenVisibleWidth: 280,
+            screenVisibleHeight: 220
+        )
+        XCTAssertEqual(extreme.width, 360)
+        XCTAssertEqual(extreme.height, 300)
+        XCTAssertLessThanOrEqual(extreme.minWidth, extreme.width)
+        XCTAssertLessThanOrEqual(extreme.minHeight, extreme.height)
+    }
+
+    // MARK: - Attention Banner Resolver
+
+    func testAttentionResolverHealthyStateReturnsNilBanner() {
+        let healthy = MenuBarAttentionState()
+        XCTAssertNil(MenuBarAttentionResolver.resolve(healthy))
+        XCTAssertEqual(MenuBarAttentionResolver.indicatorSeverity(for: healthy), .none)
+        XCTAssertEqual(MenuBarAttentionResolver.defaultTab(for: healthy), .dictation)
+    }
+
+    func testAttentionResolverRespectsStrictPriorityAndTabRouting() {
+        // Every alert active simultaneously -> Accessibility wins.
+        var state = MenuBarAttentionState(
+            accessibilityTrusted: false,
+            hotkeyTapActive: false,
+            microphoneAuthorized: false,
+            microphoneNotDetermined: true,
+            isCheckingOrUpdating: true,
+            updateMessage: "Downloading v1.0…",
+            updateFraction: 1.8,
+            isDownloadingModels: true,
+            modelDownloadMessage: "Downloading VAD…",
+            modelDownloadFraction: -0.2,
+            missingDefaultModelCount: 2,
+            hasAvailableUpdate: true,
+            availableUpdateLabel: "v1.0"
+        )
+        XCTAssertEqual(MenuBarAttentionResolver.resolve(state), .accessibilityMissing)
+        XCTAssertEqual(MenuBarAttentionResolver.indicatorSeverity(for: state), .warning)
+        XCTAssertEqual(MenuBarAttentionResolver.defaultTab(for: state), .diagnostics)
+
+        // Hotkey tap inactive alone also triggers Accessibility warning.
+        state.accessibilityTrusted = true
+        state.hotkeyTapActive = false
+        XCTAssertEqual(MenuBarAttentionResolver.resolve(state), .accessibilityMissing)
+
+        // Once Accessibility + tap healthy -> Microphone wins.
+        state.hotkeyTapActive = true
+        XCTAssertEqual(MenuBarAttentionResolver.resolve(state), .microphoneMissing(notDetermined: true))
+        XCTAssertEqual(MenuBarAttentionResolver.indicatorSeverity(for: state), .warning)
+        XCTAssertEqual(MenuBarAttentionResolver.defaultTab(for: state), .diagnostics)
+
+        state.microphoneNotDetermined = false
+        XCTAssertEqual(MenuBarAttentionResolver.resolve(state), .microphoneMissing(notDetermined: false))
+
+        // Update in progress wins next, clamping fraction > 1 to 1.
+        state.microphoneAuthorized = true
+        XCTAssertEqual(
+            MenuBarAttentionResolver.resolve(state),
+            .updateInProgress(message: "Downloading v1.0…", fraction: 1.0)
+        )
+        XCTAssertEqual(MenuBarAttentionResolver.indicatorSeverity(for: state), .info)
+        XCTAssertEqual(MenuBarAttentionResolver.defaultTab(for: state), .modelsAndUpdates)
+
+        // Model download in progress wins next, clamping negative fraction to 0.
+        state.isCheckingOrUpdating = false
+        XCTAssertEqual(
+            MenuBarAttentionResolver.resolve(state),
+            .modelDownloadInProgress(message: "Downloading VAD…", fraction: 0.0)
+        )
+        XCTAssertEqual(MenuBarAttentionResolver.indicatorSeverity(for: state), .info)
+        XCTAssertEqual(MenuBarAttentionResolver.defaultTab(for: state), .modelsAndUpdates)
+
+        // Missing default models wins next.
+        state.isDownloadingModels = false
+        XCTAssertEqual(MenuBarAttentionResolver.resolve(state), .missingDefaultModels(count: 2))
+        XCTAssertEqual(MenuBarAttentionResolver.indicatorSeverity(for: state), .warning)
+        XCTAssertEqual(MenuBarAttentionResolver.defaultTab(for: state), .modelsAndUpdates)
+
+        // Negative/zero missing count is ignored; update available wins last.
+        state.missingDefaultModelCount = -1
+        XCTAssertEqual(MenuBarAttentionResolver.resolve(state), .updateAvailable(label: "v1.0"))
+        XCTAssertEqual(MenuBarAttentionResolver.indicatorSeverity(for: state), .info)
+        XCTAssertEqual(MenuBarAttentionResolver.defaultTab(for: state), .modelsAndUpdates)
+
+        // Empty labels and NaN fractions produce clean fallbacks.
+        let emptyFallback = MenuBarAttentionState(
+            isCheckingOrUpdating: true,
+            updateMessage: "   ",
+            updateFraction: .nan
+        )
+        XCTAssertEqual(
+            MenuBarAttentionResolver.resolve(emptyFallback),
+            .updateInProgress(message: "Updating Skydive…", fraction: 0)
+        )
+
+        let emptyModelFallback = MenuBarAttentionState(
+            isDownloadingModels: true,
+            modelDownloadMessage: "",
+            modelDownloadFraction: .infinity
+        )
+        XCTAssertEqual(
+            MenuBarAttentionResolver.resolve(emptyModelFallback),
+            .modelDownloadInProgress(message: "Downloading models…", fraction: 0)
+        )
+
+        let emptyUpdateLabel = MenuBarAttentionState(
+            hasAvailableUpdate: true,
+            availableUpdateLabel: "  \n "
+        )
+        XCTAssertEqual(
+            MenuBarAttentionResolver.resolve(emptyUpdateLabel),
+            .updateAvailable(label: "Update available")
+        )
+    }
+
+    // MARK: - Retention Countdown Formatter
+
+    func testRetentionCountdownFormatterEdgeCases() {
+        XCTAssertEqual(RetentionCountdownFormatter.format(remainingSeconds: -5), "Expiring…")
+        XCTAssertEqual(RetentionCountdownFormatter.format(remainingSeconds: 0), "Expiring…")
+        XCTAssertEqual(RetentionCountdownFormatter.format(remainingSeconds: 1), "Auto-deletes in 1s")
+        XCTAssertEqual(RetentionCountdownFormatter.format(remainingSeconds: 59), "Auto-deletes in 59s")
+        XCTAssertEqual(RetentionCountdownFormatter.format(remainingSeconds: 60), "Auto-deletes in 1m 00s")
+        XCTAssertEqual(RetentionCountdownFormatter.format(remainingSeconds: 61), "Auto-deletes in 1m 01s")
+        XCTAssertEqual(RetentionCountdownFormatter.format(remainingSeconds: 125), "Auto-deletes in 2m 05s")
+    }
+}

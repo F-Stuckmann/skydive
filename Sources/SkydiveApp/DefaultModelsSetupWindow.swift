@@ -43,63 +43,67 @@ public struct DefaultModelsSetupView: View {
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 10) {
-                Image(systemName: "arrow.down.circle.fill")
-                    .font(.system(size: 28))
-                    .foregroundStyle(Color.accentColor)
+        VStack(alignment: .leading, spacing: 0) {
+            ScrollView(.vertical, showsIndicators: true) {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "arrow.down.circle.fill")
+                            .font(.system(size: 28))
+                            .foregroundStyle(Color.accentColor)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Set Up Skydive Default Models")
-                        .font(.system(size: 16, weight: .bold))
-                    Text("Download once to run 100% locally on Apple Neural Engine + Metal.")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            Text("Apple Speech, FoundationModels, and AVSpeech remain available immediately as built-in fallbacks if you skip for now.")
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-
-            VStack(spacing: 8) {
-                ForEach(viewModel.modelStatuses) { item in
-                    modelRow(item)
-                }
-            }
-
-            if viewModel.isDownloadingModels, let prog = viewModel.activeModelDownload {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 8) {
-                        ProgressView(value: prog.fractionCompleted)
-                        Text("\(Int(prog.fractionCompleted * 100))%")
-                            .font(.system(size: 11, weight: .medium, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                    }
-                    HStack {
-                        Text(prog.message)
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                        Spacer()
-                        Button("Cancel Download") {
-                            onCancelDownload()
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Set Up Skydive Default Models")
+                                .font(.system(size: 16, weight: .bold))
+                            Text("Download once to run 100% locally on Apple Neural Engine + Metal.")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
                         }
-                        .buttonStyle(.borderless)
-                        .font(.system(size: 11, weight: .medium))
+                    }
+
+                    Text("Apple Speech, FoundationModels, and AVSpeech remain available immediately as built-in fallbacks if you skip for now.")
+                        .font(.system(size: 11))
                         .foregroundStyle(.secondary)
+
+                    VStack(spacing: 8) {
+                        ForEach(viewModel.modelStatuses) { item in
+                            modelRow(item)
+                        }
+                    }
+
+                    if viewModel.isDownloadingModels, let prog = viewModel.activeModelDownload {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 8) {
+                                ProgressView(value: prog.fractionCompleted)
+                                Text("\(Int(prog.fractionCompleted * 100))%")
+                                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            }
+                            HStack {
+                                Text(prog.message)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                Spacer()
+                                Button("Cancel Download") {
+                                    onCancelDownload()
+                                }
+                                .buttonStyle(.borderless)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(10)
+                        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+                    } else if let err = viewModel.modelDownloadError, !err.isEmpty {
+                        Text(err)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.red)
+                            .lineLimit(3)
                     }
                 }
-                .padding(10)
-                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
-            } else if let err = viewModel.modelDownloadError, !err.isEmpty {
-                Text(err)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.red)
-                    .lineLimit(3)
+                .padding(18)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-
-            Spacer(minLength: 4)
 
             Divider()
 
@@ -138,9 +142,9 @@ public struct DefaultModelsSetupView: View {
                     .keyboardShortcut(.defaultAction)
                 }
             }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
         }
-        .padding(18)
-        .frame(width: 490, height: 590)
         .onAppear {
             initializeDefaultSelectionIfNeeded()
         }
@@ -254,14 +258,20 @@ public final class DefaultModelsSetupWindowController: NSWindowController, NSWin
             }
         )
         let hostingController = NSHostingController(rootView: rootView)
+        let visible = activeScreenForCursor()?.visibleFrame
+        let maxW = visible.map { max(360, $0.width - 40) } ?? 490
+        let maxH = visible.map { max(300, $0.height - 60) } ?? 590
+        let initialW = min(490, maxW)
+        let initialH = min(590, maxH)
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 490, height: 590),
-            styleMask: [.titled, .closable],
+            contentRect: NSRect(x: 0, y: 0, width: initialW, height: initialH),
+            styleMask: [.titled, .closable, .resizable],
             backing: .buffered,
             defer: false
         )
         window.title = "Skydive — Default Models Setup"
         window.contentViewController = hostingController
+        window.minSize = NSSize(width: min(420, initialW), height: min(320, initialH))
         window.isReleasedWhenClosed = false
         window.center()
 
@@ -276,6 +286,18 @@ public final class DefaultModelsSetupWindowController: NSWindowController, NSWin
     }
 
     public func show() {
+        if let window, let visible = activeScreenForCursor()?.visibleFrame {
+            let maxW = max(360, visible.width - 40)
+            let maxH = max(300, visible.height - 60)
+            var frame = window.frame
+            if frame.width > maxW || frame.height > maxH {
+                frame.size.width = min(frame.width, maxW)
+                frame.size.height = min(frame.height, maxH)
+                frame.origin.x = min(max(frame.origin.x, visible.minX), visible.maxX - frame.width)
+                frame.origin.y = min(max(frame.origin.y, visible.minY), visible.maxY - frame.height)
+                window.setFrame(frame, display: true)
+            }
+        }
         NSApp.setActivationPolicy(.regular)
         showWindow(nil)
         window?.makeKeyAndOrderFront(nil)
@@ -283,13 +305,6 @@ public final class DefaultModelsSetupWindowController: NSWindowController, NSWin
     }
 
     public func windowWillClose(_ notification: Notification) {
-        let hasOtherVisibleStandardWindow = NSApp.windows.contains { other in
-            other !== self.window
-                && other.isVisible
-                && other.styleMask.contains(.titled)
-        }
-        if !hasOtherVisibleStandardWindow {
-            NSApp.setActivationPolicy(.accessory)
-        }
+        restoreAccessoryPolicyIfNoStandardWindowsVisible(excluding: window)
     }
 }

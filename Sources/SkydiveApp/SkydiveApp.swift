@@ -12,48 +12,19 @@ struct SkydiveMacApp: App {
         MenuBarExtra {
             SkydiveMenuBarView(
                 viewModel: appDelegate.viewModel,
+                onOpenSettings: { tab in appDelegate.openSettingsWindow(tab: tab) },
                 onToggleHUD: { appDelegate.toggleHUD() },
                 onOpenCuratorWindow: { interactionID in
                     appDelegate.openCuratorWindow(selectingInteractionID: interactionID)
                 },
-                onPromptAccessibility: { appDelegate.promptAccessibilityPermission() },
-                onOpenAccessibilitySettings: { appDelegate.openPrivacySettings(anchor: "Privacy_Accessibility") },
-                onRepairAccessibility: { appDelegate.repairAccessibilityPermission() },
-                onRefreshAccessibilityDiagnostics: { appDelegate.refreshAccessibilityDiagnostics() },
-                onRequestMicrophone: { appDelegate.requestMicrophonePermission() },
-                onOpenMicrophoneSettings: { appDelegate.openPrivacySettings(anchor: "Privacy_Microphone") },
-                onStartHotkeyRecording: { target in
-                    appDelegate.startHotkeyRecording(for: target)
-                },
-                onCancelHotkeyRecording: { appDelegate.cancelHotkeyRecording() },
-                onResetActionHotkey: { action in
-                    appDelegate.resetActionHotkey(action)
-                },
                 onReadSelectedText: {
                     appDelegate.triggerReadSelectedText()
                 },
-                onAssignPendingCapture: { keyboard in
-                    appDelegate.assignPendingCapture(to: keyboard)
-                },
-                onRemoveKeyboardOverride: { device in
-                    appDelegate.removeKeyboardOverride(for: device)
-                },
-                onUpdateHotkeyOptions: { enablePerKeyboard, syncKarabiner in
-                    appDelegate.updateHotkeyOptions(
-                        enablePerKeyboard: enablePerKeyboard,
-                        syncKarabiner: syncKarabiner
-                    )
-                },
-                onResetAllHotkeys: { appDelegate.resetAllHotkeysToDefaults() },
-                onRefreshKeyboards: { appDelegate.refreshAttachedKeyboards() },
-                onSelectUpdateChannel: { channel in appDelegate.selectUpdateChannel(channel) },
-                onCheckAndUpdate: { appDelegate.checkAndUpdate(silent: false, autoInstall: true) },
-                onCancelUpdate: { appDelegate.cancelActiveUpdate() },
-                onDownloadDefaultModels: { force in appDelegate.downloadDefaultModels(force: force) },
-                onCancelModelDownload: { appDelegate.cancelModelDownload() },
-                onOpenModelsFolder: { appDelegate.openModelsFolder() },
-                onCopyPerfReport: { appDelegate.copyPerfReport() },
-                onExportPerfReport: { appDelegate.exportPerfReport() }
+                onPromptAccessibility: { appDelegate.promptAccessibilityPermission() },
+                onOpenAccessibilitySettings: { appDelegate.openPrivacySettings(anchor: "Privacy_Accessibility") },
+                onRequestMicrophone: { appDelegate.requestMicrophonePermission() },
+                onOpenMicrophoneSettings: { appDelegate.openPrivacySettings(anchor: "Privacy_Microphone") },
+                onRefreshAccessibilityDiagnostics: { appDelegate.refreshAccessibilityDiagnostics() }
             )
         } label: {
             SkydiveMenuBarLabel(viewModel: appDelegate.viewModel)
@@ -126,6 +97,7 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
     }()
 
     private var hudPanel: NonActivatingHUDPanel?
+    private var settingsWindowController: SkydiveSettingsWindowController?
     private var curatorWindowController: FlaggedDatasetCuratorWindowController?
     private var modelsSetupWindowController: DefaultModelsSetupWindowController?
     private var permissionPollTimer: Timer?
@@ -577,6 +549,92 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
             hudPanel.showWithoutActivating()
             viewModel.isHUDVisible = true
         }
+    }
+
+    func openSettingsWindow(tab: SkydiveSettingsTab? = nil) {
+        if settingsWindowController == nil {
+            let actions = SkydiveSettingsActions(
+                onOpenCuratorWindow: { [weak self] interactionID in
+                    self?.openCuratorWindow(selectingInteractionID: interactionID)
+                },
+                onPromptAccessibility: { [weak self] in
+                    self?.promptAccessibilityPermission()
+                },
+                onOpenAccessibilitySettings: { [weak self] in
+                    self?.openPrivacySettings(anchor: "Privacy_Accessibility")
+                },
+                onRepairAccessibility: { [weak self] in
+                    self?.repairAccessibilityPermission()
+                },
+                onRefreshAccessibilityDiagnostics: { [weak self] in
+                    self?.refreshAccessibilityDiagnostics()
+                },
+                onRequestMicrophone: { [weak self] in
+                    self?.requestMicrophonePermission()
+                },
+                onOpenMicrophoneSettings: { [weak self] in
+                    self?.openPrivacySettings(anchor: "Privacy_Microphone")
+                },
+                onStartHotkeyRecording: { [weak self] target in
+                    self?.startHotkeyRecording(for: target)
+                },
+                onCancelHotkeyRecording: { [weak self] in
+                    self?.cancelHotkeyRecording()
+                },
+                onResetActionHotkey: { [weak self] action in
+                    self?.resetActionHotkey(action)
+                },
+                onAssignPendingCapture: { [weak self] keyboard in
+                    self?.assignPendingCapture(to: keyboard)
+                },
+                onRemoveKeyboardOverride: { [weak self] device in
+                    self?.removeKeyboardOverride(for: device)
+                },
+                onUpdateHotkeyOptions: { [weak self] enablePerKeyboard, syncKarabiner in
+                    self?.updateHotkeyOptions(
+                        enablePerKeyboard: enablePerKeyboard,
+                        syncKarabiner: syncKarabiner
+                    )
+                },
+                onResetAllHotkeys: { [weak self] in
+                    self?.resetAllHotkeysToDefaults()
+                },
+                onRefreshKeyboards: { [weak self] in
+                    self?.refreshAttachedKeyboards()
+                },
+                onSelectUpdateChannel: { [weak self] channel in
+                    self?.selectUpdateChannel(channel)
+                },
+                onCheckAndUpdate: { [weak self] in
+                    self?.checkAndUpdate(silent: false, autoInstall: true)
+                },
+                onCancelUpdate: { [weak self] in
+                    self?.cancelActiveUpdate()
+                },
+                onDownloadDefaultModels: { [weak self] force in
+                    self?.downloadDefaultModels(force: force)
+                },
+                onCancelModelDownload: { [weak self] in
+                    self?.cancelModelDownload()
+                },
+                onOpenModelsFolder: { [weak self] in
+                    self?.openModelsFolder()
+                },
+                onCopyPerfReport: { [weak self] in
+                    self?.copyPerfReport()
+                },
+                onExportPerfReport: { [weak self] in
+                    self?.exportPerfReport()
+                }
+            )
+            let initialTab = tab ?? .dictation
+            settingsWindowController = SkydiveSettingsWindowController(
+                viewModel: viewModel,
+                actions: actions,
+                initialTab: initialTab
+            )
+        }
+        settingsWindowController?.show(tab: tab)
     }
 
     func openCuratorWindow(selectingInteractionID interactionID: String? = nil) {
