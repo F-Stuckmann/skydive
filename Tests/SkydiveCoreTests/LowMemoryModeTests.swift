@@ -3,78 +3,78 @@ import XCTest
 @testable import SkydiveCore
 
 final class LowMemoryModeTests: XCTestCase {
-    // MARK: - 1. Policy Persistence & Environment Resolution
+    // MARK: - 1. Unified Policy Resolution & Environment Edge Cases
 
-    func testMemoryBudgetModePersistenceAndEnvironmentResolution() {
-        let suiteName = "com.skydive.tests.lowmem.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+    func testMemoryPolicyDefaultsBudgetBreakdownAndIdleTimeoutParsing() {
+        let defaults = SkydiveMemoryPolicy.resolve(environment: [:])
+        XCTAssertTrue(defaults.shareSingleLLMProcessForContext)
+        XCTAssertTrue(defaults.useZeroCopyMmapEmbeddings)
+        XCTAssertTrue(defaults.preferQ4MetalWeights)
+        XCTAssertEqual(defaults.preferredMetalDraftMode, .hybridANEOverlapped)
+        XCTAssertEqual(defaults.metalIdleUnloadSeconds, 90.0)
+        XCTAssertEqual(defaults.ttsIdleUnloadSeconds, 120.0)
+        XCTAssertFalse(defaults.prewarmTTSOnLaunch)
+        XCTAssertTrue(defaults.pauseContextLLMWhileListening)
+        XCTAssertEqual(defaults.softTargetBudgetMB, 2560)
+        XCTAssertEqual(defaults.memoryFootprintProfile, .compact)
 
-        XCTAssertEqual(SkydiveMemoryBudgetMode.loadPersisted(from: defaults), .fullPerformance)
-        XCTAssertFalse(SkydiveMemoryBudgetMode.fullPerformance.isLowMemory)
-        XCTAssertEqual(SkydiveMemoryBudgetMode.fullPerformance.maxSystemRAMBudgetMB, 8192)
+        let breakdown = defaults.budgetBreakdown
+        XCTAssertEqual(breakdown.hardBudgetMB, 2560)
+        XCTAssertTrue(breakdown.fitsWithinHardBudget)
+        XCTAssertLessThanOrEqual(breakdown.peakConcurrentMB, 2560)
+        XCTAssertLessThan(breakdown.idleMB, 1000)
+        XCTAssertFalse(breakdown.components.isEmpty)
+        XCTAssertTrue(breakdown.components.contains { $0.name.localizedCaseInsensitiveContains("Silero") || $0.notes.localizedCaseInsensitiveContains("Silero") })
+        XCTAssertTrue(breakdown.components.contains { $0.name.localizedCaseInsensitiveContains("Supertonic 3") })
 
-        SkydiveMemoryBudgetMode.persist(.lowMemory4GB, to: defaults)
-        XCTAssertEqual(SkydiveMemoryBudgetMode.loadPersisted(from: defaults), .lowMemory4GB)
-        XCTAssertTrue(SkydiveMemoryBudgetMode.lowMemory4GB.isLowMemory)
-        XCTAssertEqual(SkydiveMemoryBudgetMode.lowMemory4GB.maxSystemRAMBudgetMB, 4096)
+        // Explicit 0 disables idle unload
+        let disabled = SkydiveMemoryPolicy.resolve(environment: [
+            "SKYDIVE_LLM_IDLE_UNLOAD_SECONDS": "0",
+            "SKYDIVE_TTS_IDLE_UNLOAD_SECONDS": " 0 ",
+        ])
+        XCTAssertNil(disabled.metalIdleUnloadSeconds)
+        XCTAssertNil(disabled.ttsIdleUnloadSeconds)
 
-        SkydiveMemoryBudgetMode.persist(.fullPerformance, to: defaults)
-        XCTAssertEqual(SkydiveMemoryBudgetMode.loadPersisted(from: defaults), .fullPerformance)
+        // Valid custom values
+        let custom = SkydiveMemoryPolicy.resolve(environment: [
+            "SKYDIVE_LLM_IDLE_UNLOAD_SECONDS": "12.5",
+            "SKYDIVE_TTS_IDLE_UNLOAD_SECONDS": "0.01", // clamped to 0.05 minimum
+        ])
+        XCTAssertEqual(custom.metalIdleUnloadSeconds, 12.5)
+        XCTAssertEqual(custom.ttsIdleUnloadSeconds, 0.05)
 
-        for raw in ["1", "true", "YES", "on", "low", "low_memory", "low_memory_4gb", "4gb", " 4GB "] {
-            XCTAssertEqual(
-                SkydiveMemoryBudgetMode.resolve(environment: ["SKYDIVE_LOW_MEMORY": raw], defaultMode: .fullPerformance),
-                .lowMemory4GB,
-                "Expected lowMemory4GB for SKYDIVE_LOW_MEMORY=\(raw)"
-            )
+        // Invalid, negative, NaN, inf, empty values fall back to default
+        for bad in ["", "   ", "-5", "abc", "nan", "inf", "-inf"] {
+            let p = SkydiveMemoryPolicy.resolve(environment: [
+                "SKYDIVE_LLM_IDLE_UNLOAD_SECONDS": bad,
+                "SKYDIVE_TTS_IDLE_UNLOAD_SECONDS": bad,
+            ])
+            XCTAssertEqual(p.metalIdleUnloadSeconds, 90.0, "Expected default LLM idle for '\(bad)'")
+            XCTAssertEqual(p.ttsIdleUnloadSeconds, 120.0, "Expected default TTS idle for '\(bad)'")
         }
-        for raw in ["0", "false", "NO", "off", "full", "standard"] {
-            XCTAssertEqual(
-                SkydiveMemoryBudgetMode.resolve(environment: ["SKYDIVE_LOW_MEMORY": raw], defaultMode: .lowMemory4GB),
-                .fullPerformance,
-                "Expected fullPerformance for SKYDIVE_LOW_MEMORY=\(raw)"
-            )
-        }
-        XCTAssertEqual(
-            SkydiveMemoryBudgetMode.resolve(environment: ["SKYDIVE_LOW_MEMORY": "bogus"], defaultMode: .lowMemory4GB),
-            .lowMemory4GB
-        )
-        XCTAssertEqual(
-            SkydiveMemoryBudgetMode.resolve(environment: ["SKYDIVE_LOW_MEMORY": ""], defaultMode: .fullPerformance),
-            .fullPerformance
-        )
-        for raw in ["low", "low_memory", "low_memory_4gb", "4gb"] {
-            XCTAssertEqual(
-                SkydiveMemoryBudgetMode.resolve(environment: ["SKYDIVE_MEMORY_PROFILE": raw], defaultMode: .fullPerformance),
-                .lowMemory4GB
-            )
-        }
-        XCTAssertEqual(
-            SkydiveMemoryBudgetMode.resolve(environment: ["SKYDIVE_MEMORY_PROFILE": "compact"], defaultMode: .fullPerformance),
-            .fullPerformance
-        )
 
-        SkydiveMemoryBudgetMode.persist(.lowMemory4GB, to: defaults)
-        XCTAssertEqual(
-            SkydiveMemoryBudgetMode.resolveCurrent(
-                environment: ["SKYDIVE_LOW_MEMORY": "0", "SKYDIVE_MEMORY_PROFILE": "4gb"],
-                defaults: defaults
-            ),
-            .fullPerformance
-        )
-        XCTAssertEqual(
-            SkydiveMemoryBudgetMode.resolveCurrent(environment: [:], defaults: defaults),
-            .lowMemory4GB
-        )
+        // Legacy SKYDIVE_LOW_MEMORY tightens defaults, explicit timeout env overrides it
+        for raw in ["1", "true", "YES", "on", "low", "low_memory", "low_memory_4gb", "4gb"] {
+            let legacy = SkydiveMemoryPolicy.resolve(environment: ["SKYDIVE_LOW_MEMORY": raw])
+            XCTAssertEqual(legacy.metalIdleUnloadSeconds, 30.0, "Expected tightened LLM idle for SKYDIVE_LOW_MEMORY=\(raw)")
+            XCTAssertEqual(legacy.ttsIdleUnloadSeconds, 45.0, "Expected tightened TTS idle for SKYDIVE_LOW_MEMORY=\(raw)")
+        }
+        let legacyOverridden = SkydiveMemoryPolicy.resolve(environment: [
+            "SKYDIVE_LOW_MEMORY": "1",
+            "SKYDIVE_LLM_IDLE_UNLOAD_SECONDS": "60",
+            "SKYDIVE_TTS_IDLE_UNLOAD_SECONDS": "0",
+        ])
+        XCTAssertEqual(legacyOverridden.metalIdleUnloadSeconds, 60.0)
+        XCTAssertNil(legacyOverridden.ttsIdleUnloadSeconds)
     }
+
+    // MARK: - 2. Window Context LLM Preference Persistence & Env Resolution
 
     func testWindowContextLLMPreferencePersistenceAndEnvResolution() {
         let suiteName = "com.skydive.tests.ctxllm.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        // Default is true when unset (backward compatible)
         XCTAssertTrue(WindowContextLLMPreference.loadPersisted(from: defaults))
         WindowContextLLMPreference.persist(false, to: defaults)
         XCTAssertFalse(WindowContextLLMPreference.loadPersisted(from: defaults))
@@ -95,62 +95,7 @@ final class LowMemoryModeTests: XCTestCase {
         XCTAssertTrue(WindowContextLLMPreference.resolveCurrent(environment: ["SKYDIVE_WINDOW_CONTEXT_LLM": "1"], defaults: defaults))
     }
 
-    // MARK: - 2. Dynamic 4 GB Allocation Matrix & Budget Breakdown
-
-    func testDynamic4GBAllocationPlanCoversAllSixFeatureCombinations() {
-        // Case 1: Direct Dictation, Cleanup OFF, Context OFF -> Cohere 2 Nano Pure-ANE, 0 MB LLM
-        let c1 = LowMemoryAllocationPlan.resolve(
-            for: .init(deliveryMode: .directCursorDictation, speechRefinementEnabled: false, windowContextLLMEnabled: false)
-        )
-        XCTAssertEqual(c1.sttSelection, .cohere2NanoANE)
-        XCTAssertEqual(c1.llmBudgetMB, 0)
-        XCTAssertFalse(c1.useDrafterContextMutex)
-        XCTAssertTrue(c1.fitsWithinHardBudget)
-        XCTAssertLessThan(c1.estimatedPeakMB, 4096)
-
-        // Case 2: Direct Dictation, Cleanup OFF, Context ON -> Cohere 2 Nano Pure-ANE + Context LLM (no mutex needed!)
-        let c2 = LowMemoryAllocationPlan.resolve(
-            for: .init(deliveryMode: .directCursorDictation, speechRefinementEnabled: false, windowContextLLMEnabled: true)
-        )
-        XCTAssertEqual(c2.sttSelection, .cohere2NanoANE)
-        XCTAssertFalse(c2.useDrafterContextMutex)
-        XCTAssertTrue(c2.pauseContextLLMWhileListening)
-        XCTAssertTrue(c2.contextLLMUnloadImmediatelyAfterSummary)
-        XCTAssertGreaterThan(c2.llmBudgetMB, 0)
-        XCTAssertTrue(c2.fitsWithinHardBudget)
-        XCTAssertLessThan(c2.estimatedPeakMB, 4096)
-
-        // Case 3a & 3b: Direct Dictation, Cleanup ON (Context OFF/ON) -> Cohere 2 Nano Pure-ANE + shared Q4 LLM
-        for ctxOn in [false, true] {
-            let c3 = LowMemoryAllocationPlan.resolve(
-                for: .init(deliveryMode: .directCursorDictation, speechRefinementEnabled: true, windowContextLLMEnabled: ctxOn)
-            )
-            XCTAssertEqual(c3.sttSelection, .cohere2NanoANE)
-            XCTAssertFalse(c3.loadWhisperVerifyModel)
-            XCTAssertFalse(c3.useDrafterContextMutex)
-            XCTAssertTrue(c3.pauseContextLLMWhileListening)
-            XCTAssertTrue(c3.fitsWithinHardBudget)
-            XCTAssertLessThan(c3.estimatedPeakMB, 4096)
-        }
-
-        // Case 4a & 4b: Agent + Dictation (Context OFF/ON) -> Cohere 2 Nano Pure-ANE + shared Q4 LLM
-        for ctxOn in [false, true] {
-            let c4 = LowMemoryAllocationPlan.resolve(
-                for: .init(deliveryMode: .agentAndDictation, speechRefinementEnabled: false, windowContextLLMEnabled: ctxOn)
-            )
-            XCTAssertEqual(c4.sttSelection, .cohere2NanoANE)
-            XCTAssertFalse(c4.loadWhisperVerifyModel)
-            XCTAssertTrue(c4.fitsWithinHardBudget)
-            XCTAssertLessThan(c4.estimatedPeakMB, 4096)
-        }
-
-        let low = SkydiveMemoryBudgetMode.lowMemory4GB.budgetBreakdown
-        XCTAssertEqual(low.hardBudgetMB, 4096)
-        XCTAssertTrue(low.fitsWithinHardBudget)
-        XCTAssertLessThan(low.peakConcurrentMB, 4096)
-        XCTAssertFalse(low.components.isEmpty)
-        XCTAssertGreaterThan(SkydiveMemoryBudgetMode.fullPerformance.budgetBreakdown.peakConcurrentMB, low.peakConcurrentMB)
-    }
+    // MARK: - 3. Process Memory Monitor & Snapshot Boundaries
 
     func testProcessMemoryMonitorAndSnapshotBoundaries() {
         let selfBytes = SkydiveProcessMemoryMonitor.currentProcessPhysicalFootprintBytes()
@@ -163,79 +108,27 @@ final class LowMemoryModeTests: XCTestCase {
         let selfPID = getpid()
         let snap = SkydiveProcessMemoryMonitor.measureSystemFootprint(
             childPIDs: [selfPID, -5, 0, 999_999, 999_999],
-            budgetMode: .lowMemory4GB
+            budgetMB: 2560,
+            pressureLevel: .warning
         )
         XCTAssertEqual(snap.childProcessIDs, [999_999])
         XCTAssertEqual(snap.childProcessPhysFootprintBytes, 0)
         XCTAssertEqual(snap.appPhysFootprintBytes, snap.totalPhysFootprintBytes)
-        XCTAssertTrue(snap.formattedSummary.contains("/ 4.0 GB"))
+        XCTAssertEqual(snap.pressureLevel, .warning)
+        XCTAssertEqual(snap.budgetMB, 2560)
+        XCTAssertTrue(snap.formattedSummary.hasSuffix(" GB"))
 
-        let budgetBytes = SkydiveMemoryBudgetMode.lowMemory4GB.maxSystemRAMBudgetBytes
-        XCTAssertTrue(SkydiveMemoryUsageSnapshot(appPhysFootprintBytes: budgetBytes, childProcessPhysFootprintBytes: 0, childProcessIDs: [], budgetMode: .lowMemory4GB).isWithinBudget)
-        XCTAssertFalse(SkydiveMemoryUsageSnapshot(appPhysFootprintBytes: budgetBytes, childProcessPhysFootprintBytes: 1, childProcessIDs: [], budgetMode: .lowMemory4GB).isWithinBudget)
+        let budgetBytes = UInt64(2560) * 1024 * 1024
+        XCTAssertTrue(SkydiveMemoryUsageSnapshot(appPhysFootprintBytes: budgetBytes, childProcessPhysFootprintBytes: 0, childProcessIDs: [], budgetMB: 2560).isWithinBudget)
+        XCTAssertFalse(SkydiveMemoryUsageSnapshot(appPhysFootprintBytes: budgetBytes, childProcessPhysFootprintBytes: 1, childProcessIDs: [], budgetMB: 2560).isWithinBudget)
+
+        XCTAssertLessThan(SkydiveMemoryPressureLevel.normal, .warning)
+        XCTAssertLessThan(SkydiveMemoryPressureLevel.warning, .critical)
     }
 
-    // MARK: - 3. Dynamic STT Selection Under 4 GB Budget
+    // MARK: - 4. Metal Default Hygiene: Zero-Copy mmap, Q4 Resolution, Idle Unload & Shared PID
 
-    func testSpeechBackendFactoryFollowsDynamic4GBAllocationPlan() async throws {
-        let dir = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: dir) }
-
-        let cohereDir = dir.appendingPathComponent("cohere-transcribe-2.0-nano-ane", isDirectory: true)
-        try createSyntheticCohereBundle(at: cohereDir)
-        let turboDir = dir.appendingPathComponent("whisper-large-v3-turbo-ane", isDirectory: true)
-        try createSyntheticWhisperV2Bundle(at: turboDir, includeSplitEncoder: true)
-
-        let env = [
-            "SKYDIVE_MODELS_DIR": dir.path,
-            "SKYDIVE_REPO_ROOT": dir.appendingPathComponent("no-repo").path,
-        ]
-
-        // Default selects Cohere 2 Nano Pure-ANE across both full and low-memory modes!
-        XCTAssertTrue(
-            SpeechInputBackendFactory.makeDefault(environment: env, memoryMode: .fullPerformance)
-                is Cohere2NanoANEBackend
-        )
-        let planCase2 = LowMemoryAllocationPlan.resolve(
-            for: .init(deliveryMode: .directCursorDictation, speechRefinementEnabled: false, windowContextLLMEnabled: true)
-        )
-        let case2Backend = SpeechInputBackendFactory.makeDefault(
-            environment: env,
-            memoryMode: .lowMemory4GB,
-            lowMemoryPlan: planCase2
-        )
-        XCTAssertTrue(case2Backend is Cohere2NanoANEBackend)
-
-        // Low-memory ranked offline backends return at most 1 model
-        let rankedLow = SpeechInputBackendFactory.makeRankedOfflineBackends(
-            activeBackend: case2Backend,
-            environment: env,
-            memoryMode: .lowMemory4GB
-        )
-        XCTAssertEqual(rankedLow.count, 1)
-        XCTAssertEqual(rankedLow[0].offlineModelID, "cohere_2_nano_ane")
-
-        // Explicit Apple override still wins
-        var appleEnv = env
-        appleEnv["SKYDIVE_STT_ENGINE"] = "apple"
-        XCTAssertTrue(
-            SpeechInputBackendFactory.makeDefault(environment: appleEnv, memoryMode: .lowMemory4GB, lowMemoryPlan: planCase2)
-                is AppleSpeechAnalyzerBackend
-        )
-
-        // When Cohere is missing, falls back gracefully to legacy Whisper V2 backend
-        try FileManager.default.removeItem(at: cohereDir)
-        let fallbackBackend = SpeechInputBackendFactory.makeDefault(
-            environment: env,
-            memoryMode: .lowMemory4GB,
-            lowMemoryPlan: planCase2
-        )
-        XCTAssertTrue(fallbackBackend is WhisperCoreMLANEBackend)
-    }
-
-    // MARK: - 4. Metal Configuration Force-Q4, --low-memory Flag & Idle Auto-Unload
-
-    func testMetalConfigForcesQ4NoANEAndLowMemoryMmap() throws {
+    func testMetalConfigEnablesMmapQ4AndIdleUnloadByDefault() throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
 
@@ -249,38 +142,44 @@ final class LowMemoryModeTests: XCTestCase {
         let modelsDir = dir.appendingPathComponent("models", isDirectory: true)
         let llmDir = modelsDir.appendingPathComponent("qwen3-1.7b-4bit", isDirectory: true)
         try FileManager.default.createDirectory(at: llmDir, withIntermediateDirectories: true)
+        let q4URL = llmDir.appendingPathComponent("qwen3_base_instruct_q4_g64.bin")
+        try Data([1, 2, 3, 4]).write(to: q4URL)
 
-        let envNoQ4: [String: String] = [
+        let env: [String: String] = [
             "SKYDIVE_METAL_DECODE_BIN": binURL.path,
             "SKYDIVE_METAL_DECODE_TOKENIZER": tokURL.path,
             "SKYDIVE_CONTEXT_LLM_TOKENIZER": tokURL.path,
             "SKYDIVE_MODELS_DIR": modelsDir.path,
             "SKYDIVE_REPO_ROOT": dir.appendingPathComponent("no-repo").path,
         ]
-        XCTAssertNil(MetalDecodeBackendConfiguration.fromEnvironment(envNoQ4, memoryMode: .lowMemory4GB))
 
-        let q4URL = llmDir.appendingPathComponent("qwen3_base_instruct_q4_g64.bin")
-        try Data([1, 2, 3, 4]).write(to: q4URL)
-        let cfg = try XCTUnwrap(MetalDecodeBackendConfiguration.fromEnvironment(envNoQ4, memoryMode: .lowMemory4GB))
+        let cfg = try XCTUnwrap(MetalDecodeBackendConfiguration.fromEnvironment(env))
         XCTAssertEqual(cfg.weightsPath, q4URL.path)
-        XCTAssertEqual(cfg.draftMode, .none)
-        XCTAssertEqual(cfg.idleUnloadSeconds, 45.0)
+        XCTAssertEqual(cfg.draftMode, .hybridANEOverlapped)
+        XCTAssertEqual(cfg.idleUnloadSeconds, 90.0)
         XCTAssertTrue(cfg.lowMemoryMmap)
 
-        let ctxCfg = try XCTUnwrap(MetalDecodeBackendConfiguration.forContextSummarizer(environment: envNoQ4, memoryMode: .lowMemory4GB))
-        XCTAssertEqual(ctxCfg.draftMode, .none)
-        XCTAssertEqual(ctxCfg.idleUnloadSeconds, 45.0)
+        let ctxCfg = try XCTUnwrap(MetalDecodeBackendConfiguration.forContextSummarizer(environment: env))
+        XCTAssertEqual(ctxCfg.weightsPath, q4URL.path)
+        XCTAssertEqual(ctxCfg.draftMode, .hybridANEOverlapped)
+        XCTAssertEqual(ctxCfg.idleUnloadSeconds, 90.0)
         XCTAssertTrue(ctxCfg.lowMemoryMmap)
+
+        var disabledIdleEnv = env
+        disabledIdleEnv["SKYDIVE_LLM_IDLE_UNLOAD_SECONDS"] = "0"
+        let noIdleCfg = try XCTUnwrap(MetalDecodeBackendConfiguration.fromEnvironment(disabledIdleEnv))
+        XCTAssertNil(noIdleCfg.idleUnloadSeconds)
+        XCTAssertTrue(noIdleCfg.lowMemoryMmap)
     }
 
-    func testLiveMetalExecutorPassesLowMemoryFlagIdleUnloadsAndRespawns() async throws {
+    func testLiveMetalExecutorPassesLowMemoryFlagSharesSinglePIDIdleUnloadsAndRespawns() async throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let mockHelper = dir.appendingPathComponent("mock_metal_stdio.py")
         let script = """
         #!/usr/bin/env python3
-        import json, sys
+        import json, os, sys
         args = sys.argv[1:]
         print(json.dumps({"ready": True}), flush=True)
         for line in sys.stdin:
@@ -288,9 +187,8 @@ final class LowMemoryModeTests: XCTestCase {
             if not line:
                 continue
             has_low = "--low-memory" in args
-            has_no_ane = "--no-ane" in args
             text = json.dumps({
-                "cleanedText": f"low={has_low} no_ane={has_no_ane}",
+                "cleanedText": f"pid={os.getpid()} low={has_low}",
                 "isMeaningfulSpeech": True,
                 "removedFillersCount": 0,
                 "detectedSelfCorrection": False
@@ -321,134 +219,247 @@ final class LowMemoryModeTests: XCTestCase {
             idleUnloadSeconds: 0.25,
             lowMemoryMmap: true
         )
-        let executor = LiveMetalDirectDecodeExecutor()
-        defer { executor.terminateImmediately() }
+        let sharedExecutor = LiveMetalDirectDecodeExecutor()
+        defer { sharedExecutor.terminateImmediately() }
 
         let req = StochasticGenerationRequest(systemInstructions: "sys", userPrompt: "hello", temperature: 0.0, maxTokens: 32)
-        let out1 = try await executor.execute(configuration: cfg, request: req)
+        let out1 = try await sharedExecutor.execute(configuration: cfg, request: req)
         XCTAssertTrue(out1.rawText.contains("low=True"), "Must pass --low-memory flag to child process")
-        XCTAssertTrue(out1.rawText.contains("no_ane=True"), "Must pass --no-ane flag to child process")
-        let firstPID = await executor.activeProcessIdentifier()
+        let firstPID = await sharedExecutor.activeProcessIdentifier()
         XCTAssertNotNil(firstPID)
 
+        // Second call sharing the exact same executor reuses the same single child process PID
+        let outShared = try await sharedExecutor.execute(configuration: cfg, request: req)
+        let sharedPID = await sharedExecutor.activeProcessIdentifier()
+        XCTAssertEqual(sharedPID, firstPID)
+        XCTAssertTrue(outShared.rawText.contains("low=True"))
+
         try await Task.sleep(nanoseconds: 650_000_000)
-        let pidAfterIdle = await executor.activeProcessIdentifier()
+        let pidAfterIdle = await sharedExecutor.activeProcessIdentifier()
         XCTAssertNil(pidAfterIdle, "Child process must auto-unload after idle timeout")
 
-        let out2 = try await executor.execute(configuration: cfg, request: req)
+        let out2 = try await sharedExecutor.execute(configuration: cfg, request: req)
         XCTAssertTrue(out2.rawText.contains("low=True"))
-        let secondPID = await executor.activeProcessIdentifier()
+        let secondPID = await sharedExecutor.activeProcessIdentifier()
         XCTAssertNotNil(secondPID)
 
-        executor.terminateImmediately()
+        sharedExecutor.terminateImmediately()
         try await Task.sleep(nanoseconds: 100_000_000)
-        let pidAfterKill = await executor.activeProcessIdentifier()
+        let pidAfterKill = await sharedExecutor.activeProcessIdentifier()
         XCTAssertNil(pidAfterKill)
     }
 
-    // MARK: - 5. WindowContextSummarizer Mutex Hooks (Cache Miss Only + Error Safety)
+    // MARK: - 5. Supertonic 3 TTS Lazy-Load & Idle Auto-Unload
 
-    func testWindowContextSummarizerExecutionHooksRunOnlyOnCacheMissAndOnError() async {
-        let trace = EventTraceRecorder()
-        let stubLLM = RecordingContextSummaryLLM(trace: trace, shouldFail: false)
-        let hooks = WindowContextLLMExecutionHooks(
-            beforeLLMCall: { await trace.append("before") },
-            afterLLMCall: { await trace.append("after") }
+    @MainActor
+    func testSupertonicTTSLazyLoadIdleUnloadGenerationGuardAndStop() async throws {
+        let controller = SpySupertonicEngineController()
+        let cfg = Supertonic3ANEConfiguration(modelDirectory: "/nonexistent/supertonic")
+
+        // 1. Auto-unloads after idle timeout post-speak; never pre-loads on init
+        let tts = Supertonic3NativeANESpeechOutputBackend(
+            configuration: cfg,
+            idleUnloadSeconds: 0.15,
+            engineController: controller
         )
-        let summarizer = WindowContextSummarizer(backend: stubLLM, executionHooks: hooks)
-        let raw = WindowContextRawInput(appName: "Terminal", windowTitle: "skydive", rawWindowText: "Working on Swift concurrency and Whisper CoreML ANE decoding.", userGlossary: ["Skydive"])
+        let initialSynth = await controller.synthCount
+        let initialUnload = await controller.unloadCount
+        XCTAssertEqual(initialSynth, 0)
+        XCTAssertEqual(initialUnload, 0)
 
-        // 1. Cache miss -> before -> llm -> after
-        let r1 = await summarizer.summarizeRawInput(raw, focusSessionKey: "term:1")
-        XCTAssertEqual(r1.source, .llmGenerated)
-        let events1 = await trace.snapshot()
-        XCTAssertEqual(events1, ["before", "llm", "after"])
+        await tts.speak("hi")
+        // Wait for playbackTask to finish and trigger idle unload
+        for _ in 0..<25 {
+            let u = await controller.unloadCount
+            if u > 0 { break }
+            try await Task.sleep(nanoseconds: 40_000_000)
+        }
+        let synthAfterSpeak = await controller.synthCount
+        let unloadAfterIdle = await controller.unloadCount
+        XCTAssertGreaterThan(synthAfterSpeak, 0)
+        XCTAssertEqual(unloadAfterIdle, 1)
 
-        // 2. Cache hit -> ZERO hook invocations
-        let r2 = await summarizer.summarizeRawInput(raw, focusSessionKey: "term:1")
-        XCTAssertEqual(r2.source, .cacheHit)
-        let events2 = await trace.snapshot()
-        XCTAssertEqual(events2, ["before", "llm", "after"])
+        // 2. Second speak before timer fires cancels the stale timer via generation guard
+        await tts.speak("first")
+        try await Task.sleep(nanoseconds: 70_000_000)
+        await tts.speak("second")
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let unloadBeforeNewExpiry = await controller.unloadCount
+        XCTAssertEqual(unloadBeforeNewExpiry, 1, "Stale idle timer must not unload after a newer speak()")
+        for _ in 0..<20 {
+            let u = await controller.unloadCount
+            if u >= 2 { break }
+            try await Task.sleep(nanoseconds: 40_000_000)
+        }
+        let unloadAfterSecondIdle = await controller.unloadCount
+        XCTAssertEqual(unloadAfterSecondIdle, 2)
 
-        // 3. Empty input -> ZERO hook invocations
-        let r3 = await summarizer.summarizeRawInput(WindowContextRawInput(appName: "Notes", windowTitle: "", rawWindowText: "", userGlossary: []), focusSessionKey: "notes:1")
-        XCTAssertEqual(r3.source, .emptyInput)
-        let events3 = await trace.snapshot()
-        XCTAssertEqual(events3, ["before", "llm", "after"])
+        // 3. stopImmediately() schedules idle unload cleanly
+        await tts.speak("interrupt me")
+        await tts.stopImmediately()
+        for _ in 0..<20 {
+            let u = await controller.unloadCount
+            if u >= 3 { break }
+            try await Task.sleep(nanoseconds: 40_000_000)
+        }
+        let unloadAfterStop = await controller.unloadCount
+        XCTAssertEqual(unloadAfterStop, 3)
 
-        // 4. Error path -> afterLLMCall STILL runs so drafter is never stuck suspended!
-        let failTrace = EventTraceRecorder()
-        let failLLM = RecordingContextSummaryLLM(trace: failTrace, shouldFail: true)
-        let failHooks = WindowContextLLMExecutionHooks(
-            beforeLLMCall: { await failTrace.append("before") },
-            afterLLMCall: { await failTrace.append("after") }
+        // 4. Explicit unloadModels() cancels any pending timer and unloads immediately
+        await tts.prewarm()
+        await tts.unloadModels()
+        let unloadExplicit = await controller.unloadCount
+        XCTAssertEqual(unloadExplicit, 4)
+        try await Task.sleep(nanoseconds: 250_000_000)
+        let unloadAfterCancelledTimer = await controller.unloadCount
+        XCTAssertEqual(unloadAfterCancelledTimer, 4, "Explicit unloadModels() must not double-unload after timer")
+
+        // 5. idleUnloadSeconds == nil never auto-unloads
+        let persistentController = SpySupertonicEngineController()
+        let persistentTTS = Supertonic3NativeANESpeechOutputBackend(
+            configuration: cfg,
+            idleUnloadSeconds: nil,
+            engineController: persistentController
         )
-        let failSummarizer = WindowContextSummarizer(backend: failLLM, executionHooks: failHooks)
-        let r4 = await failSummarizer.summarizeRawInput(raw, focusSessionKey: "term:fail")
-        XCTAssertEqual(r4.source, .llmFailed)
-        let failEvents = await failTrace.snapshot()
-        XCTAssertEqual(failEvents, ["before", "llm", "after"])
+        await persistentTTS.prewarm()
+        try await Task.sleep(nanoseconds: 200_000_000)
+        let persistentUnloads = await persistentController.unloadCount
+        XCTAssertEqual(persistentUnloads, 0)
     }
 
-    // MARK: - 6. Model Manager & Allocation-Aware Defaults
+    // MARK: - 6. DispatchMemoryPressureMonitor Lifecycle Idempotency
 
-    func testModelManagerDefaultsFollowDynamicAllocationPlan() throws {
+    func testDispatchMemoryPressureMonitorIdempotentStartAndStop() {
+        let monitor = DispatchMemoryPressureMonitor()
+        // Stop before start is safe
+        monitor.stop()
+        // Repeated start and stop are safe and idempotent
+        monitor.start { _ in }
+        monitor.start { _ in }
+        monitor.stop()
+        monitor.stop()
+        // Restarting after stop is safe
+        monitor.start { _ in }
+        monitor.stop()
+    }
+
+    // MARK: - 7. Orchestrator Pressure Eviction, Active-Work Guards, Non-Overlap & Launch Prewarm
+
+    @MainActor
+    func testOrchestratorMemoryPressureEvictionAndActiveWorkProtection() async throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let modelsDir = dir.appendingPathComponent("models", isDirectory: true)
-        let cohereDir = modelsDir.appendingPathComponent("cohere-transcribe-2.0-nano-ane", isDirectory: true)
-        let ttsDir = modelsDir.appendingPathComponent("supertonic-3-ane", isDirectory: true)
-        let vadDir = modelsDir.appendingPathComponent("silero-vad-coreml", isDirectory: true)
-        try createSyntheticCohereBundle(at: cohereDir)
-        for rel in DefaultModelDescriptor.supertonic3ANE.requiredRelativeFiles {
-            let itemURL = ttsDir.appendingPathComponent(rel)
-            if rel.hasSuffix(".mlmodelc") {
-                try FileManager.default.createDirectory(at: itemURL, withIntermediateDirectories: true)
-            } else {
-                try FileManager.default.createDirectory(at: itemURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try Data("{}".utf8).write(to: itemURL)
-            }
+        let trace = EventTraceRecorder()
+        let spyLLM = SpyLifecycleLLMBackend()
+        let spyCtxLLM = RecordingContextSummaryLLM(trace: trace, shouldFail: false)
+        let spySpeech = SpyLifecycleSpeechBackend()
+        let spyTTS = SpyLifecycleTTSBackend()
+        let summarizer = WindowContextSummarizer(backend: spyCtxLLM)
+        let pressureMonitor = StubMemoryPressureMonitor()
+
+        let orch = SkydiveOrchestrator(
+            backend: spyLLM,
+            speechInput: spySpeech,
+            speechOutput: spyTTS,
+            windowContextSummarizer: summarizer,
+            flightRecorder: InteractionFlightRecorder(rootDirectory: dir),
+            benchmarksDirectory: dir,
+            initialDeliveryMode: .directCursorDictation,
+            initialSpeechRefinementEnabled: false,
+            initialWindowContextLLMEnabled: true,
+            memoryPolicy: .default,
+            memoryPressureMonitor: pressureMonitor
+        )
+
+        orch.startMemoryPressureMonitoring()
+        let startCount = pressureMonitor.startCount
+        XCTAssertEqual(startCount, 1)
+
+        // Prewarm on launch warms STT and SKIPS TTS prewarm
+        orch.prewarmSpeechBackend()
+        try await Task.sleep(nanoseconds: 80_000_000)
+        let sttPrewarm = await spySpeech.prewarmCount
+        let ttsPrewarm = await spyTTS.prewarmCount
+        XCTAssertEqual(sttPrewarm, 1)
+        XCTAssertEqual(ttsPrewarm, 0, "Default policy must lazy-load Supertonic 3 TTS instead of prewarming on launch")
+
+        // .normal -> no eviction
+        await orch.handleMemoryPressure(.normal)
+        XCTAssertEqual(orch.state.memoryPressureLevel, .normal)
+        let llmNormal = await spyLLM.shutdownCount
+        let ttsNormal = await spyTTS.unloadCount
+        let sttNormal = await spySpeech.unloadCount
+        XCTAssertEqual(llmNormal, 0)
+        XCTAssertEqual(ttsNormal, 0)
+        XCTAssertEqual(sttNormal, 0)
+
+        // .warning while idle -> evicts LLM + Context LLM + TTS, keeps STT warm
+        await orch.handleMemoryPressure(.warning)
+        XCTAssertEqual(orch.state.memoryPressureLevel, .warning)
+        let llmWarn = await spyLLM.shutdownCount
+        let ttsWarn = await spyTTS.unloadCount
+        let sttWarn = await spySpeech.unloadCount
+        XCTAssertEqual(llmWarn, 1)
+        XCTAssertEqual(ttsWarn, 1)
+        XCTAssertEqual(sttWarn, 0, "Warning pressure must keep STT warm")
+
+        // .warning while speaking -> protects active TTS while still evicting idle LLM
+        await orch.dispatch(.readingStarted(headline: "Reading"))
+        XCTAssertTrue(orch.state.isSpeaking)
+        await orch.handleMemoryPressure(.warning)
+        let llmWhileSpeaking = await spyLLM.shutdownCount
+        let ttsProtected = await spyTTS.unloadCount
+        XCTAssertEqual(llmWhileSpeaking, 2, "Idle LLM should still be evicted while speaking")
+        XCTAssertEqual(ttsProtected, 1, "Active TTS must not be evicted while speaking")
+        await orch.dispatch(.ttsFinished)
+        XCTAssertFalse(orch.state.isSpeaking)
+
+        // .warning while processing -> protects active LLM & STT while evicting idle TTS
+        orch.setSpeechRefinementEnabled(true)
+        await spyLLM.setHoldNextRequest(true)
+        let processTask = Task { @MainActor in
+            await orch.dispatch(.finalTranscript("hello world"))
         }
-        for rel in DefaultModelDescriptor.sileroVAD.requiredRelativeFiles {
-            let fileURL = vadDir.appendingPathComponent(rel)
-            try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try Data("vad".utf8).write(to: fileURL)
+        for _ in 0..<40 {
+            if orch.state.isProcessing { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
         }
+        XCTAssertTrue(orch.state.isProcessing, "Expected orchestrator to be in processing state")
+        await orch.handleMemoryPressure(.warning)
+        let llmProtected = await spyLLM.shutdownCount
+        let ttsWhileProcessing = await spyTTS.unloadCount
+        XCTAssertEqual(llmProtected, 2, "Active LLM must not be evicted while processing")
+        XCTAssertEqual(ttsWhileProcessing, 2, "Idle TTS should still be evicted while processing")
+        await spyLLM.releaseHeldRequest()
+        _ = await processTask.value
+        orch.setSpeechRefinementEnabled(false)
 
-        let manager = SkydiveModelManager(environment: [
-            "SKYDIVE_MODELS_DIR": modelsDir.path,
-            "SKYDIVE_REPO_ROOT": dir.appendingPathComponent("no-repo").path,
-        ])
+        // .critical while actively listening -> protects active STT while still evicting idle LLM + TTS
+        await orch.dispatch(.primaryHotkeyPressed)
+        XCTAssertTrue(orch.state.isListening)
+        await orch.handleMemoryPressure(.critical)
+        XCTAssertEqual(orch.state.memoryPressureLevel, .critical)
+        let sttListeningProtected = await spySpeech.unloadCount
+        let llmCritListening = await spyLLM.shutdownCount
+        let ttsCritListening = await spyTTS.unloadCount
+        XCTAssertEqual(sttListeningProtected, 0, "Active STT must never be evicted while listening")
+        XCTAssertEqual(llmCritListening, 3)
+        XCTAssertEqual(ttsCritListening, 3)
+        await orch.stopListening()
 
-        // Case 1 (no LLM at all) needs Cohere 2 Nano + Supertonic 3 + Silero VAD (already installed!)
-        let planNoLLM = LowMemoryAllocationPlan.resolve(
-            for: .init(deliveryMode: .directCursorDictation, speechRefinementEnabled: false, windowContextLLMEnabled: false)
-        )
-        XCTAssertEqual(
-            DefaultModelDescriptor.defaults(for: .lowMemory4GB, allocation: planNoLLM).map(\.id),
-            [.cohere2NanoANE, .supertonic3ANE, .sileroVAD]
-        )
-        XCTAssertTrue(manager.areAllDefaultModelsInstalled(for: .lowMemory4GB, allocation: planNoLLM))
+        // .critical while completely idle -> evicts LLM + TTS + STT
+        await orch.handleMemoryPressure(.critical)
+        let sttCritIdle = await spySpeech.unloadCount
+        XCTAssertEqual(sttCritIdle, 1, "Idle STT must be evicted under critical pressure")
 
-        // Case 3 (LLM Cleanup ON) needs Cohere 2 Nano + Qwen3 + Supertonic 3 + Silero VAD (Qwen3 missing!)
-        let planStandalone = LowMemoryAllocationPlan.resolve(
-            for: .init(deliveryMode: .directCursorDictation, speechRefinementEnabled: true, windowContextLLMEnabled: false)
-        )
-        XCTAssertEqual(
-            DefaultModelDescriptor.defaults(for: .lowMemory4GB, allocation: planStandalone).map(\.id),
-            [.cohere2NanoANE, .qwen3Instruct1_7BQ4, .supertonic3ANE, .sileroVAD]
-        )
-        XCTAssertFalse(manager.areAllDefaultModelsInstalled(for: .lowMemory4GB, allocation: planStandalone))
-
-        // Default low-memory download includes all 4 default models
-        XCTAssertEqual(DefaultModelDescriptor.defaults(for: .lowMemory4GB).count, 4)
+        // shutdownBackendsImmediately stops pressure monitor
+        orch.shutdownBackendsImmediately()
+        XCTAssertEqual(pressureMonitor.stopCount, 1)
     }
 
-    // MARK: - 7. Orchestrator Toggles, Non-Overlap Guard & Backend Teardown
-
     @MainActor
-    func testOrchestratorLowMemoryContextToggleAndNoOverlapWhileListening() async throws {
+    func testOrchestratorUnconditionallyDefersContextLLMWhileListeningAndToggleDisablesIt() async throws {
         let suiteName = "com.skydive.tests.orchmem.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -465,55 +476,114 @@ final class LowMemoryModeTests: XCTestCase {
         let orch = SkydiveOrchestrator(
             backend: spyLLM,
             speechInput: spySpeech,
-            speechOutput: MockSpeechOutput(),
+            speechOutput: SpyLifecycleTTSBackend(),
             windowContextSummarizer: summarizer,
             flightRecorder: InteractionFlightRecorder(rootDirectory: dir),
             benchmarksDirectory: dir,
             initialDeliveryMode: .directCursorDictation,
             initialSpeechRefinementEnabled: false,
-            initialLowMemoryModeEnabled: true,
             initialWindowContextLLMEnabled: true
         )
 
-        // Starts in Case 2 (Cohere 2 Nano Pure-ANE + Context LLM, no drafter mutex needed)
-        XCTAssertEqual(orch.state.lowMemoryAllocationPlan?.sttSelection, .cohere2NanoANE)
-        XCTAssertEqual(orch.state.lowMemoryAllocationPlan?.useDrafterContextMutex, false)
-
-        // While actively listening in Low-Memory Mode, scheduleWindowContextSummaryRefresh MUST NOT invoke Context LLM!
+        // Even with NO manual mode toggle, Context LLM cache misses NEVER overlap active listening
         await orch.dispatch(.primaryHotkeyPressed)
         XCTAssertTrue(orch.state.isListening)
-        let ws = WorkspaceSnapshot(cursor: CursorContext(appName: "Terminal", bundleIdentifier: "com.apple.Terminal", windowTitle: "test", precedingText: "Some long context about Swift actors and CoreML Whisper models running on Apple Silicon."))
+        let ws = WorkspaceSnapshot(cursor: CursorContext(appName: "Terminal", bundleIdentifier: "com.apple.Terminal", windowTitle: "test", precedingText: "Some long context about Swift actors and CoreML models running on Apple Silicon."))
         orch.scheduleWindowContextSummaryRefresh(workspace: ws, expectedEpoch: 0)
         try await Task.sleep(nanoseconds: 120_000_000)
         let duringListenCalls = await trace.snapshot()
-        XCTAssertTrue(duringListenCalls.isEmpty, "Context LLM must NEVER run on cache miss while mic is active in Low-Memory Mode")
+        XCTAssertTrue(duringListenCalls.isEmpty, "Context LLM must NEVER run on cache miss while mic is active")
         await orch.stopListening()
 
-        // Disabling Window Context LLM persists and switches plan to Case 1 (0 MB LLM) and reloads backends
+        // Disabling Window Context LLM persists and leaves STT warm (no unnecessary backend reload!)
         orch.setWindowContextLLMEnabled(false, persistTo: defaults)
         XCTAssertFalse(orch.state.windowContextLLMEnabled)
         XCTAssertFalse(WindowContextLLMPreference.loadPersisted(from: defaults))
-        XCTAssertEqual(orch.state.lowMemoryAllocationPlan?.llmBudgetMB, 0)
-        XCTAssertEqual(orch.state.lowMemoryAllocationPlan?.useDrafterContextMutex, false)
-
-        for _ in 0..<40 {
-            let u = await spySpeech.unloadCount
-            let s = await spyLLM.shutdownCount
-            if u > 0 && s > 0 && orch.state.memoryUsage != nil { break }
-            try await Task.sleep(nanoseconds: 50_000_000)
-        }
+        try await Task.sleep(nanoseconds: 80_000_000)
         let unloaded = await spySpeech.unloadCount
-        let shutDown = await spyLLM.shutdownCount
-        XCTAssertEqual(unloaded, 1)
-        XCTAssertEqual(shutDown, 1)
-        XCTAssertNotNil(orch.state.memoryUsage)
+        XCTAssertEqual(unloaded, 0, "Disabling Context LLM must not tear down warm STT")
+    }
+
+    // MARK: - 8. WindowContextSummarizer Hooks (Cache Miss Only + Error Safety)
+
+    func testWindowContextSummarizerExecutionHooksRunOnlyOnCacheMissAndOnError() async {
+        let trace = EventTraceRecorder()
+        let stubLLM = RecordingContextSummaryLLM(trace: trace, shouldFail: false)
+        let hooks = WindowContextLLMExecutionHooks(
+            beforeLLMCall: { await trace.append("before") },
+            afterLLMCall: { await trace.append("after") }
+        )
+        let summarizer = WindowContextSummarizer(backend: stubLLM, executionHooks: hooks)
+        let raw = WindowContextRawInput(appName: "Terminal", windowTitle: "skydive", rawWindowText: "Working on Swift concurrency and CoreML ANE decoding.", userGlossary: ["Skydive"])
+
+        let r1 = await summarizer.summarizeRawInput(raw, focusSessionKey: "term:1")
+        XCTAssertEqual(r1.source, .llmGenerated)
+        let events1 = await trace.snapshot()
+        XCTAssertEqual(events1, ["before", "llm", "after"])
+
+        let r2 = await summarizer.summarizeRawInput(raw, focusSessionKey: "term:1")
+        XCTAssertEqual(r2.source, .cacheHit)
+        let events2 = await trace.snapshot()
+        XCTAssertEqual(events2, ["before", "llm", "after"])
+
+        let r3 = await summarizer.summarizeRawInput(WindowContextRawInput(appName: "Notes", windowTitle: "", rawWindowText: "", userGlossary: []), focusSessionKey: "notes:1")
+        XCTAssertEqual(r3.source, .emptyInput)
+        let events3 = await trace.snapshot()
+        XCTAssertEqual(events3, ["before", "llm", "after"])
+
+        let failTrace = EventTraceRecorder()
+        let failLLM = RecordingContextSummaryLLM(trace: failTrace, shouldFail: true)
+        let failHooks = WindowContextLLMExecutionHooks(
+            beforeLLMCall: { await failTrace.append("before") },
+            afterLLMCall: { await failTrace.append("after") }
+        )
+        let failSummarizer = WindowContextSummarizer(backend: failLLM, executionHooks: failHooks)
+        let r4 = await failSummarizer.summarizeRawInput(raw, focusSessionKey: "term:fail")
+        XCTAssertEqual(r4.source, .llmFailed)
+        let failEvents = await failTrace.snapshot()
+        XCTAssertEqual(failEvents, ["before", "llm", "after"])
+    }
+
+    // MARK: - 9. Speech Backend Default & Silero Neural VAD Preservation
+
+    func testSpeechBackendDefaultAndSileroVADPreserved() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let cohereDir = dir.appendingPathComponent("cohere-transcribe-2.0-nano-ane", isDirectory: true)
+        try createSyntheticCohereBundle(at: cohereDir)
+        let env = [
+            "SKYDIVE_MODELS_DIR": dir.path,
+            "SKYDIVE_REPO_ROOT": dir.appendingPathComponent("no-repo").path,
+        ]
+        XCTAssertTrue(SpeechInputBackendFactory.makeDefault(environment: env) is Cohere2NanoANEBackend)
+
+        var appleEnv = env
+        appleEnv["SKYDIVE_STT_ENGINE"] = "apple"
+        XCTAssertTrue(SpeechInputBackendFactory.makeDefault(environment: appleEnv) is AppleSpeechAnalyzerBackend)
+
+        let energyFallback = HysteresisVAD.makeLiveDictationVAD(
+            maxUtteranceSeconds: 28.0,
+            environment: ["SKYDIVE_VAD_MODE": "energy"]
+        )
+        XCTAssertFalse(energyFallback.usesNeuralVAD)
+
+        if SileroCoreMLSpeechScorer.loadDefault() != nil {
+            let largeCfg = WhisperCoreMLANEConfiguration(variant: .largeV3, modelDirectory: "/nonexistent/large")
+            let standalone = WhisperCoreMLANEBackend(configuration: largeCfg)
+            let before = await standalone.debugUsesNeuralVAD()
+            XCTAssertTrue(before)
+            await standalone.unloadModels()
+            let after = await standalone.debugUsesNeuralVAD()
+            XCTAssertTrue(after)
+        }
     }
 
     // MARK: - Helpers
 
     private func makeTempDir() throws -> URL {
         let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("skydive-lowmem-test-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("skydive-mempolicy-test-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }
@@ -527,85 +597,6 @@ final class LowMemoryModeTests: XCTestCase {
             } else {
                 try Data("{}".utf8).write(to: itemURL)
             }
-        }
-    }
-
-    private func createSyntheticWhisperV2Bundle(
-        at dir: URL,
-        includeSplitEncoder: Bool
-    ) throws {
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        var items = ["MelSpectrogram.mlmodelc", "TextDecoder_v2.mlmodelc", "decoder_token_embeddings.bin", "decoder_pos_embeddings.bin", "v2_config.json", "tokenizer.json"]
-        if includeSplitEncoder {
-            items.append(contentsOf: ["AudioEncoder.mlmodelc", "CrossKVProjector_v2.mlmodelc"])
-        } else {
-            items.append("AudioEncoder_v2.mlmodelc")
-        }
-        for rel in items {
-            let itemURL = dir.appendingPathComponent(rel)
-            if rel.hasSuffix(".mlmodelc") {
-                try FileManager.default.createDirectory(at: itemURL, withIntermediateDirectories: true)
-            } else {
-                try Data("{}".utf8).write(to: itemURL)
-            }
-        }
-    }
-
-    func testLowMemoryModePreservesSileroNeuralVADAcrossAllAllocationPlansAndLifecycleOps() async {
-        // 1. All 4 Low-Memory workload combinations keep Silero Neural VAD enabled within 4 GB.
-        let cases: [LowMemoryWorkloadFeatures] = [
-            .init(deliveryMode: .directCursorDictation, speechRefinementEnabled: false, windowContextLLMEnabled: false),
-            .init(deliveryMode: .directCursorDictation, speechRefinementEnabled: false, windowContextLLMEnabled: true),
-            .init(deliveryMode: .directCursorDictation, speechRefinementEnabled: true, windowContextLLMEnabled: false),
-            .init(deliveryMode: .agentAndDictation, speechRefinementEnabled: true, windowContextLLMEnabled: true),
-        ]
-        for features in cases {
-            let plan = LowMemoryAllocationPlan.resolve(for: features)
-            XCTAssertTrue(plan.neuralVADEnabled, "Silero Neural VAD must stay enabled in Low-Memory plan: \(plan.summaryLabel)")
-            XCTAssertTrue(plan.fitsWithinHardBudget)
-            XCTAssertTrue(
-                DefaultModelDescriptor.defaults(for: .lowMemory4GB, allocation: plan).contains(.sileroVAD),
-                "Low-Memory default models must always include .sileroVAD"
-            )
-        }
-        XCTAssertTrue(DefaultModelDescriptor.defaults(for: .lowMemory4GB).contains(.sileroVAD))
-
-        // 2. Budget breakdown explicitly accounts for Silero VAD & Supertonic 3 and stays within hard budget.
-        let lowBreakdown = SkydiveMemoryBudgetMode.lowMemory4GB.budgetBreakdown
-        XCTAssertTrue(lowBreakdown.fitsWithinHardBudget)
-        XCTAssertTrue(lowBreakdown.components.contains { $0.name.localizedCaseInsensitiveContains("Silero VAD") })
-        XCTAssertTrue(lowBreakdown.components.contains { $0.name.localizedCaseInsensitiveContains("Supertonic 3") })
-        let fullBreakdown = SkydiveMemoryBudgetMode.fullPerformance.budgetBreakdown
-        XCTAssertTrue(fullBreakdown.components.contains { $0.name.localizedCaseInsensitiveContains("Silero VAD") })
-        XCTAssertTrue(fullBreakdown.components.contains { $0.name.localizedCaseInsensitiveContains("Supertonic 3") })
-
-        // 3. Explicit SKYDIVE_VAD_MODE=energy override falls back cleanly to energy VAD.
-        let energyFallback = HysteresisVAD.makeLiveDictationVAD(
-            maxUtteranceSeconds: 28.0,
-            environment: ["SKYDIVE_VAD_MODE": "energy"]
-        )
-        XCTAssertFalse(energyFallback.usesNeuralVAD)
-
-        // 4. When Silero VAD is installed locally, legacy Whisper + Qwen3 backends keep it enabled.
-        if SileroCoreMLSpeechScorer.loadDefault() != nil {
-            let largeCfg = WhisperCoreMLANEConfiguration(variant: .largeV3, modelDirectory: "/nonexistent/large")
-            let standalone = WhisperCoreMLANEBackend(configuration: largeCfg, memoryMode: .lowMemory4GB)
-            let standaloneBefore = await standalone.debugUsesNeuralVAD()
-            XCTAssertTrue(standaloneBefore)
-            await standalone.unloadModels()
-            let standaloneAfter = await standalone.debugUsesNeuralVAD()
-            XCTAssertTrue(standaloneAfter)
-
-            let qwen = Qwen3ASRHybridBackend(
-                configuration: Qwen3ASRConfiguration(
-                    aneModelDirectory: "/nonexistent/ane",
-                    metalBinaryPath: "/nonexistent/metal",
-                    metalWeightsPath: "/nonexistent/weights",
-                    tokenizerPath: "/nonexistent/tokenizer"
-                )
-            )
-            let qwenUsesNeural = await qwen.debugUsesNeuralVAD()
-            XCTAssertTrue(qwenUsesNeural)
         }
     }
 }
@@ -646,6 +637,18 @@ private actor RecordingContextSummaryLLM: StochasticModelBackend {
 private actor SpyLifecycleLLMBackend: StochasticModelBackend {
     nonisolated let backendName = "SpyLifecycleLLM"
     private(set) var shutdownCount = 0
+    private var holdNextRequest = false
+    private var pendingContinuation: CheckedContinuation<Void, Never>?
+
+    func setHoldNextRequest(_ hold: Bool) {
+        holdNextRequest = hold
+    }
+
+    func releaseHeldRequest() {
+        holdNextRequest = false
+        pendingContinuation?.resume()
+        pendingContinuation = nil
+    }
 
     func checkHealth() async -> StochasticBackendStatus {
         StochasticBackendStatus(backendName: backendName, isAvailable: false, detail: "spy", activeModel: nil)
@@ -655,6 +658,11 @@ private actor SpyLifecycleLLMBackend: StochasticModelBackend {
         _ type: T.Type,
         request: StochasticGenerationRequest
     ) async throws -> T {
+        if holdNextRequest {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                pendingContinuation = cont
+            }
+        }
         throw StochasticBackendError.backendUnavailable("spy")
     }
 
@@ -665,18 +673,72 @@ private actor SpyLifecycleLLMBackend: StochasticModelBackend {
 
 private actor SpyLifecycleSpeechBackend: SpeechInputBackend {
     nonisolated let backendName = "SpyLifecycleSpeech"
+    private(set) var prewarmCount = 0
     private(set) var unloadCount = 0
 
     func startListening(onEvent: @escaping @Sendable (SpeechInputEvent) -> Void) async throws {}
     func stopListening() async {}
+    func prewarm() async {
+        prewarmCount += 1
+    }
     func unloadModels() async {
         unloadCount += 1
     }
 }
 
-private actor MockSpeechOutput: SpeechOutputBackend {
-    nonisolated let backendName = "MockSpeechOutput"
+private actor SpyLifecycleTTSBackend: SpeechOutputBackend {
+    nonisolated let backendName = "SpyLifecycleTTS"
+    private(set) var prewarmCount = 0
+    private(set) var unloadCount = 0
     var isSpeaking: Bool { false }
+
     func speak(_ text: String, rate: Float?) async {}
     func stopImmediately() async {}
+    func prewarm() async {
+        prewarmCount += 1
+    }
+    func unloadModels() async {
+        unloadCount += 1
+    }
+}
+
+private actor SpySupertonicEngineController: Supertonic3ANEEngineControlling {
+    private(set) var prewarmCount = 0
+    private(set) var synthCount = 0
+    private(set) var unloadCount = 0
+
+    func prewarm() async {
+        prewarmCount += 1
+    }
+
+    func synthesizeWAV(text: String, voice: String?, speed: Float?) async -> Data? {
+        synthCount += 1
+        // Return empty Data so playbackTask exits immediately without touching audio hardware
+        return Data()
+    }
+
+    func unloadModels() async {
+        unloadCount += 1
+    }
+}
+
+private final class StubMemoryPressureMonitor: MemoryPressureObserving, @unchecked Sendable {
+    private let lock = NSLock()
+    private(set) var startCount = 0
+    private(set) var stopCount = 0
+    private var handler: (@Sendable (SkydiveMemoryPressureLevel) -> Void)?
+
+    func start(onChange: @escaping @Sendable (SkydiveMemoryPressureLevel) -> Void) {
+        lock.lock()
+        startCount += 1
+        handler = onChange
+        lock.unlock()
+    }
+
+    func stop() {
+        lock.lock()
+        stopCount += 1
+        handler = nil
+        lock.unlock()
+    }
 }

@@ -93,7 +93,7 @@ if [[ -z "${VERSION}" && -f "${REPO_ROOT}/VERSION" ]]; then
   VERSION="$(tr -d '[:space:]' < "${REPO_ROOT}/VERSION")"
 fi
 if [[ -z "${VERSION}" ]]; then
-  VERSION="0.5.0"
+  VERSION="0.6.0"
 fi
 VERSION="${VERSION#v}"
 

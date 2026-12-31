@@ -208,8 +208,7 @@ public struct WhisperCoreMLANEConfiguration: Sendable, Equatable {
     public static func fromEnvironment(
         _ env: [String: String] = ProcessInfo.processInfo.environment,
         defaultComputePreference: WhisperComputePreference = .pureANE,
-        memoryMode: SkydiveMemoryBudgetMode = .fullPerformance,
-        lowMemoryPlan: LowMemoryAllocationPlan? = nil
+        memoryPolicy: SkydiveMemoryPolicy = .default
     ) -> WhisperCoreMLANEConfiguration? {
         let rawEngine = env["SKYDIVE_STT_ENGINE"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         if rawEngine == "apple" || rawEngine == "speechanalyzer"
@@ -230,9 +229,8 @@ public struct WhisperCoreMLANEConfiguration: Sendable, Equatable {
             defaultPreference: defaultComputePreference
         )
         let allowLegacy = env["SKYDIVE_ALLOW_LEGACY_WHISPER_V1"] == "1"
-        let shouldLoadVerifyModel: Bool = memoryMode.isLowMemory
-            ? (lowMemoryPlan?.loadWhisperVerifyModel ?? false)
-            : true
+        _ = memoryPolicy
+        let shouldLoadVerifyModel = true
 
         let requestedSpecPair = rawEngine == "whisper_spec"
             || rawEngine == "whisper_large_v2_spec"
@@ -4292,13 +4290,13 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
 
     public init(
         configuration: WhisperCoreMLANEConfiguration,
-        memoryMode: SkydiveMemoryBudgetMode = .fullPerformance
+        memoryPolicy: SkydiveMemoryPolicy = .default
     ) {
         self.configuration = configuration
         self.backendName = configuration.variant.displayName(computePreference: configuration.computePreference)
         let ring = LosslessAudioCaptureRingBuffer(
-            maxDurationSeconds: memoryMode.audioRingBufferMaxSeconds,
-            maxQueuedUtterances: memoryMode.audioRingBufferMaxQueuedUtterances
+            maxDurationSeconds: memoryPolicy.audioRingBufferMaxSeconds,
+            maxQueuedUtterances: memoryPolicy.audioRingBufferMaxQueuedUtterances
         )
         self.captureBuffer = ring
         self.frameSink = WhisperAudioFrameSink(captureBuffer: ring)
@@ -4319,14 +4317,12 @@ public actor WhisperCoreMLANEBackend: OfflineCapableSpeechInputBackend {
     public static func checkStaticStatus(
         environment: [String: String] = ProcessInfo.processInfo.environment,
         defaultComputePreference: WhisperComputePreference = .pureANE,
-        memoryMode: SkydiveMemoryBudgetMode = .fullPerformance,
-        lowMemoryPlan: LowMemoryAllocationPlan? = nil
+        memoryPolicy: SkydiveMemoryPolicy = .default
     ) -> SpeechBackendStatus? {
         guard let cfg = WhisperCoreMLANEConfiguration.fromEnvironment(
             environment,
             defaultComputePreference: defaultComputePreference,
-            memoryMode: memoryMode,
-            lowMemoryPlan: lowMemoryPlan
+            memoryPolicy: memoryPolicy
         ), cfg.hasRequiredArtifacts
         else {
             return nil

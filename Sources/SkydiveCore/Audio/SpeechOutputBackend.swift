@@ -101,20 +101,20 @@ public enum SpeechOutputPreferences {
     }
 
     public static func loadPersistedVoice(
-        from defaults: UserDefaults = SkydiveMemoryBudgetMode.sharedPreferencesStore()
+        from defaults: UserDefaults = SkydivePreferences.sharedStore()
     ) -> String {
         normalizeVoice(defaults.string(forKey: voiceUserDefaultsKey))
     }
 
     public static func persistVoice(
         _ voice: String,
-        to defaults: UserDefaults = SkydiveMemoryBudgetMode.sharedPreferencesStore()
+        to defaults: UserDefaults = SkydivePreferences.sharedStore()
     ) {
         defaults.set(normalizeVoice(voice), forKey: voiceUserDefaultsKey)
     }
 
     public static func loadPersistedSpeed(
-        from defaults: UserDefaults = SkydiveMemoryBudgetMode.sharedPreferencesStore()
+        from defaults: UserDefaults = SkydivePreferences.sharedStore()
     ) -> Float {
         guard let raw = defaults.object(forKey: speedUserDefaultsKey) as? NSNumber else {
             return defaultSpeed
@@ -124,14 +124,14 @@ public enum SpeechOutputPreferences {
 
     public static func persistSpeed(
         _ speed: Float,
-        to defaults: UserDefaults = SkydiveMemoryBudgetMode.sharedPreferencesStore()
+        to defaults: UserDefaults = SkydivePreferences.sharedStore()
     ) {
         defaults.set(clampSpeed(speed), forKey: speedUserDefaultsKey)
     }
 
     public static func resolveVoice(
         environment: [String: String] = ProcessInfo.processInfo.environment,
-        defaults: UserDefaults = SkydiveMemoryBudgetMode.sharedPreferencesStore()
+        defaults: UserDefaults = SkydivePreferences.sharedStore()
     ) -> String {
         if let raw = environment["SUPERTONIC_VOICE"]?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
             return raw
@@ -144,7 +144,7 @@ public enum SpeechOutputPreferences {
 
     public static func resolveSpeed(
         environment: [String: String] = ProcessInfo.processInfo.environment,
-        defaults: UserDefaults = SkydiveMemoryBudgetMode.sharedPreferencesStore()
+        defaults: UserDefaults = SkydivePreferences.sharedStore()
     ) -> Float {
         if let rawStr = environment["SKYDIVE_TTS_SPEED"]?.trimmingCharacters(in: .whitespacesAndNewlines),
            !rawStr.isEmpty,
@@ -395,7 +395,7 @@ public final class LocalHTTPNeuralTTSBackend: NSObject, SpeechOutputBackend, AVA
 
     public static func makeFromEnvironment(
         _ env: [String: String] = ProcessInfo.processInfo.environment,
-        defaults: UserDefaults = SkydiveMemoryBudgetMode.sharedPreferencesStore()
+        defaults: UserDefaults = SkydivePreferences.sharedStore()
     ) -> LocalHTTPNeuralTTSBackend {
         let rawURL = env["SKYDIVE_TTS_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines)
             ?? env["SUPERTONIC_URL"].map { $0.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("/v1/audio/speech") ? $0 : "\($0.trimmingCharacters(in: .whitespacesAndNewlines))/v1/audio/speech" }
@@ -808,13 +808,14 @@ private actor Supertonic3ANEEngineActor: Supertonic3ANEEngineControlling {
 
 /// Native in-process Supertonic 3 Pure-ANE TTS backend (Path B+2, 0% GPU, no daemon).
 /// Pipelines chunk `i+1` synthesis off the main actor while chunk `i` plays via `AVAudioPlayer`,
-/// with instant barge-in cancellation on `stopImmediately()`. Falls back to `AVSpeechOutputBackend`
-/// only if native ANE synthesis fails.
+/// lazy-loads on first speak, auto-unloads after idle timeout, and supports instant barge-in cancellation
+/// on `stopImmediately()`. Falls back to `AVSpeechOutputBackend` only if native ANE synthesis fails.
 @MainActor
 public final class Supertonic3NativeANESpeechOutputBackend: NSObject, SpeechOutputBackend, AVAudioPlayerDelegate {
     private let nameBox: LockedNameBox
     public nonisolated var backendName: String { nameBox.get() }
     public let configuration: Supertonic3ANEConfiguration
+    public let idleUnloadSeconds: TimeInterval?
 
     private var activeVoice: String
     private var activeSpeed: Float
@@ -827,16 +828,21 @@ public final class Supertonic3NativeANESpeechOutputBackend: NSObject, SpeechOutp
     private var activeNextPrepTask: Task<Supertonic3WAVSynthesisResult?, Never>?
     private var playbackTask: Task<Void, Never>?
     private var chunkCompletion: CheckedContinuation<Void, Never>?
-    private var speakingState = false
+    private var idleUnloadTask: Task<Void, Never>?
+    private var activityGeneration: UInt64 = 0
     private var playbackGeneration: UInt64 = 0
+    private var hasEverUsedEngine = false
+    private var speakingState = false
 
     public convenience init(
         configuration: Supertonic3ANEConfiguration,
-        fallback: AVSpeechOutputBackend = AVSpeechOutputBackend()
+        fallback: AVSpeechOutputBackend = AVSpeechOutputBackend(),
+        idleUnloadSeconds: TimeInterval? = SkydiveMemoryPolicy.default.ttsIdleUnloadSeconds
     ) {
         self.init(
             configuration: configuration,
             fallback: fallback,
+            idleUnloadSeconds: idleUnloadSeconds,
             engineController: Supertonic3ANEEngineActor(configuration: configuration)
         )
     }
@@ -844,10 +850,12 @@ public final class Supertonic3NativeANESpeechOutputBackend: NSObject, SpeechOutp
     internal init(
         configuration: Supertonic3ANEConfiguration,
         fallback: AVSpeechOutputBackend = AVSpeechOutputBackend(),
+        idleUnloadSeconds: TimeInterval? = SkydiveMemoryPolicy.default.ttsIdleUnloadSeconds,
         engineController: any Supertonic3ANEEngineControlling,
         testChunkPlayer: (@MainActor (Data, UInt64) async -> Void)? = nil
     ) {
         self.configuration = configuration
+        self.idleUnloadSeconds = idleUnloadSeconds.map { max(0.05, $0) }
         self.activeVoice = SpeechOutputPreferences.normalizeVoice(configuration.voice)
         self.activeSpeed = SpeechOutputPreferences.clampSpeed(configuration.speed)
         self.nameBox = LockedNameBox(Self.formatBackendName(voice: self.activeVoice, speed: self.activeSpeed, variant: configuration.variant))
@@ -861,6 +869,39 @@ public final class Supertonic3NativeANESpeechOutputBackend: NSObject, SpeechOutp
         let variantSuffix = (variant == .w8) ? " · W8" : ""
         let speedStr = String(format: "%.2fx", speed)
         return "Supertonic 3 Native ANE (\(voice) · \(speedStr)\(variantSuffix) · 0% GPU)"
+    }
+
+    private func cancelIdleUnload() {
+        idleUnloadTask?.cancel()
+        idleUnloadTask = nil
+        activityGeneration &+= 1
+    }
+
+    private func scheduleIdleUnloadIfNeeded() {
+        idleUnloadTask?.cancel()
+        idleUnloadTask = nil
+        guard hasEverUsedEngine, let seconds = idleUnloadSeconds, seconds > 0, !speakingState else {
+            return
+        }
+        let expectedGen = activityGeneration
+        let sleepNs = UInt64(max(0.05, seconds) * 1_000_000_000.0)
+        idleUnloadTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: sleepNs)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled,
+                  let self,
+                  self.activityGeneration == expectedGen,
+                  !self.speakingState
+            else {
+                return
+            }
+            self.idleUnloadTask = nil
+            self.hasEverUsedEngine = false
+            await self.engineController.unloadModels()
+        }
     }
 
     public func applyVoicePreferences(voice: String, speed: Float) async {
@@ -882,11 +923,16 @@ public final class Supertonic3NativeANESpeechOutputBackend: NSObject, SpeechOutp
     }
 
     public func prewarm() async {
+        cancelIdleUnload()
+        hasEverUsedEngine = true
         await engineController.prewarm()
+        scheduleIdleUnloadIfNeeded()
     }
 
     public func unloadModels() async {
-        await stopImmediately()
+        cancelIdleUnload()
+        await stopPlayback(rescheduleIdleUnload: false)
+        hasEverUsedEngine = false
         await engineController.unloadModels()
     }
 
@@ -901,6 +947,7 @@ public final class Supertonic3NativeANESpeechOutputBackend: NSObject, SpeechOutp
         )
         guard !chunks.isEmpty else { return }
 
+        cancelIdleUnload()
         playbackGeneration &+= 1
         let myGen = playbackGeneration
         stopActivePlaybackSynchronously()
@@ -911,6 +958,7 @@ public final class Supertonic3NativeANESpeechOutputBackend: NSObject, SpeechOutp
         let targetSpeed: Float = rate.map { SpeechOutputPreferences.clampSpeed($0) } ?? self.activeSpeed
         let controller = self.engineController
         let speakStartNs = DispatchTime.now().uptimeNanoseconds
+        hasEverUsedEngine = true
         speakingState = true
 
         playbackTask = Task { @MainActor [weak self] in
@@ -925,6 +973,7 @@ public final class Supertonic3NativeANESpeechOutputBackend: NSObject, SpeechOutp
                     self.preparedNextPlayer = nil
                     self.speakingState = false
                     self.playbackTask = nil
+                    self.scheduleIdleUnloadIfNeeded()
                 }
             }
 
@@ -1069,9 +1118,17 @@ public final class Supertonic3NativeANESpeechOutputBackend: NSObject, SpeechOutp
     }
 
     public func stopImmediately() async {
+        await stopPlayback(rescheduleIdleUnload: true)
+    }
+
+    private func stopPlayback(rescheduleIdleUnload: Bool) async {
         playbackGeneration &+= 1
+        let stopGen = playbackGeneration
         stopActivePlaybackSynchronously()
         await fallback.stopImmediately()
+        if rescheduleIdleUnload && playbackGeneration == stopGen {
+            scheduleIdleUnloadIfNeeded()
+        }
     }
 
     private func playWAVAndWait(_ data: Data, preparedPlayer: AVAudioPlayer? = nil, generation myGen: UInt64) async {
@@ -1143,8 +1200,10 @@ public enum SpeechOutputBackendFactory {
     @MainActor
     public static func makeDefault(
         environment: [String: String] = ProcessInfo.processInfo.environment,
-        defaults: UserDefaults = SkydiveMemoryBudgetMode.sharedPreferencesStore()
+        defaults: UserDefaults = SkydivePreferences.sharedStore(),
+        memoryPolicy: SkydiveMemoryPolicy? = nil
     ) -> any SpeechOutputBackend {
+        let policy = memoryPolicy ?? SkydiveMemoryPolicy.resolve(environment: environment)
         let rawEngine = environment["SKYDIVE_TTS_ENGINE"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased() ?? ""
@@ -1168,7 +1227,10 @@ public enum SpeechOutputBackendFactory {
         }
 
         if let cfg = Supertonic3ANEConfiguration.fromEnvironment(environment, defaults: defaults) {
-            return Supertonic3NativeANESpeechOutputBackend(configuration: cfg)
+            return Supertonic3NativeANESpeechOutputBackend(
+                configuration: cfg,
+                idleUnloadSeconds: policy.ttsIdleUnloadSeconds
+            )
         }
 
         return LocalHTTPNeuralTTSBackend.makeFromEnvironment(environment, defaults: defaults)

@@ -270,7 +270,105 @@ public enum SmallFootprintModelCatalog {
     }
 }
 
-// MARK: - System-Wide 4 GB Low-Memory Budget Policy & Live Process Monitor
+// MARK: - Canonical Shared Preferences & Pressure-Aware Memory Policy
+
+/// Shared preferences store accessible from both `Skydive.app` and the `skydive` CLI.
+/// Avoids the Apple trap where `UserDefaults(suiteName:)` returns `nil` when passed
+/// the current app's own bundle identifier.
+public enum SkydivePreferences {
+    public static let suiteName = "com.skydive.macos"
+
+    public static func sharedStore() -> UserDefaults {
+        if Bundle.main.bundleIdentifier == suiteName {
+            return .standard
+        }
+        return UserDefaults(suiteName: suiteName) ?? .standard
+    }
+}
+
+/// System memory pressure levels reported by macOS `DispatchSourceMemoryPressure`.
+public enum SkydiveMemoryPressureLevel: String, Codable, Sendable, Equatable, Comparable {
+    case normal = "normal"
+    case warning = "warning"
+    case critical = "critical"
+
+    private var severityRank: Int {
+        switch self {
+        case .normal: return 0
+        case .warning: return 1
+        case .critical: return 2
+        }
+    }
+
+    public static func < (lhs: SkydiveMemoryPressureLevel, rhs: SkydiveMemoryPressureLevel) -> Bool {
+        lhs.severityRank < rhs.severityRank
+    }
+
+    public var displayName: String {
+        switch self {
+        case .normal: return "Normal"
+        case .warning: return "Pressure: Warning"
+        case .critical: return "Pressure: Critical"
+        }
+    }
+}
+
+/// Testable abstraction over macOS system memory-pressure notifications.
+public protocol MemoryPressureObserving: Sendable {
+    func start(onChange: @escaping @Sendable (SkydiveMemoryPressureLevel) -> Void)
+    func stop()
+}
+
+/// Live `DispatchSourceMemoryPressure` observer mapping kernel pressure events onto
+/// `SkydiveMemoryPressureLevel`. Safe to call `start()`/`stop()` idempotently from any thread.
+public final class DispatchMemoryPressureMonitor: MemoryPressureObserving, @unchecked Sendable {
+    private let lock = NSLock()
+    private var source: DispatchSourceMemoryPressure?
+    private var isRunning = false
+
+    public init() {}
+
+    public func start(onChange: @escaping @Sendable (SkydiveMemoryPressureLevel) -> Void) {
+        lock.lock()
+        guard !isRunning else {
+            lock.unlock()
+            return
+        }
+        let pressureSource = DispatchSource.makeMemoryPressureSource(
+            eventMask: [.normal, .warning, .critical],
+            queue: .global(qos: .utility)
+        )
+        pressureSource.setEventHandler { [weak pressureSource] in
+            guard let flags = pressureSource?.data else { return }
+            let level: SkydiveMemoryPressureLevel
+            if flags.contains(.critical) {
+                level = .critical
+            } else if flags.contains(.warning) {
+                level = .warning
+            } else {
+                level = .normal
+            }
+            onChange(level)
+        }
+        source = pressureSource
+        isRunning = true
+        lock.unlock()
+        pressureSource.resume()
+    }
+
+    public func stop() {
+        lock.lock()
+        let activeSource = source
+        source = nil
+        isRunning = false
+        lock.unlock()
+        activeSource?.cancel()
+    }
+
+    deinit {
+        stop()
+    }
+}
 
 /// Breakdown entry for a single subsystem in Skydive's total system RAM budget.
 public struct SystemMemoryComponentBudget: Codable, Sendable, Equatable {
@@ -287,9 +385,9 @@ public struct SystemMemoryComponentBudget: Codable, Sendable, Equatable {
     }
 }
 
-/// Complete system RAM budget breakdown across app, STT, LLM, and caches.
+/// Complete system RAM budget breakdown across app, STT, TTS, LLM, and caches.
 public struct SystemMemoryBudgetBreakdown: Codable, Sendable, Equatable {
-    public let mode: SkydiveMemoryBudgetMode
+    public let policyLabel: String
     public let hardBudgetMB: Int
     public let components: [SystemMemoryComponentBudget]
     public let peakConcurrentMB: Int
@@ -297,11 +395,11 @@ public struct SystemMemoryBudgetBreakdown: Codable, Sendable, Equatable {
     public let fitsWithinHardBudget: Bool
 
     public init(
-        mode: SkydiveMemoryBudgetMode,
+        policyLabel: String = "Auto",
         hardBudgetMB: Int,
         components: [SystemMemoryComponentBudget]
     ) {
-        self.mode = mode
+        self.policyLabel = policyLabel
         self.hardBudgetMB = hardBudgetMB
         self.components = components
         self.peakConcurrentMB = components.reduce(0) { $0 + $1.activeMB }
@@ -310,196 +408,168 @@ public struct SystemMemoryBudgetBreakdown: Codable, Sendable, Equatable {
     }
 }
 
-/// System-wide RAM budget mode governing STT pairing, LLM process sharing, quantization,
-/// idle auto-unload, cache limits, and default model downloads.
-public enum SkydiveMemoryBudgetMode: String, Codable, Sendable, CaseIterable, Equatable {
-    /// Full-performance workstation mode: speculative Whisper Large-v3 + Turbo V2 pair
-    /// plus dedicated Metal+ANE LLM processes (~6.5–7.8 GB peak RAM).
-    case fullPerformance = "full"
+/// Unified default memory policy baked directly into Skydive:
+/// - single shared Qwen3-1.7B-4bit Metal+ANE child process (shared between Refiner & Context Summarizer)
+/// - zero-copy file-backed `--low-memory` mmap for `embed_fp16` (-593 MB dirty RAM)
+/// - automatic idle unload for Qwen3 Metal LLM (90 s default) and Supertonic 3 Pure-ANE TTS (120 s default)
+/// - lazy-loaded TTS (no launch prewarm)
+/// - Window Context LLM deferred during active dictation
+/// - automatic eviction of idle LLM/TTS (on `.warning`) and idle STT (on `.critical`) under macOS memory pressure
+public struct SkydiveMemoryPolicy: Codable, Sendable, Equatable {
+    public static let defaultSoftTargetBudgetMB: Int = 2560
+    public static let defaultMetalIdleUnloadSeconds: TimeInterval = 90.0
+    public static let defaultTTSIdleUnloadSeconds: TimeInterval = 120.0
+    public static let legacyLowMemMetalIdleUnloadSeconds: TimeInterval = 30.0
+    public static let legacyLowMemTTSIdleUnloadSeconds: TimeInterval = 45.0
 
-    /// Low-memory mode guaranteed <= 4,096 MB total system RAM (app + all child processes):
-    /// single Whisper Large-v3 Turbo V2 ANE, ONE shared Q4 Metal LLM (`--no-ane`) with 45 s
-    /// idle auto-unload, compact screenshots, and tightened caches/ring buffers.
-    case lowMemory4GB = "low_memory_4gb"
+    public let softTargetBudgetMB: Int
+    public let shareSingleLLMProcessForContext: Bool
+    public let useZeroCopyMmapEmbeddings: Bool
+    public let preferQ4MetalWeights: Bool
+    public let preferredMetalDraftMode: MetalDecodeDraftMode
+    public let metalIdleUnloadSeconds: TimeInterval?
+    public let ttsIdleUnloadSeconds: TimeInterval?
+    public let prewarmTTSOnLaunch: Bool
+    public let pauseContextLLMWhileListening: Bool
+    public let maxCachedSummaryWindows: Int
+    public let maxCuratorEnsembleModels: Int
+    public let audioRingBufferMaxSeconds: Double
+    public let audioRingBufferMaxQueuedUtterances: Int
+    public let memoryFootprintProfile: MemoryFootprintProfile
 
-    public static let userDefaultsKey = "skydive.lowMemoryModeEnabled"
-    public static let preferencesSuiteName = "com.skydive.macos"
-    public static let lowMemoryHardBudgetMB: Int = 4096
-    public static let fullPerformanceBudgetMB: Int = 8192
-
-    /// Shared preferences store accessible from both `Skydive.app` and the `skydive` CLI.
-    /// Avoids the Apple trap where `UserDefaults(suiteName:)` returns `nil` when passed
-    /// the current app's own bundle identifier.
-    public static func sharedPreferencesStore() -> UserDefaults {
-        if Bundle.main.bundleIdentifier == preferencesSuiteName {
-            return .standard
-        }
-        return UserDefaults(suiteName: preferencesSuiteName) ?? .standard
-    }
-
-    public static func loadPersisted(
-        from defaults: UserDefaults = sharedPreferencesStore()
-    ) -> SkydiveMemoryBudgetMode {
-        defaults.bool(forKey: userDefaultsKey) ? .lowMemory4GB : .fullPerformance
-    }
-
-    public static func persist(
-        _ mode: SkydiveMemoryBudgetMode,
-        to defaults: UserDefaults = sharedPreferencesStore()
+    public init(
+        softTargetBudgetMB: Int = SkydiveMemoryPolicy.defaultSoftTargetBudgetMB,
+        shareSingleLLMProcessForContext: Bool = true,
+        useZeroCopyMmapEmbeddings: Bool = true,
+        preferQ4MetalWeights: Bool = true,
+        preferredMetalDraftMode: MetalDecodeDraftMode = .hybridANEOverlapped,
+        metalIdleUnloadSeconds: TimeInterval? = SkydiveMemoryPolicy.defaultMetalIdleUnloadSeconds,
+        ttsIdleUnloadSeconds: TimeInterval? = SkydiveMemoryPolicy.defaultTTSIdleUnloadSeconds,
+        prewarmTTSOnLaunch: Bool = false,
+        pauseContextLLMWhileListening: Bool = true,
+        maxCachedSummaryWindows: Int = 12,
+        maxCuratorEnsembleModels: Int = 2,
+        audioRingBufferMaxSeconds: Double = 60.0,
+        audioRingBufferMaxQueuedUtterances: Int = 8,
+        memoryFootprintProfile: MemoryFootprintProfile = .compact
     ) {
-        defaults.set(mode.isLowMemory, forKey: userDefaultsKey)
+        self.softTargetBudgetMB = max(1, softTargetBudgetMB)
+        self.shareSingleLLMProcessForContext = shareSingleLLMProcessForContext
+        self.useZeroCopyMmapEmbeddings = useZeroCopyMmapEmbeddings
+        self.preferQ4MetalWeights = preferQ4MetalWeights
+        self.preferredMetalDraftMode = preferredMetalDraftMode
+        self.metalIdleUnloadSeconds = metalIdleUnloadSeconds.map { max(0.05, $0) }
+        self.ttsIdleUnloadSeconds = ttsIdleUnloadSeconds.map { max(0.05, $0) }
+        self.prewarmTTSOnLaunch = prewarmTTSOnLaunch
+        self.pauseContextLLMWhileListening = pauseContextLLMWhileListening
+        self.maxCachedSummaryWindows = max(1, maxCachedSummaryWindows)
+        self.maxCuratorEnsembleModels = max(1, maxCuratorEnsembleModels)
+        self.audioRingBufferMaxSeconds = max(1.0, audioRingBufferMaxSeconds)
+        self.audioRingBufferMaxQueuedUtterances = max(1, audioRingBufferMaxQueuedUtterances)
+        self.memoryFootprintProfile = memoryFootprintProfile
+    }
+
+    public static let `default` = SkydiveMemoryPolicy()
+
+    public var softTargetBudgetBytes: UInt64 {
+        UInt64(max(1, softTargetBudgetMB)) * 1024 * 1024
     }
 
     public static func resolve(
-        environment: [String: String] = ProcessInfo.processInfo.environment,
-        defaultMode: SkydiveMemoryBudgetMode = .fullPerformance
-    ) -> SkydiveMemoryBudgetMode {
-        if let rawLow = environment["SKYDIVE_LOW_MEMORY"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased(),
-           !rawLow.isEmpty
-        {
-            switch rawLow {
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> SkydiveMemoryPolicy {
+        let isLegacyLowMem: Bool = {
+            guard let raw = environment["SKYDIVE_LOW_MEMORY"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased(),
+                !raw.isEmpty
+            else {
+                return false
+            }
+            switch raw {
             case "1", "true", "yes", "on", "low", "low_memory", "low_memory_4gb", "4gb":
-                return .lowMemory4GB
-            case "0", "false", "no", "off", "full", "standard":
-                return .fullPerformance
+                return true
             default:
-                break
+                return false
             }
+        }()
+
+        let defaultLLMIdle = isLegacyLowMem ? legacyLowMemMetalIdleUnloadSeconds : defaultMetalIdleUnloadSeconds
+        let defaultTTSIdle = isLegacyLowMem ? legacyLowMemTTSIdleUnloadSeconds : defaultTTSIdleUnloadSeconds
+
+        let llmIdle = parseIdleUnloadSeconds(
+            environment["SKYDIVE_LLM_IDLE_UNLOAD_SECONDS"],
+            defaultSeconds: defaultLLMIdle
+        )
+        let ttsIdle = parseIdleUnloadSeconds(
+            environment["SKYDIVE_TTS_IDLE_UNLOAD_SECONDS"],
+            defaultSeconds: defaultTTSIdle
+        )
+
+        return SkydiveMemoryPolicy(
+            metalIdleUnloadSeconds: llmIdle,
+            ttsIdleUnloadSeconds: ttsIdle,
+            memoryFootprintProfile: MemoryFootprintProfile.fromEnvironment(environment)
+        )
+    }
+
+    private static func parseIdleUnloadSeconds(
+        _ raw: String?,
+        defaultSeconds: TimeInterval
+    ) -> TimeInterval? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              let parsed = Double(trimmed),
+              parsed.isFinite
+        else {
+            return defaultSeconds
         }
-        if let rawProfile = environment["SKYDIVE_MEMORY_PROFILE"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased(),
-           !rawProfile.isEmpty
-        {
-            switch rawProfile {
-            case "low", "low_memory", "low_memory_4gb", "4gb":
-                return .lowMemory4GB
-            default:
-                break
-            }
+        if parsed == 0 {
+            return nil
         }
-        return defaultMode
-    }
-
-    public static func resolveCurrent(
-        environment: [String: String] = ProcessInfo.processInfo.environment,
-        defaults: UserDefaults = sharedPreferencesStore()
-    ) -> SkydiveMemoryBudgetMode {
-        resolve(environment: environment, defaultMode: loadPersisted(from: defaults))
-    }
-
-    public var isLowMemory: Bool { self == .lowMemory4GB }
-
-    public var displayName: String {
-        switch self {
-        case .fullPerformance: return "Full Performance"
-        case .lowMemory4GB: return "Low Memory (≤ 4 GB)"
+        if parsed < 0 {
+            return defaultSeconds
         }
-    }
-
-    public var shortTag: String {
-        switch self {
-        case .fullPerformance: return "Full"
-        case .lowMemory4GB: return "≤4 GB"
-        }
-    }
-
-    public var maxSystemRAMBudgetMB: Int {
-        switch self {
-        case .fullPerformance: return Self.fullPerformanceBudgetMB
-        case .lowMemory4GB: return Self.lowMemoryHardBudgetMB
-        }
-    }
-
-    public var maxSystemRAMBudgetBytes: UInt64 {
-        UInt64(maxSystemRAMBudgetMB) * 1024 * 1024
-    }
-
-    public var memoryFootprintProfile: MemoryFootprintProfile {
-        isLowMemory ? .compact : .fromEnvironment()
-    }
-
-    public var allowSpeculativeWhisperPair: Bool { !isLowMemory }
-    public var shareSingleLLMProcessForContext: Bool { isLowMemory }
-    public var forceQ4MetalWeights: Bool { isLowMemory }
-    public var preferredMetalDraftMode: MetalDecodeDraftMode { isLowMemory ? .none : .hybridANEOverlapped }
-    public var metalIdleUnloadSeconds: TimeInterval? { isLowMemory ? 45.0 : nil }
-    public var maxCachedSummaryWindows: Int { isLowMemory ? 4 : 16 }
-    public var maxCuratorEnsembleModels: Int { isLowMemory ? 1 : 2 }
-    public var audioRingBufferMaxSeconds: Double { isLowMemory ? 30.0 : 60.0 }
-    public var audioRingBufferMaxQueuedUtterances: Int { isLowMemory ? 3 : 8 }
-
-    public func allocationPlan(for features: LowMemoryWorkloadFeatures) -> LowMemoryAllocationPlan {
-        LowMemoryAllocationPlan.resolve(for: features)
+        return max(0.05, parsed)
     }
 
     public var budgetBreakdown: SystemMemoryBudgetBreakdown {
-        switch self {
-        case .lowMemory4GB:
-            return SystemMemoryBudgetBreakdown(
-                mode: self,
-                hardBudgetMB: Self.lowMemoryHardBudgetMB,
-                components: [
-                    SystemMemoryComponentBudget(
-                        name: "Cohere Transcribe 2 Nano Pure-ANE (B=4 AC Ctx)",
-                        activeMB: 717,
-                        idleMB: 571,
-                        notes: "Pure ANE (0% GPU) + Aho-Corasick context biasing + EN+DE+12 auto-LID; ~530 MB disk"
-                    ),
-                    SystemMemoryComponentBudget(
-                        name: "Qwen3-1.7B-4bit (Shared Q4 Metal, --no-ane --low-memory)",
-                        activeMB: 1310,
-                        idleMB: 0,
-                        notes: "File-backed embed_fp16 mmap (-593 MB dirty RAM); unloads immediately after Context LLM run or 45 s idle"
-                    ),
-                    SystemMemoryComponentBudget(
-                        name: "Supertonic 3 TTS (Pure ANE · 0% GPU)",
-                        activeMB: 220,
-                        idleMB: 0,
-                        notes: "Native in-process CoreML V2 TTS (~197 MB disk, 207x RTFx); lazy-loaded on speak"
-                    ),
-                    SystemMemoryComponentBudget(
-                        name: "SkydiveApp + CoreAudio + Silero VAD + Vision OCR + Ring Buffer",
-                        activeMB: 280,
-                        idleMB: 280,
-                        notes: "Silero VAD v6.2 (~2 MB CPU · 0% ANE/GPU), 30 s / 3 utterance ring buffer, 4 cached context windows, 960x600 captures"
-                    ),
-                ]
-            )
-        case .fullPerformance:
-            return SystemMemoryBudgetBreakdown(
-                mode: self,
-                hardBudgetMB: Self.fullPerformanceBudgetMB,
-                components: [
-                    SystemMemoryComponentBudget(
-                        name: "Cohere Transcribe 2 Nano Pure-ANE (B=4 AC Ctx)",
-                        activeMB: 717,
-                        idleMB: 571,
-                        notes: "Pure ANE (0% GPU) + Aho-Corasick context biasing + EN+DE+12 auto-LID; ~530 MB disk"
-                    ),
-                    SystemMemoryComponentBudget(
-                        name: "Qwen3-1.7B Metal+ANE (Refiner + Context Summarizer)",
-                        activeMB: 2560,
-                        idleMB: 2560,
-                        notes: "Persistent warm stdio LLM engines for instant latency"
-                    ),
-                    SystemMemoryComponentBudget(
-                        name: "Supertonic 3 TTS (Pure ANE · 0% GPU)",
-                        activeMB: 220,
-                        idleMB: 0,
-                        notes: "Native in-process CoreML V2 TTS (~197 MB disk, 207x RTFx); lazy-loaded on speak"
-                    ),
-                    SystemMemoryComponentBudget(
-                        name: "SkydiveApp + CoreAudio + Silero VAD + Vision OCR + Ring Buffer",
-                        activeMB: 300,
-                        idleMB: 300,
-                        notes: "Silero VAD v6.2 (~2 MB CPU · 0% ANE/GPU), 60 s / 8 utterance ring buffer, 16 cached context windows"
-                    ),
-                ]
-            )
-        }
+        let llmIdleNote: String = metalIdleUnloadSeconds
+            .map { String(format: "auto-unloads after %.0f s idle", $0) }
+            ?? "idle auto-unload disabled"
+        let ttsIdleNote: String = ttsIdleUnloadSeconds
+            .map { String(format: "auto-unloads after %.0f s idle", $0) }
+            ?? "idle auto-unload disabled"
+        return SystemMemoryBudgetBreakdown(
+            policyLabel: "Auto (Pressure-Aware)",
+            hardBudgetMB: softTargetBudgetMB,
+            components: [
+                SystemMemoryComponentBudget(
+                    name: "Cohere Transcribe 2 Nano Pure-ANE (B=4 AC Ctx)",
+                    activeMB: 717,
+                    idleMB: 571,
+                    notes: "Pure ANE (0% GPU) + Aho-Corasick context biasing + EN+DE+12 auto-LID; evicts under critical memory pressure"
+                ),
+                SystemMemoryComponentBudget(
+                    name: "Qwen3-1.7B-4bit (Shared Q4 Metal+ANE, --low-memory mmap)",
+                    activeMB: 1310,
+                    idleMB: 0,
+                    notes: "Single shared child process with file-backed embed_fp16 mmap (-593 MB dirty RAM); \(llmIdleNote)"
+                ),
+                SystemMemoryComponentBudget(
+                    name: "Supertonic 3 TTS (Pure ANE · 0% GPU)",
+                    activeMB: 220,
+                    idleMB: 0,
+                    notes: "Lazy-loaded on first speak (~197 MB disk, 207x RTFx); \(ttsIdleNote)"
+                ),
+                SystemMemoryComponentBudget(
+                    name: "SkydiveApp + CoreAudio + Silero VAD + Vision OCR + Ring Buffer",
+                    activeMB: 280,
+                    idleMB: 280,
+                    notes: "Silero VAD v6.2 (~2 MB CPU · 0% ANE/GPU), 60 s / 8 utterance ring buffer, \(maxCachedSummaryWindows) cached context windows"
+                ),
+            ]
+        )
     }
 }
 
@@ -508,20 +578,23 @@ public struct SkydiveMemoryUsageSnapshot: Codable, Sendable, Equatable {
     public let appPhysFootprintBytes: UInt64
     public let childProcessPhysFootprintBytes: UInt64
     public let childProcessIDs: [Int32]
-    public let budgetMode: SkydiveMemoryBudgetMode
+    public let budgetMB: Int
+    public let pressureLevel: SkydiveMemoryPressureLevel
     public let measuredAt: Date
 
     public init(
         appPhysFootprintBytes: UInt64,
         childProcessPhysFootprintBytes: UInt64,
         childProcessIDs: [Int32],
-        budgetMode: SkydiveMemoryBudgetMode,
+        budgetMB: Int = SkydiveMemoryPolicy.defaultSoftTargetBudgetMB,
+        pressureLevel: SkydiveMemoryPressureLevel = .normal,
         measuredAt: Date = Date()
     ) {
         self.appPhysFootprintBytes = appPhysFootprintBytes
         self.childProcessPhysFootprintBytes = childProcessPhysFootprintBytes
         self.childProcessIDs = childProcessIDs
-        self.budgetMode = budgetMode
+        self.budgetMB = max(1, budgetMB)
+        self.pressureLevel = pressureLevel
         self.measuredAt = measuredAt
     }
 
@@ -541,20 +614,12 @@ public struct SkydiveMemoryUsageSnapshot: Codable, Sendable, Equatable {
         Double(totalPhysFootprintBytes) / (1024.0 * 1024.0)
     }
 
-    public var budgetMB: Int {
-        budgetMode.maxSystemRAMBudgetMB
-    }
-
     public var isWithinBudget: Bool {
-        totalPhysFootprintBytes <= budgetMode.maxSystemRAMBudgetBytes
+        totalPhysFootprintBytes <= UInt64(max(1, budgetMB)) * 1024 * 1024
     }
 
     public var formattedSummary: String {
         let totalGB = totalMB / 1024.0
-        if budgetMode.isLowMemory {
-            let budgetGB = Double(budgetMB) / 1024.0
-            return String(format: "%.2f / %.1f GB", totalGB, budgetGB)
-        }
         return String(format: "%.2f GB", totalGB)
     }
 }
@@ -590,7 +655,8 @@ public enum SkydiveProcessMemoryMonitor {
 
     public static func measureSystemFootprint(
         childPIDs: [Int32] = [],
-        budgetMode: SkydiveMemoryBudgetMode = .fullPerformance
+        budgetMB: Int = SkydiveMemoryPolicy.defaultSoftTargetBudgetMB,
+        pressureLevel: SkydiveMemoryPressureLevel = .normal
     ) -> SkydiveMemoryUsageSnapshot {
         let selfPID = getpid()
         var uniqueChildren: [Int32] = []
@@ -606,12 +672,13 @@ public enum SkydiveProcessMemoryMonitor {
             appPhysFootprintBytes: appBytes,
             childProcessPhysFootprintBytes: childBytes,
             childProcessIDs: uniqueChildren,
-            budgetMode: budgetMode
+            budgetMB: budgetMB,
+            pressureLevel: pressureLevel
         )
     }
 }
 
-// MARK: - Window Context LLM Preference & Dynamic 4 GB Allocation Plan
+// MARK: - Window Context LLM Preference
 
 /// Persisted user preference controlling whether `WindowContextSummarizer` invokes the local
 /// Qwen3 LLM on window focus changes (when disabled, zero-RAM custom vocabulary + heuristics are used).
@@ -619,7 +686,7 @@ public enum WindowContextLLMPreference {
     public static let userDefaultsKey = "skydive.windowContextLLMEnabled"
 
     public static func loadPersisted(
-        from defaults: UserDefaults = SkydiveMemoryBudgetMode.sharedPreferencesStore()
+        from defaults: UserDefaults = SkydivePreferences.sharedStore()
     ) -> Bool {
         guard defaults.object(forKey: userDefaultsKey) != nil else {
             return true
@@ -629,7 +696,7 @@ public enum WindowContextLLMPreference {
 
     public static func persist(
         _ enabled: Bool,
-        to defaults: UserDefaults = SkydiveMemoryBudgetMode.sharedPreferencesStore()
+        to defaults: UserDefaults = SkydivePreferences.sharedStore()
     ) {
         defaults.set(enabled, forKey: userDefaultsKey)
     }
@@ -657,119 +724,8 @@ public enum WindowContextLLMPreference {
 
     public static func resolveCurrent(
         environment: [String: String] = ProcessInfo.processInfo.environment,
-        defaults: UserDefaults = SkydiveMemoryBudgetMode.sharedPreferencesStore()
+        defaults: UserDefaults = SkydivePreferences.sharedStore()
     ) -> Bool {
         resolve(environment: environment, defaultEnabled: loadPersisted(from: defaults))
-    }
-}
-
-/// Dynamic STT tier chosen by the 4 GB Low-Memory allocator for the current workload features.
-public enum LowMemorySTTSelection: String, Codable, Sendable, Equatable {
-    /// Cohere Transcribe 2 Nano Pure-ANE + Aho-Corasick Ctx (B=4) + Silero VAD (~717 MB peak RSS).
-    case cohere2NanoANE = "cohere_2_nano_ane"
-}
-
-/// Workload feature flags driving the dynamic 4 GB RAM budget allocator.
-public struct LowMemoryWorkloadFeatures: Codable, Sendable, Equatable {
-    public let deliveryMode: DictationDeliveryMode
-    public let speechRefinementEnabled: Bool
-    public let windowContextLLMEnabled: Bool
-
-    public init(
-        deliveryMode: DictationDeliveryMode,
-        speechRefinementEnabled: Bool,
-        windowContextLLMEnabled: Bool
-    ) {
-        self.deliveryMode = deliveryMode
-        self.speechRefinementEnabled = speechRefinementEnabled
-        self.windowContextLLMEnabled = windowContextLLMEnabled
-    }
-
-    public var requiresContinuousLLM: Bool {
-        deliveryMode == .agentAndDictation || speechRefinementEnabled
-    }
-
-    public var requiresAnyLLM: Bool {
-        requiresContinuousLLM || windowContextLLMEnabled
-    }
-
-    public static let defaultDirectDictation = LowMemoryWorkloadFeatures(
-        deliveryMode: .directCursorDictation,
-        speechRefinementEnabled: false,
-        windowContextLLMEnabled: true
-    )
-}
-
-/// Deterministic dynamic 4 GB budget allocation plan guaranteeing Cohere 2 Nano Pure-ANE + zero RAM pressure.
-public struct LowMemoryAllocationPlan: Codable, Sendable, Equatable {
-    public let features: LowMemoryWorkloadFeatures
-    public let sttSelection: LowMemorySTTSelection
-    public let loadWhisperVerifyModel: Bool
-    public let useDrafterContextMutex: Bool
-    public let pauseContextLLMWhileListening: Bool
-    public let contextLLMUnloadImmediatelyAfterSummary: Bool
-    public let neuralVADEnabled: Bool
-    public let llmBudgetMB: Int
-    public let sttBudgetMB: Int
-    public let appOverheadMB: Int
-    public let estimatedPeakMB: Int
-    public let estimatedIdleMB: Int
-    public let fitsWithinHardBudget: Bool
-    public let summaryLabel: String
-
-    public static func resolve(for features: LowMemoryWorkloadFeatures) -> LowMemoryAllocationPlan {
-        let hardBudget = SkydiveMemoryBudgetMode.lowMemoryHardBudgetMB
-        if !features.requiresContinuousLLM && !features.windowContextLLMEnabled {
-            return LowMemoryAllocationPlan(
-                features: features,
-                sttSelection: .cohere2NanoANE,
-                loadWhisperVerifyModel: false,
-                useDrafterContextMutex: false,
-                pauseContextLLMWhileListening: true,
-                contextLLMUnloadImmediatelyAfterSummary: false,
-                neuralVADEnabled: true,
-                llmBudgetMB: 0,
-                sttBudgetMB: 900,
-                appOverheadMB: 280,
-                estimatedPeakMB: 997,
-                estimatedIdleMB: 851,
-                fitsWithinHardBudget: 997 <= hardBudget,
-                summaryLabel: "Cohere 2 Nano Pure-ANE (B=4 AC Ctx) · 0 MB LLM"
-            )
-        }
-        if !features.requiresContinuousLLM && features.windowContextLLMEnabled {
-            return LowMemoryAllocationPlan(
-                features: features,
-                sttSelection: .cohere2NanoANE,
-                loadWhisperVerifyModel: false,
-                useDrafterContextMutex: false,
-                pauseContextLLMWhileListening: true,
-                contextLLMUnloadImmediatelyAfterSummary: true,
-                neuralVADEnabled: true,
-                llmBudgetMB: 1310,
-                sttBudgetMB: 900,
-                appOverheadMB: 280,
-                estimatedPeakMB: 2307,
-                estimatedIdleMB: 851,
-                fitsWithinHardBudget: 2307 <= hardBudget,
-                summaryLabel: "Cohere 2 Nano Pure-ANE + Context LLM (≤2.3 GB)"
-            )
-        }
-        return LowMemoryAllocationPlan(
-            features: features,
-            sttSelection: .cohere2NanoANE,
-            loadWhisperVerifyModel: false,
-            useDrafterContextMutex: false,
-            pauseContextLLMWhileListening: true,
-            contextLLMUnloadImmediatelyAfterSummary: false,
-            neuralVADEnabled: true,
-            llmBudgetMB: 1310,
-            sttBudgetMB: 900,
-            appOverheadMB: 280,
-            estimatedPeakMB: 2307,
-            estimatedIdleMB: 851,
-            fitsWithinHardBudget: 2307 <= hardBudget,
-            summaryLabel: "Cohere 2 Nano Pure-ANE + Shared Q4 LLM (≤2.3 GB)"
-        )
     }
 }

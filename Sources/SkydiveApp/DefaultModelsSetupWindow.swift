@@ -28,16 +28,12 @@ public struct DefaultModelsSetupView: View {
         self.onClose = onClose
     }
 
-    private var activeMemoryMode: SkydiveMemoryBudgetMode {
-        viewModel.state.lowMemoryModeEnabled ? .lowMemory4GB : .fullPerformance
-    }
-
     private var missingStatuses: [ModelArtifactStatus] {
         viewModel.modelStatuses.filter { !$0.isInstalled }
     }
 
     private var orderedSelectedMissingIDs: [DefaultModelID] {
-        DefaultModelDescriptor.defaults(for: activeMemoryMode).map(\.id).filter { id in
+        DefaultModelDescriptor.allDefaults.map(\.id).filter { id in
             selectedIDs.contains(id) && viewModel.modelStatuses.contains { $0.id == id && !$0.isInstalled }
         }
     }
@@ -65,27 +61,6 @@ public struct DefaultModelsSetupView: View {
             Text("Apple Speech, FoundationModels, and AVSpeech remain available immediately as built-in fallbacks if you skip for now.")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
-
-            Toggle(
-                "Low Memory Mode (≤ 4 GB RAM · Cohere 2 Nano Pure-ANE)",
-                isOn: Binding(
-                    get: { viewModel.state.lowMemoryModeEnabled },
-                    set: { newValue in
-                        viewModel.orchestrator.setLowMemoryModeEnabled(newValue)
-                        viewModel.refreshModelStatuses()
-                        let nextMode: SkydiveMemoryBudgetMode = newValue ? .lowMemory4GB : .fullPerformance
-                        selectedIDs = Set(
-                            StartupModelPromptPolicy.defaultSelectedModelIDs(
-                                from: viewModel.modelStatuses,
-                                memoryMode: nextMode
-                            )
-                        )
-                    }
-                )
-            )
-            .toggleStyle(.checkbox)
-            .font(.system(size: 11, weight: .medium))
-            .disabled(viewModel.isDownloadingModels)
 
             VStack(spacing: 8) {
                 ForEach(viewModel.modelStatuses) { item in
@@ -173,8 +148,7 @@ public struct DefaultModelsSetupView: View {
             // Drop any models that have finished installing from the selection set.
             let missingSet = Set(
                 StartupModelPromptPolicy.defaultSelectedModelIDs(
-                    from: viewModel.modelStatuses,
-                    memoryMode: activeMemoryMode
+                    from: viewModel.modelStatuses
                 )
             )
             selectedIDs = selectedIDs.intersection(missingSet)
@@ -189,8 +163,7 @@ public struct DefaultModelsSetupView: View {
         guard !didInitializeSelection else { return }
         selectedIDs = Set(
             StartupModelPromptPolicy.defaultSelectedModelIDs(
-                from: viewModel.modelStatuses,
-                memoryMode: activeMemoryMode
+                from: viewModel.modelStatuses
             )
         )
         didInitializeSelection = true

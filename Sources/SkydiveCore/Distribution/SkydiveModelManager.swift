@@ -127,13 +127,6 @@ public struct DefaultModelDescriptor: Codable, Sendable, Equatable, Identifiable
     public static var allDefaults: [DefaultModelDescriptor] {
         NativeModelRegistry.defaultRegistry.descriptors
     }
-
-    public static func defaults(
-        for memoryMode: SkydiveMemoryBudgetMode,
-        allocation: LowMemoryAllocationPlan? = nil
-    ) -> [DefaultModelDescriptor] {
-        NativeModelRegistry.defaultRegistry.descriptors(for: memoryMode, allocation: allocation)
-    }
 }
 
 /// Canonical policy determining when Skydive presents the startup default-model download prompt
@@ -143,19 +136,17 @@ public enum StartupModelPromptPolicy {
 
     public static func shouldPresentPrompt(
         statuses: [ModelArtifactStatus],
-        userSuppressed: Bool,
-        memoryMode: SkydiveMemoryBudgetMode = .fullPerformance
+        userSuppressed: Bool
     ) -> Bool {
         guard !userSuppressed else { return false }
-        let requiredIDs = Set(DefaultModelDescriptor.defaults(for: memoryMode).map(\.id))
+        let requiredIDs = Set(DefaultModelDescriptor.allDefaults.map(\.id))
         return statuses.contains { requiredIDs.contains($0.id) && !$0.isInstalled }
     }
 
     public static func defaultSelectedModelIDs(
-        from statuses: [ModelArtifactStatus],
-        memoryMode: SkydiveMemoryBudgetMode = .fullPerformance
+        from statuses: [ModelArtifactStatus]
     ) -> [DefaultModelID] {
-        let requiredIDs = Set(DefaultModelDescriptor.defaults(for: memoryMode).map(\.id))
+        let requiredIDs = Set(DefaultModelDescriptor.allDefaults.map(\.id))
         return statuses
             .filter { requiredIDs.contains($0.id) && !$0.isInstalled }
             .map(\.id)
@@ -450,26 +441,8 @@ public struct SkydiveModelManager: Sendable {
         return registry.handlers.map { $0.status(in: ctx) }
     }
 
-    /// Returns installation status for the default models required by `memoryMode`.
-    public func statusSnapshot(
-        for memoryMode: SkydiveMemoryBudgetMode,
-        allocation: LowMemoryAllocationPlan? = nil
-    ) -> [ModelArtifactStatus] {
-        let ctx = NativeModelStatusContext(environment: environment, bundle: bundle)
-        return registry.handlers
-            .filter { $0.isRequired(for: memoryMode, allocation: allocation) }
-            .map { $0.status(in: ctx) }
-    }
-
     public func areAllDefaultModelsInstalled() -> Bool {
         statusSnapshot().allSatisfy(\.isInstalled)
-    }
-
-    public func areAllDefaultModelsInstalled(
-        for memoryMode: SkydiveMemoryBudgetMode,
-        allocation: LowMemoryAllocationPlan? = nil
-    ) -> Bool {
-        statusSnapshot(for: memoryMode, allocation: allocation).allSatisfy(\.isInstalled)
     }
 
     public func status(for descriptor: DefaultModelDescriptor) -> ModelArtifactStatus {
@@ -495,21 +468,6 @@ public struct SkydiveModelManager: Sendable {
             _ = pruneRetiredModels()
         }
         return statuses
-    }
-
-    public func downloadDefaultModels(
-        for memoryMode: SkydiveMemoryBudgetMode,
-        allocation: LowMemoryAllocationPlan? = nil,
-        force: Bool = false,
-        onProgress: @escaping @Sendable (ModelDownloadProgress) -> Void = { _ in }
-    ) async throws -> [ModelArtifactStatus] {
-        let ids = registry.descriptors(for: memoryMode, allocation: allocation).map(\.id)
-        let allStatuses = try await downloadModels(ids, force: force, onProgress: onProgress)
-        if status(for: .cohere2NanoANE).isInstalled {
-            _ = pruneRetiredModels()
-        }
-        let requiredIDs = Set(ids)
-        return allStatuses.filter { requiredIDs.contains($0.id) }
     }
 
     /// Returns existing retired model directories (e.g. legacy Whisper models) across active search roots.

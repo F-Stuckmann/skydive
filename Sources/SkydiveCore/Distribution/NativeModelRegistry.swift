@@ -236,7 +236,6 @@ public protocol NativeModelHandler: Sendable {
     var modelRelativeSubpath: String { get }
     var legacyRelativePath: String { get }
 
-    func isRequired(for memoryMode: SkydiveMemoryBudgetMode, allocation: LowMemoryAllocationPlan?) -> Bool
     func status(in context: NativeModelStatusContext) -> ModelArtifactStatus
     func stageCleanInstall(
         into stagingDir: URL,
@@ -246,13 +245,6 @@ public protocol NativeModelHandler: Sendable {
 }
 
 extension NativeModelHandler {
-    public func isRequired(
-        for memoryMode: SkydiveMemoryBudgetMode,
-        allocation: LowMemoryAllocationPlan?
-    ) -> Bool {
-        true
-    }
-
     public func status(in context: NativeModelStatusContext) -> ModelArtifactStatus {
         let resolved = SkydiveArtifactPaths.resolveModelArtifactWithSource(
             modelRelativeSubpath: modelRelativeSubpath,
@@ -302,15 +294,6 @@ public struct NativeModelRegistry: Sendable {
 
     public var descriptors: [DefaultModelDescriptor] {
         handlers.map(\.descriptor)
-    }
-
-    public func descriptors(
-        for memoryMode: SkydiveMemoryBudgetMode,
-        allocation: LowMemoryAllocationPlan? = nil
-    ) -> [DefaultModelDescriptor] {
-        handlers
-            .filter { $0.isRequired(for: memoryMode, allocation: allocation) }
-            .map(\.descriptor)
     }
 
     public func handler(for id: DefaultModelID) -> (any NativeModelHandler)? {
@@ -467,19 +450,6 @@ public struct Qwen3InstructQ4ModelHandler: NativeModelHandler {
 
     public init(layout: Qwen3Q4ModelLayout = .qwen3_1_7B) {
         self.layout = layout
-    }
-
-    public func isRequired(
-        for memoryMode: SkydiveMemoryBudgetMode,
-        allocation: LowMemoryAllocationPlan?
-    ) -> Bool {
-        switch memoryMode {
-        case .fullPerformance:
-            return true
-        case .lowMemory4GB:
-            guard let allocation else { return true }
-            return allocation.features.requiresAnyLLM
-        }
     }
 
     public func status(in context: NativeModelStatusContext) -> ModelArtifactStatus {

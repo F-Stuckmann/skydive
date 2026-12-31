@@ -950,7 +950,7 @@ public enum SkydiveMetricsMiner {
                 estimatedSavingsMsPerTurn: cleanDouble(est),
                 affectedTurnRatio: 1.0,
                 weightedImpactMs: cleanDouble(est),
-                action: String(format: "Peak swap=%.0f MB. Enable Low Memory Mode (≤ 4 GB RAM) or close heavy background apps.", pressure.peakSwapUsedMB)
+                action: String(format: "Peak swap=%.0f MB. Skydive auto-evicts idle weights under pressure; consider disabling Window Context LLM or closing heavy background apps.", pressure.peakSwapUsedMB)
             ))
         }
 
@@ -963,7 +963,7 @@ public enum SkydiveMetricsMiner {
                 estimatedSavingsMsPerTurn: cleanDouble(est),
                 affectedTurnRatio: 0.5,
                 weightedImpactMs: cleanDouble(est * 0.5),
-                action: "Toggle off Window Context LLM in the menu bar to keep zero-RAM vocabulary priming and prevent Turbo <-> Context-LLM thrashing."
+                action: "Toggle off Window Context LLM in the menu bar to keep zero-RAM vocabulary priming and prevent repeated LLM reloads."
             ))
         }
 

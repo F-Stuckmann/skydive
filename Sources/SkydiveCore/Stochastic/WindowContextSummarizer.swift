@@ -216,8 +216,7 @@ public struct WindowContextCacheMetrics: Sendable, Equatable {
     }
 }
 
-/// Lifecycle hooks invoked strictly around real LLM cache-miss executions so Low-Memory Mode
-/// can enforce mutual exclusion between the Whisper Turbo drafter and the Context LLM.
+/// Lifecycle hooks invoked strictly around real LLM cache-miss executions.
 public struct WindowContextLLMExecutionHooks: Sendable {
     public let beforeLLMCall: @Sendable () async -> Void
     public let afterLLMCall: @Sendable () async -> Void

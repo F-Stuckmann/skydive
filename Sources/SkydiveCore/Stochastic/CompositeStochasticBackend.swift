@@ -25,22 +25,23 @@ public actor CompositeStochasticBackend: StochasticModelBackend {
 
     /// Standard macOS local stack: Metal Single-Encoder + ANE Overlapped Direct (`hybrid_ane_overlapped`,
     /// primary by default unless disabled via `SKYDIVE_PREFER_METAL_DECODE=0` or overridden by `SKYDIVE_PREFER_ANE=1`
-    /// or `SKYDIVE_LLM_BASE_URL`) -> Apple FoundationModels -> Local OpenAI-compatible MLX / fm serve -> ANE Direct.
-    /// In `.lowMemory4GB` mode, forces Q4 `--no-ane` with idle unload, optionally shares `sharedMetalExecutor`,
-    /// and skips `ANEDirectModelBackend` (~5.4 GB RSS) unless explicitly forced via `SKYDIVE_PREFER_ANE=1`.
+    /// or `SKYDIVE_LLM_BASE_URL`) -> Apple FoundationModels -> Local OpenAI-compatible MLX / fm serve.
+    /// Automatically applies `memoryPolicy` (shared Metal executor, zero-copy mmap, idle auto-unload)
+    /// and gates legacy `ANEDirectModelBackend` (~5.4 GB RSS) behind explicit `SKYDIVE_PREFER_ANE=1`.
     public static func makeDefaultMacOSStack(
         environment: [String: String] = ProcessInfo.processInfo.environment,
-        memoryMode: SkydiveMemoryBudgetMode = .fullPerformance,
+        memoryPolicy: SkydiveMemoryPolicy? = nil,
         sharedMetalExecutor: LiveMetalDirectDecodeExecutor? = nil
     ) -> CompositeStochasticBackend {
+        let policy = memoryPolicy ?? SkydiveMemoryPolicy.resolve(environment: environment)
         var list: [any StochasticModelBackend] = []
         let openAIConfigs = LocalEndpointConfiguration.defaultConfigurations(
             environment: environment,
-            memoryProfile: memoryMode.memoryFootprintProfile
+            memoryProfile: policy.memoryFootprintProfile
         )
         let metalConfig = MetalDecodeBackendConfiguration.fromEnvironment(
             environment,
-            memoryMode: memoryMode
+            memoryPolicy: policy
         )
         let rawPreferMetal = environment["SKYDIVE_PREFER_METAL_DECODE"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -50,7 +51,6 @@ public actor CompositeStochasticBackend: StochasticModelBackend {
 
         let aneConfig = ANEBackendConfiguration.fromEnvironment(environment)
         let preferANE = environment["SKYDIVE_PREFER_ANE"] == "1" || environment["SKYDIVE_PREFER_ANE"]?.lowercased() == "true"
-        let allowANEInList = !memoryMode.isLowMemory || preferANE
         let hasExplicitOverride = (environment["SKYDIVE_LLM_BASE_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
 
         // Canonical default: hybrid ANE+GPU overlapped single-encoder Metal decode comes FIRST unless explicitly overridden or disabled.
@@ -67,7 +67,7 @@ public actor CompositeStochasticBackend: StochasticModelBackend {
             list.append(makeMetalBackend(metalConfig))
         }
 
-        if preferANE, allowANEInList, let aneConfig {
+        if preferANE, let aneConfig {
             list.append(ANEDirectModelBackend(configuration: aneConfig))
         }
 
@@ -89,7 +89,7 @@ public actor CompositeStochasticBackend: StochasticModelBackend {
             list.append(makeMetalBackend(metalConfig))
         }
 
-        if !preferANE, allowANEInList, let aneConfig {
+        if !preferANE, let aneConfig {
             list.append(ANEDirectModelBackend(configuration: aneConfig))
         }
 

@@ -137,7 +137,7 @@ public struct Supertonic3ANEConfiguration: Sendable, Equatable {
 
     public static func fromEnvironment(
         _ env: [String: String] = ProcessInfo.processInfo.environment,
-        defaults: UserDefaults = SkydiveMemoryBudgetMode.sharedPreferencesStore()
+        defaults: UserDefaults = SkydivePreferences.sharedStore()
     ) -> Supertonic3ANEConfiguration? {
         let rawEngine = env["SKYDIVE_TTS_ENGINE"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)

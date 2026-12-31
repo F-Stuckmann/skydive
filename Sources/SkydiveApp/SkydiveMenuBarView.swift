@@ -646,50 +646,7 @@ public struct SkydiveMenuBarView: View {
             }
             whisperGPUAccelerationControl
             systemAudioFlaggingControl
-            lowMemoryModeControl
         }
-    }
-
-    private var lowMemoryModeControl: some View {
-        let enabled = viewModel.state.lowMemoryModeEnabled
-        let planLabel = viewModel.state.lowMemoryAllocationPlan?.summaryLabel
-            ?? "Cohere 2 Nano Pure-ANE + Silero VAD (≤ 2.3 GB total)."
-        return VStack(alignment: .leading, spacing: 2) {
-            Toggle(
-                isOn: Binding(
-                    get: { viewModel.state.lowMemoryModeEnabled },
-                    set: { newValue in
-                        viewModel.orchestrator.setLowMemoryModeEnabled(newValue)
-                        viewModel.refreshModelStatuses()
-                    }
-                )
-            ) {
-                HStack(spacing: 5) {
-                    Text("Low Memory Mode (≤ 4 GB RAM)")
-                        .font(.system(size: 11))
-                    Text(enabled ? "≤4 GB" : "Full")
-                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(
-                            (enabled ? Color.green : Color.secondary).opacity(0.16),
-                            in: Capsule()
-                        )
-                        .foregroundStyle(enabled ? Color.green : Color.secondary)
-                }
-            }
-            .toggleStyle(.switch)
-            .controlSize(.small)
-
-            Text(
-                enabled
-                    ? planLabel
-                    : "Full performance: Cohere 2 Nano Pure-ANE (B=4 AC Ctx) + warm LLMs (~2.3 GB RAM)."
-            )
-            .font(.system(size: 9.5))
-            .foregroundStyle(.tertiary)
-        }
-        .padding(.top, 2)
     }
 
     private var whisperGPUAccelerationControl: some View {
@@ -1869,11 +1826,12 @@ public struct SkydiveMenuBarView: View {
             )
 
             if let usage = viewModel.state.memoryUsage {
-                let modeLabel = usage.budgetMode.isLowMemory ? "Low Memory" : "Full"
+                let isNormal = usage.pressureLevel == .normal
+                let labelSuffix = isNormal ? "Auto" : usage.pressureLevel.displayName
                 statusRow(
                     label: "Memory",
-                    value: "\(usage.formattedSummary) · \(modeLabel)",
-                    ok: usage.isWithinBudget
+                    value: "\(usage.formattedSummary) · \(labelSuffix)",
+                    ok: isNormal && usage.isWithinBudget
                 )
             }
 

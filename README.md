@@ -9,9 +9,9 @@ A local-model, voice-first macOS desktop agent inspired by OpenAI Skydive — bu
   - Supports **14 languages including English & German with automatic language ID** (`auto` + `clean` mode), lazy-loaded static encoder buckets (`encode_10s`, `encode_20s`, `encode_35s`), speculative VAD-hangover pre-encode, and hardware macOS Acoustic Echo Cancellation (`AVAudioInputNode.setVoiceProcessingEnabled(true)`).
   - Measured on Skydive's verified 20-clip flagged benchmark (Release, solo ANE): **`1.72%` corpus WER (`4/233`)**, **`0/6` silence hallucinations**, **`0` context leaks**, **`9.5 ms` encoder / `3.4 ms` prefill / `113.3 ms` full p50**, **`495.7 MB` physical footprint / `797.4 MB` peak RSS**, and **`~528–530 MB` disk bundle** — converted directly from Hugging Face `CohereLabs/cohere-transcribe-2.0-nano` in pure Swift (`Cohere2NanoSafetensorsToCoreMLV2Converter`).
   - Legacy `WhisperCoreMLANEBackend` (`SKYDIVE_STT_ENGINE=whisper_ane`), `Qwen3ASRHybridBackend` (`SKYDIVE_STT_ENGINE=qwen3_ane`), and native macOS Apple `SpeechAnalyzer` (`SKYDIVE_STT_ENGINE=apple`) remain available as overrides/fallbacks.
-- **100% Local Stochastic LLM Stack (Unified Abstraction)** — with optional **≤ 4 GB Low-Memory Mode**:
+- **100% Local Stochastic LLM Stack (Unified Abstraction)** — with **Automatic Pressure-Aware Memory Management**:
   - Automatically probes and fails over across **Metal+ANE Single-Encoder (`Qwen3-1.7B-4bit`)**, **Apple `FoundationModels`** (`DynamicGenerationSchema`), **LM Studio** (`127.0.0.1:1234`), and **MLX / `fm serve`** (`127.0.0.1:8080`).
-  - Toggle **Low Memory Mode (≤ 4 GB RAM)** anytime from the Menu Bar, first-run model setup sheet, `skydive memory low`, or `SKYDIVE_LOW_MEMORY=1`: runs **Cohere 2 Nano Pure-ANE + Silero VAD** at **`~997 MB` peak** (LLM off) or **`≤ 2.3 GB` total RAM** alongside the shared `--low-memory` mmap Q4 Qwen3-1.7B LLM — no drafter mutex needed.
+  - No manual Low Memory Mode toggle needed: Skydive runs **Cohere 2 Nano Pure-ANE + Silero VAD** (~0.85 GB idle) alongside a single **shared zero-copy `--low-memory` mmap Q4 Qwen3-1.7B LLM** (~2.3–2.5 GB peak), lazy-loads **Supertonic 3 TTS** on first speak, auto-unloads idle LLM (90 s) & TTS (120 s), defers Context LLM during dictation, and automatically evicts idle weights under macOS memory pressure (`.warning`: LLM/TTS; `.critical`: STT).
 - **Two Switchable Modes Driven by Pure `SkydiveControlFSM`**:
   - **Mode 1 — Guided · Hotkey (`Option+Space`)**: Toggle listening, stochastically route commands vs cleaned dictation, and stage text at the active cursor without pressing Enter until you say *"send it"* / *"run it"*.
   - **Mode 2 — Live · Hands-Free**: Continuous listening with VAD **barge-in** (speaking immediately halts TTS reading) and auto-submit for terminal/agent prompts (protected by deterministic destructive-command gating into `.awaitingDestructiveConfirmation`).
@@ -55,7 +55,8 @@ skydive update --check
 skydive update
 skydive update --channel head     # or: --channel releases
 skydive memory status
-skydive memory low      # or: skydive memory full / skydive memory verify
+skydive memory context off   # optional: zero-RAM vocabulary priming (~1.0 GB peak)
+skydive memory verify
 skydive models status
 skydive models download --default      # downloads Cohere 2 Nano Pure-ANE + Qwen3-1.7B-4bit + Silero VAD
 skydive models download --model cohere # download/convert only Cohere 2 Nano Pure-ANE (~530 MB on disk)
@@ -100,9 +101,10 @@ swift run skydive logs promote latest --modality llm_control --expected-action n
 - `SKYDIVE_COHERE_ANE_DIR`: Custom path to a compiled `cohere-transcribe-2.0-nano-ane` CoreML V2 bundle.
 - `SKYDIVE_COHERE_BEAM_SIZE` / `SKYDIVE_COHERE_CTX_SCORE`: Beam width (default `4`) and Aho-Corasick bias score (default `1.3`).
 - `SKYDIVE_COHERE_VAD_THRESHOLD` / `SKYDIVE_COHERE_VAD_MIN_FRAMES`: Silero VAD offline gate (defaults `0.50` / `3`).
-- `SKYDIVE_LOW_MEMORY`: Set `1` to enforce the **≤ 4 GB RAM** budget (Cohere 2 Nano Pure-ANE + Silero VAD + shared `--low-memory` mmap Q4 LLM).
+- `SKYDIVE_LLM_IDLE_UNLOAD_SECONDS`: Idle unload timeout in seconds for the shared Qwen3 Metal LLM (default `90`; `0` disables).
+- `SKYDIVE_TTS_IDLE_UNLOAD_SECONDS`: Idle unload timeout in seconds for lazy-loaded Supertonic 3 Pure-ANE TTS (default `120`; `0` disables).
 - `SKYDIVE_WINDOW_CONTEXT_LLM`: Set `0` to disable `WindowContextSummarizer` LLM calls and feed focused window text + custom vocabulary directly into Aho-Corasick context biasing at 0 MB LLM RAM.
-- `SKYDIVE_MEMORY_PROFILE`: `compact` (default, ~2.0 GB combined across all 5 modalities; prioritizes <=4B 4-bit models), `low_memory` / `4gb`, or `standard`.
+- `SKYDIVE_MEMORY_PROFILE`: `compact` (default, ~2.0 GB combined across all 5 modalities; prioritizes <=4B 4-bit models) or `standard`.
 - `SKYDIVE_LOG_DIR`: Flight-recorder log & flagged bundle directory (default `~/.skydive/logs`).
 - `SKYDIVE_LLM_BASE_URL` / `SKYDIVE_MODEL`: Local OpenAI-compatible LLM server (e.g. `http://127.0.0.1:1234/v1` or `http://127.0.0.1:8080/v1`).
 - `SKYDIVE_TTS_URL`: Optional local neural TTS endpoint (`/v1/audio/speech`, e.g., Kokoro-MLX).

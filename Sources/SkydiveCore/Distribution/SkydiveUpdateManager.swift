@@ -155,7 +155,7 @@ public enum UpdateChannel: String, Codable, Sendable, Equatable, CaseIterable, I
     }
 
     public static func loadPersisted(
-        defaults: UserDefaults = SkydiveMemoryBudgetMode.sharedPreferencesStore(),
+        defaults: UserDefaults = SkydivePreferences.sharedStore(),
         buildInfo: SkydiveBuildInfo = .current()
     ) -> UpdateChannel {
         if let raw = defaults.string(forKey: defaultsKey),
@@ -168,14 +168,14 @@ public enum UpdateChannel: String, Codable, Sendable, Equatable, CaseIterable, I
 
     public static func persist(
         _ channel: UpdateChannel,
-        defaults: UserDefaults = SkydiveMemoryBudgetMode.sharedPreferencesStore()
+        defaults: UserDefaults = SkydivePreferences.sharedStore()
     ) {
         defaults.set(channel.rawValue, forKey: defaultsKey)
     }
 
     public static func resolveCurrent(
         environment: [String: String] = ProcessInfo.processInfo.environment,
-        defaults: UserDefaults = SkydiveMemoryBudgetMode.sharedPreferencesStore(),
+        defaults: UserDefaults = SkydivePreferences.sharedStore(),
         buildInfo: SkydiveBuildInfo = .current()
     ) -> UpdateChannel {
         if let envRaw = environment[envKey], let parsed = parse(envRaw) {
@@ -193,7 +193,7 @@ public enum UpdateSourcePreference: String, Codable, Sendable, Equatable {
 
     public func resolvedChannel(
         environment: [String: String] = ProcessInfo.processInfo.environment,
-        defaults: UserDefaults = SkydiveMemoryBudgetMode.sharedPreferencesStore(),
+        defaults: UserDefaults = SkydivePreferences.sharedStore(),
         buildInfo: SkydiveBuildInfo = .current()
     ) -> UpdateChannel {
         switch self {

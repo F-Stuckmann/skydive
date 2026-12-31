@@ -392,7 +392,7 @@ public enum SkydivePerformanceAnalyzer {
                     pressure.peakSwapUsedMB, pressure.peakCompressedMB, pressure.worstMemoryPressureLevel,
                     pressure.memoryPressureWarnOrCriticalRatio * 100.0
                 ),
-                recommendation: "Enable Low Memory Mode (≤ 4 GB RAM) in the Skydive menu bar or close memory-heavy background apps to avoid paging CoreML/Metal weights."
+                recommendation: "Skydive automatically evicts idle LLM/TTS/STT weights under macOS memory pressure. Close memory-heavy background apps or disable Window Context LLM to reduce paging."
             ))
         }
 
@@ -437,7 +437,7 @@ public enum SkydivePerformanceAnalyzer {
                 severity: .warning,
                 title: "Frequent model reloads detected",
                 detail: "Components reloaded repeatedly: \(detail).",
-                recommendation: "In Low Memory Mode, Turbo <-> Context-LLM mutual exclusion can thrash models. Consider disabling Window Context LLM if you do not need LLM priming."
+                recommendation: "Consider raising SKYDIVE_LLM_IDLE_UNLOAD_SECONDS / SKYDIVE_TTS_IDLE_UNLOAD_SECONDS or disabling Window Context LLM if models are reloading frequently."
             ))
         }
 
@@ -675,7 +675,11 @@ public enum SkydivePerformanceAnalyzer {
             lines.append("- **LLM Backend:** \(cfg.llmBackend)")
             lines.append("- **VAD Mode:** \(cfg.vadMode)")
             lines.append("- **Delivery Mode:** \(cfg.deliveryMode) (refine=\(cfg.speechRefinementEnabled ? "on" : "off"))")
-            lines.append("- **Low Memory Mode:** \(cfg.lowMemoryMode ? "ON" : "OFF")\(cfg.lowMemoryPlan.map { " (\($0))" } ?? "")")
+            if cfg.lowMemoryMode {
+                lines.append("- **Memory Policy:** Legacy Low Memory Mode\(cfg.lowMemoryPlan.map { " (\($0))" } ?? "")")
+            } else {
+                lines.append("- **Memory Policy:** Auto (pressure-aware)\(cfg.lowMemoryPlan.map { " (\($0))" } ?? "")")
+            }
             lines.append("- **Window Context LLM:** \(cfg.windowContextLLMEnabled ? "ON" : "OFF") (maxChars=\(cfg.windowContextMaxChars))")
             lines.append("- **Audio Route:** \(cfg.audioRoute)")
         }

@@ -850,20 +850,18 @@ public struct TranscriptionEnsembleRunner: Sendable {
         activeSpeechBackend: (any SpeechInputBackend)? = nil,
         environment: [String: String] = ProcessInfo.processInfo.environment,
         maxModels: Int = 2,
-        memoryMode: SkydiveMemoryBudgetMode = .fullPerformance
+        memoryPolicy: SkydiveMemoryPolicy = .default
     ) -> TranscriptionEnsembleRunner {
-        let effectiveMaxModels = memoryMode.isLowMemory
-            ? min(maxModels, memoryMode.maxCuratorEnsembleModels)
-            : maxModels
+        let effectiveMaxModels = min(maxModels, memoryPolicy.maxCuratorEnsembleModels)
         let nativeRanked: [any OfflineTranscriptionModelProvider] = SpeechInputBackendFactory
             .makeRankedOfflineBackends(
                 activeBackend: activeSpeechBackend,
                 environment: environment,
-                memoryMode: memoryMode
+                memoryPolicy: memoryPolicy
             )
             .map { SpeechInputBackendOfflineProvider(backend: $0) }
 
-        let fallbackExternal: [any OfflineTranscriptionModelProvider] = memoryMode.isLowMemory ? [] : [
+        let fallbackExternal: [any OfflineTranscriptionModelProvider] = [
             ONNXASRModelProvider.canary1Bv2(environment: environment),
             ONNXASRModelProvider.parakeetTDT06Bv2(environment: environment),
             WhisperLargeV3MLXProvider(environment: environment),

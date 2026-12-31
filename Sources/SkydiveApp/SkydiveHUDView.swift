@@ -96,10 +96,7 @@ public final class SkydiveViewModel: ObservableObject {
     }
 
     public func refreshModelStatuses() {
-        let mode: SkydiveMemoryBudgetMode = state.lowMemoryModeEnabled
-            ? .lowMemory4GB
-            : .fullPerformance
-        modelStatuses = SkydiveModelManager().statusSnapshot(for: mode)
+        modelStatuses = SkydiveModelManager().statusSnapshot()
     }
 
     public func refresh() {

@@ -76,7 +76,7 @@ public enum SystemAudioFlaggingPreference {
     public static let environmentKey = "SKYDIVE_CAPTURE_SYSTEM_AUDIO_FOR_FLAGGING"
 
     public static func isEnabled(
-        from defaults: UserDefaults = SkydiveMemoryBudgetMode.sharedPreferencesStore(),
+        from defaults: UserDefaults = SkydivePreferences.sharedStore(),
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> Bool {
         if let raw = environment[environmentKey]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
@@ -93,7 +93,7 @@ public enum SystemAudioFlaggingPreference {
 
     public static func persist(
         _ enabled: Bool,
-        to defaults: UserDefaults = SkydiveMemoryBudgetMode.sharedPreferencesStore()
+        to defaults: UserDefaults = SkydivePreferences.sharedStore()
     ) {
         defaults.set(enabled, forKey: userDefaultsKey)
     }

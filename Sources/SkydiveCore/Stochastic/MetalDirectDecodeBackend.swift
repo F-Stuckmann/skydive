@@ -73,8 +73,9 @@ public struct MetalDecodeBackendConfiguration: Sendable, Equatable {
 
     public static func forContextSummarizer(
         environment env: [String: String] = ProcessInfo.processInfo.environment,
-        memoryMode: SkydiveMemoryBudgetMode = .fullPerformance
+        memoryPolicy: SkydiveMemoryPolicy? = nil
     ) -> MetalDecodeBackendConfiguration? {
+        let policy = memoryPolicy ?? SkydiveMemoryPolicy.resolve(environment: env)
         let rawBin = env["SKYDIVE_METAL_DECODE_BIN"]?.trimmingCharacters(in: .whitespacesAndNewlines)
         let binPath = (rawBin?.isEmpty == false) ? rawBin! : resolveDefaultPath(defaultRelativeBinaryPath, environment: env)
         guard FileManager.default.isExecutableFile(atPath: binPath) else { return nil }
@@ -109,22 +110,23 @@ public struct MetalDecodeBackendConfiguration: Sendable, Equatable {
         let rawDraft = env["SKYDIVE_METAL_DRAFT_MODE"]?.trimmingCharacters(in: .whitespacesAndNewlines)
         let draftMode: MetalDecodeDraftMode = (rawDraft?.isEmpty == false)
             ? MetalDecodeDraftMode.parse(rawDraft)
-            : memoryMode.preferredMetalDraftMode
+            : policy.preferredMetalDraftMode
 
         return MetalDecodeBackendConfiguration(
             binaryPath: binPath,
             weightsPath: weightsPath,
             tokenizerPath: tokPath,
             draftMode: draftMode,
-            idleUnloadSeconds: memoryMode.metalIdleUnloadSeconds,
-            lowMemoryMmap: memoryMode.isLowMemory
+            idleUnloadSeconds: policy.metalIdleUnloadSeconds,
+            lowMemoryMmap: policy.useZeroCopyMmapEmbeddings
         )
     }
 
     public static func fromEnvironment(
         _ env: [String: String] = ProcessInfo.processInfo.environment,
-        memoryMode: SkydiveMemoryBudgetMode = .fullPerformance
+        memoryPolicy: SkydiveMemoryPolicy? = nil
     ) -> MetalDecodeBackendConfiguration? {
+        let policy = memoryPolicy ?? SkydiveMemoryPolicy.resolve(environment: env)
         let rawBin = env["SKYDIVE_METAL_DECODE_BIN"]?.trimmingCharacters(in: .whitespacesAndNewlines)
         let rawWeights = env["SKYDIVE_METAL_DECODE_WEIGHTS"]?.trimmingCharacters(in: .whitespacesAndNewlines)
         let rawTokenizer = env["SKYDIVE_METAL_DECODE_TOKENIZER"]?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -137,7 +139,11 @@ public struct MetalDecodeBackendConfiguration: Sendable, Equatable {
         let weightsPath: String
         if hasExplicitWeights {
             weightsPath = rawWeights!
-        } else if memoryMode.forceQ4MetalWeights {
+        } else if quantPref == "w8" || quantPref == "int8" {
+            weightsPath = resolveDefaultPath(defaultRelativeWeightsPath, environment: env)
+        } else if quantPref == "q4" || quantPref == "q4_g64" {
+            weightsPath = resolveDefaultPath(defaultRelativeQ4WeightsPath, environment: env)
+        } else {
             let q4Resolved = SkydiveArtifactPaths.resolveModelArtifactWithSource(
                 modelRelativeSubpath: "qwen3-1.7b-skydive/qwen3_skydive_q4_g64.bin",
                 legacyRelativePath: defaultRelativeQ4WeightsPath,
@@ -153,24 +159,7 @@ public struct MetalDecodeBackendConfiguration: Sendable, Equatable {
             } else if baseResolved.source != .missing && FileManager.default.fileExists(atPath: baseResolved.path) {
                 weightsPath = baseResolved.path
             } else {
-                // Never fall back to W8 (~2.2 GB on disk) in low-memory <=4 GB mode.
-                return nil
-            }
-        } else {
-            if quantPref == "w8" || quantPref == "int8" {
                 weightsPath = resolveDefaultPath(defaultRelativeWeightsPath, environment: env)
-            } else {
-                let q4Candidate = resolveDefaultPath(defaultRelativeQ4WeightsPath, environment: env)
-                if quantPref == "q4" || quantPref == "q4_g64" || FileManager.default.fileExists(atPath: q4Candidate) {
-                    weightsPath = q4Candidate
-                } else {
-                    let baseInstructCandidate = resolveDefaultPath(defaultRelativeBaseInstructQ4WeightsPath, environment: env)
-                    if FileManager.default.fileExists(atPath: baseInstructCandidate) {
-                        weightsPath = baseInstructCandidate
-                    } else {
-                        weightsPath = resolveDefaultPath(defaultRelativeWeightsPath, environment: env)
-                    }
-                }
             }
         }
         let tokenizerPath: String = {
@@ -202,7 +191,7 @@ public struct MetalDecodeBackendConfiguration: Sendable, Equatable {
         let rawDraft = env["SKYDIVE_METAL_DECODE_DRAFT_MODE"]?.trimmingCharacters(in: .whitespacesAndNewlines)
         let draftMode: MetalDecodeDraftMode = (rawDraft?.isEmpty == false)
             ? MetalDecodeDraftMode.parse(rawDraft)
-            : memoryMode.preferredMetalDraftMode
+            : policy.preferredMetalDraftMode
         let timeout: TimeInterval = {
             if let rawTimeout = env["SKYDIVE_METAL_DECODE_TIMEOUT"], let parsed = Double(rawTimeout), parsed > 0 {
                 return parsed
@@ -216,8 +205,8 @@ public struct MetalDecodeBackendConfiguration: Sendable, Equatable {
             tokenizerPath: tokenizerPath,
             draftMode: draftMode,
             timeoutSeconds: timeout,
-            idleUnloadSeconds: memoryMode.metalIdleUnloadSeconds,
-            lowMemoryMmap: memoryMode.isLowMemory
+            idleUnloadSeconds: policy.metalIdleUnloadSeconds,
+            lowMemoryMmap: policy.useZeroCopyMmapEmbeddings
         )
     }
 }
