@@ -261,37 +261,53 @@ final class HotkeysAndSelectedTextReaderTests: XCTestCase {
 
         let mockTTS = MockToggleSpeechOutput()
         let mockCapture = MockSelectedTextProvider(nextResult: .empty(appName: "Notes"))
+        let mockObserver = MockSelectionObserver()
         let orchestrator = SkydiveOrchestrator(
             backend: ReaderDummyBackend(),
             speechInput: ReaderDummySpeechInput(),
             speechOutput: mockTTS,
             selectedTextCapture: mockCapture,
             screenCapture: nil,
+            selectionObserver: mockObserver,
             flightRecorder: InteractionFlightRecorder(rootDirectory: tmp),
             benchmarksDirectory: tmp
         )
 
-        // Empty selection is a safe no-op
+        // Empty selection arms Auto-Read Selection Mode without speaking
         let empty = await orchestrator.handleReadSelectedTextHotkey()
         XCTAssertTrue(empty.isEmpty)
-        XCTAssertEqual(orchestrator.state.lastOverlayMessage, "No text selected to read")
+        XCTAssertTrue(orchestrator.state.isAutoReadSelectionEnabled)
+        XCTAssertFalse(orchestrator.state.isSpeaking)
+        XCTAssertEqual(orchestrator.state.lastOverlayMessage, "Reading mode active — highlight text to read")
+        XCTAssertEqual(mockObserver.startCalls, 1)
+        XCTAssertEqual(mockObserver.isObserving, true)
         let spokenCount0 = await mockTTS.spokenTexts.count
         XCTAssertEqual(spokenCount0, 0)
 
-        // Non-empty selection speaks text and enters speaking state
+        // Pressing hotkey again while armed & idle disarms Auto-Read Mode and stops observer
+        _ = await orchestrator.handleReadSelectedTextHotkey()
+        XCTAssertFalse(orchestrator.state.isAutoReadSelectionEnabled)
+        XCTAssertEqual(mockObserver.isObserving, false)
+        XCTAssertEqual(mockObserver.stopCalls, 1)
+
+        // Non-empty selection arms Auto-Read Mode AND speaks immediately
         await mockCapture.setNext(SelectedTextCaptureResult(text: "Read this aloud.", source: .accessibilityDirect, appName: "Safari"))
         let captured = await orchestrator.handleReadSelectedTextHotkey()
         XCTAssertEqual(captured.text, "Read this aloud.")
+        XCTAssertTrue(orchestrator.state.isAutoReadSelectionEnabled)
         XCTAssertTrue(orchestrator.state.isSpeaking)
         XCTAssertEqual(orchestrator.state.lastOverlayMessage, "Reading selection (Safari)")
+        XCTAssertEqual(mockObserver.startCalls, 2)
         let spokenTexts = await mockTTS.spokenTexts
         XCTAssertEqual(spokenTexts, ["Read this aloud."])
 
-        // Pressing hotkey again while speaking stops playback immediately
+        // Pressing hotkey again while speaking stops playback immediately AND disarms observer
         _ = await orchestrator.handleReadSelectedTextHotkey()
         XCTAssertFalse(orchestrator.state.isSpeaking)
+        XCTAssertFalse(orchestrator.state.isAutoReadSelectionEnabled)
+        XCTAssertEqual(mockObserver.isObserving, false)
         let stopCount = await mockTTS.stopCalls
-        XCTAssertEqual(stopCount, 1)
+        XCTAssertEqual(stopCount, 2)
     }
 
     @MainActor
@@ -949,6 +965,313 @@ final class HotkeysAndSelectedTextReaderTests: XCTestCase {
         XCTAssertTrue(spoken.isEmpty)
         XCTAssertFalse(orchestrator.state.isSpeaking)
         XCTAssertEqual(orchestrator.state.lastOverlayMessage, "Reading stopped")
+    }
+
+    // MARK: - Auto-Read Selection Mode (Classifier, Per-Call Fallback, Live Orchestrator Flow)
+
+    func testSelectionGestureClassifierEdgeCases() {
+        var classifier = SelectionGestureClassifier(minimumDragDistance: 6.0)
+
+        // Plain single click -> nil
+        classifier.handleMouseDown(at: CGPoint(x: 100, y: 100))
+        XCTAssertTrue(classifier.isMouseDown)
+        XCTAssertNil(classifier.handleMouseUp(at: CGPoint(x: 100, y: 100), clickCount: 1))
+        XCTAssertFalse(classifier.isMouseDown)
+
+        // Micro-jitter (< 6 pt) -> nil
+        classifier.handleMouseDown(at: CGPoint(x: 100, y: 100))
+        classifier.handleMouseDragged(to: CGPoint(x: 103, y: 104)) // distance = 5.0
+        XCTAssertNil(classifier.handleMouseUp(at: CGPoint(x: 103, y: 104), clickCount: 1))
+
+        // Drag >= 6 pt -> .mouseDrag
+        classifier.handleMouseDown(at: CGPoint(x: 10, y: 10))
+        classifier.handleMouseDragged(to: CGPoint(x: 16, y: 10)) // distance = 6.0
+        XCTAssertEqual(classifier.handleMouseUp(at: CGPoint(x: 16, y: 10), clickCount: 1), .mouseDrag)
+
+        // Drag out and back to start -> still .mouseDrag
+        classifier.handleMouseDown(at: CGPoint(x: 50, y: 50))
+        classifier.handleMouseDragged(to: CGPoint(x: 80, y: 50))
+        XCTAssertEqual(classifier.handleMouseUp(at: CGPoint(x: 50, y: 50), clickCount: 1), .mouseDrag)
+
+        // Double-click -> .mouseMultiClick
+        classifier.handleMouseDown(at: CGPoint(x: 20, y: 20))
+        XCTAssertEqual(classifier.handleMouseUp(at: CGPoint(x: 20, y: 20), clickCount: 2), .mouseMultiClick)
+
+        // Triple-click -> .mouseMultiClick
+        classifier.handleMouseDown(at: CGPoint(x: 20, y: 20))
+        XCTAssertEqual(classifier.handleMouseUp(at: CGPoint(x: 20, y: 20), clickCount: 3), .mouseMultiClick)
+
+        // Orphaned mouseUp without prior mouseDown
+        XCTAssertNil(classifier.handleMouseUp(at: CGPoint(x: 10, y: 10), clickCount: 1))
+        XCTAssertEqual(classifier.handleMouseUp(at: CGPoint(x: 10, y: 10), clickCount: 2), .mouseMultiClick)
+
+        // reset() clears in-progress drag state
+        classifier.handleMouseDown(at: CGPoint(x: 0, y: 0))
+        classifier.handleMouseDragged(to: CGPoint(x: 100, y: 100))
+        classifier.reset()
+        XCTAssertFalse(classifier.isMouseDown)
+        XCTAssertNil(classifier.handleMouseUp(at: CGPoint(x: 0, y: 0), clickCount: 1))
+    }
+
+    func testSelectedTextReaderPerCallPasteboardFallbackOverride() async {
+        let original = [
+            PasteboardItemSnapshot(payloads: ["public.utf8-plain-text": Data("keep".utf8)]),
+        ]
+        let pb = MockReaderPasteboard(items: original, initialCount: 1)
+        let log = EventOrderLog()
+
+        // Instance allows fallback, but per-call override false blocks Tiers 4A & 4B completely
+        let readerAllowed = AppleNativeSelectedTextCaptureProvider(
+            axReader: { ("", .none, "Safari") },
+            pasteboard: pb,
+            axMenuCopyAction: {
+                await log.append("axMenuCopy")
+                return true
+            },
+            waitForModifiersRelease: {
+                await log.append("waitModifiers")
+            },
+            copyKeystroke: {
+                await log.append("cmdC")
+                await pb.simulateAppCopy("Should never copy")
+            },
+            allowPasteboardFallback: true,
+            pollIntervalNanoseconds: 1_000_000,
+            maxPollAttempts: 2
+        )
+        let suppressed = await readerAllowed.captureSelectedText(allowPasteboardFallback: false)
+        XCTAssertTrue(suppressed.isEmpty)
+        let suppressedEvents = await log.events
+        XCTAssertTrue(suppressedEvents.isEmpty)
+
+        // Instance disallows fallback, so per-call override true still stays disabled
+        let logDenied = EventOrderLog()
+        let readerDenied = AppleNativeSelectedTextCaptureProvider(
+            axReader: { ("", .none, "Safari") },
+            pasteboard: pb,
+            axMenuCopyAction: {
+                await logDenied.append("axMenuCopy")
+                return true
+            },
+            copyKeystroke: {
+                await logDenied.append("cmdC")
+            },
+            allowPasteboardFallback: false
+        )
+        let denied = await readerDenied.captureSelectedText(allowPasteboardFallback: true)
+        XCTAssertTrue(denied.isEmpty)
+        let deniedEvents = await logDenied.events
+        XCTAssertTrue(deniedEvents.isEmpty)
+    }
+
+    @MainActor
+    func testOrchestratorAutoReadSelectionLiveFlowInterruptDedupAndNaturalFinish() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("skydive-autoread-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let mockTTS = MockToggleSpeechOutput()
+        let spyCapture = FallbackSpySelectedTextProvider()
+        let mockObserver = MockSelectionObserver()
+        let clock = MutableClock(start: Date(timeIntervalSince1970: 1_000))
+
+        let orchestrator = SkydiveOrchestrator(
+            backend: ReaderDummyBackend(),
+            speechInput: ReaderDummySpeechInput(),
+            speechOutput: mockTTS,
+            selectedTextCapture: spyCapture,
+            screenCapture: nil,
+            selectionObserver: mockObserver,
+            flightRecorder: InteractionFlightRecorder(rootDirectory: tmp),
+            benchmarksDirectory: tmp,
+            nowProvider: { clock.now }
+        )
+
+        // Helper to wait for spokenTexts count to reach expected count
+        func waitForSpoken(_ expected: [String]) async {
+            for _ in 0..<40 {
+                let current = await mockTTS.spokenTexts
+                if current == expected { return }
+                try? await Task.sleep(nanoseconds: 20_000_000)
+            }
+        }
+
+        // 1. Hotkey with empty selection arms observer without speaking
+        await spyCapture.setNext(.empty(appName: "Safari"))
+        let armed = await orchestrator.handleReadSelectedTextHotkey()
+        XCTAssertTrue(armed.isEmpty)
+        XCTAssertTrue(orchestrator.state.isAutoReadSelectionEnabled)
+        XCTAssertTrue(mockObserver.isObserving)
+        XCTAssertEqual(orchestrator.state.lastOverlayMessage, "Reading mode active — highlight text to read")
+
+        // 2. Highlight text A later via mouseDrag -> speaks A automatically (with fallback allowed)
+        await spyCapture.setNext(SelectedTextCaptureResult(text: "Passage A", source: .accessibilityDirect, appName: "Safari"))
+        mockObserver.emit(SelectionChangeEvent(trigger: .mouseDrag, allowPasteboardFallback: true))
+        await waitForSpoken(["Passage A"])
+        var spoken = await mockTTS.spokenTexts
+        XCTAssertEqual(spoken, ["Passage A"])
+        let lastFallbackA = await spyCapture.recordedFallbackFlags.last
+        XCTAssertEqual(lastFallbackA, true)
+        XCTAssertTrue(orchestrator.state.isSpeaking)
+
+        // 3. While speaking A, duplicate mouseDrag of A is ignored (does not interrupt/re-speak)
+        mockObserver.emit(SelectionChangeEvent(trigger: .mouseDrag, allowPasteboardFallback: true))
+        try await Task.sleep(nanoseconds: 60_000_000)
+        spoken = await mockTTS.spokenTexts
+        XCTAssertEqual(spoken, ["Passage A"])
+
+        // 4. While speaking A, empty drag occurs -> does NOT interrupt A
+        await spyCapture.setNext(.empty(appName: "Safari"))
+        mockObserver.emit(SelectionChangeEvent(trigger: .mouseDrag, allowPasteboardFallback: true))
+        try await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertTrue(orchestrator.state.isSpeaking)
+        XCTAssertEqual(orchestrator.state.lastOverlayMessage, "Reading selection (Safari)")
+
+        // 5. While speaking A, highlight text B via AX event -> interrupts A and speaks B (fallback=false)
+        await spyCapture.setNext(SelectedTextCaptureResult(text: "Passage B", source: .accessibilityWebMarkerRange, appName: "Safari"))
+        mockObserver.emit(SelectionChangeEvent(trigger: .accessibilitySelectionChanged, allowPasteboardFallback: false))
+        await waitForSpoken(["Passage A", "Passage B"])
+        spoken = await mockTTS.spokenTexts
+        XCTAssertEqual(spoken, ["Passage A", "Passage B"])
+        let lastFallbackB = await spyCapture.recordedFallbackFlags.last
+        XCTAssertEqual(lastFallbackB, false)
+
+        // 6. Natural TTS finish clears isSpeaking and FSM .idle, BUT keeps Auto-Read armed!
+        await mockTTS.setSpeaking(false)
+        for _ in 0..<20 {
+            if !orchestrator.state.isSpeaking { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertFalse(orchestrator.state.isSpeaking)
+        XCTAssertEqual(orchestrator.fsmContext.phase, .idle)
+        XCTAssertTrue(orchestrator.state.isAutoReadSelectionEnabled)
+        XCTAssertEqual(orchestrator.state.lastOverlayMessage, "Reading mode active — highlight text to read")
+
+        // 7. Duplicate AX event with same (app, text) while idle is ignored
+        mockObserver.emit(SelectionChangeEvent(trigger: .accessibilitySelectionChanged, allowPasteboardFallback: false))
+        try await Task.sleep(nanoseconds: 60_000_000)
+        spoken = await mockTTS.spokenTexts
+        XCTAssertEqual(spoken, ["Passage A", "Passage B"])
+
+        // 8. Duplicate mouseDrag of B within 1.5 s while idle is ignored
+        clock.advance(by: 0.8)
+        mockObserver.emit(SelectionChangeEvent(trigger: .mouseDrag, allowPasteboardFallback: true))
+        try await Task.sleep(nanoseconds: 60_000_000)
+        spoken = await mockTTS.spokenTexts
+        XCTAssertEqual(spoken, ["Passage A", "Passage B"])
+
+        // 9. Deliberate re-drag of B after > 1.5 s when idle re-reads B
+        clock.advance(by: 1.0)
+        mockObserver.emit(SelectionChangeEvent(trigger: .mouseDrag, allowPasteboardFallback: true))
+        await waitForSpoken(["Passage A", "Passage B", "Passage B"])
+        spoken = await mockTTS.spokenTexts
+        XCTAssertEqual(spoken, ["Passage A", "Passage B", "Passage B"])
+
+        // Finish B naturally
+        await mockTTS.setSpeaking(false)
+        for _ in 0..<20 {
+            if !orchestrator.state.isSpeaking { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+
+        // 10. Highlight C after natural finish speaks C automatically
+        await spyCapture.setNext(SelectedTextCaptureResult(text: "Passage C", source: .accessibilityDirect, appName: "Notes"))
+        mockObserver.emit(SelectionChangeEvent(trigger: .mouseMultiClick, allowPasteboardFallback: true))
+        await waitForSpoken(["Passage A", "Passage B", "Passage B", "Passage C"])
+        spoken = await mockTTS.spokenTexts
+        XCTAssertEqual(spoken, ["Passage A", "Passage B", "Passage B", "Passage C"])
+
+        // Finish C naturally
+        await mockTTS.setSpeaking(false)
+        for _ in 0..<20 {
+            if !orchestrator.state.isSpeaking { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+
+        // 11. Selection event while dictating (isListening == true) is ignored
+        await orchestrator.handlePrimaryHotkey()
+        XCTAssertTrue(orchestrator.state.isListening)
+        await spyCapture.setNext(SelectedTextCaptureResult(text: "During dictation", source: .accessibilityDirect, appName: "Safari"))
+        mockObserver.emit(SelectionChangeEvent(trigger: .mouseDrag, allowPasteboardFallback: true))
+        try await Task.sleep(nanoseconds: 60_000_000)
+        spoken = await mockTTS.spokenTexts
+        XCTAssertEqual(spoken, ["Passage A", "Passage B", "Passage B", "Passage C"])
+        await orchestrator.handlePrimaryHotkey()
+        XCTAssertFalse(orchestrator.state.isListening)
+
+        // 12. beginImmediateStopReadingIfActive() while armed & idle returns non-nil token & stops observer
+        XCTAssertTrue(orchestrator.state.isAutoReadSelectionEnabled)
+        XCTAssertFalse(orchestrator.state.isSpeaking)
+        let stopToken = orchestrator.beginImmediateStopReadingIfActive()
+        XCTAssertNotNil(stopToken)
+        XCTAssertFalse(orchestrator.state.isAutoReadSelectionEnabled)
+        XCTAssertFalse(mockObserver.isObserving)
+        XCTAssertEqual(mockObserver.stopCalls, 1)
+        if let stopToken {
+            await orchestrator.finishImmediateStopReading(token: stopToken)
+        }
+    }
+}
+
+@MainActor
+private final class MockSelectionObserver: SelectionChangeObserver {
+    private(set) var isObserving = false
+    private(set) var startCalls = 0
+    private(set) var stopCalls = 0
+    private var handler: (@MainActor (SelectionChangeEvent) -> Void)?
+
+    func startObserving(onSelectionChange: @escaping @MainActor (SelectionChangeEvent) -> Void) {
+        isObserving = true
+        startCalls += 1
+        handler = onSelectionChange
+    }
+
+    func stopObserving() {
+        isObserving = false
+        stopCalls += 1
+        handler = nil
+    }
+
+    func emit(_ event: SelectionChangeEvent) {
+        handler?(event)
+    }
+}
+
+private final class MutableClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: Date
+
+    init(start: Date) {
+        self.current = start
+    }
+
+    var now: Date {
+        lock.lock()
+        defer { lock.unlock() }
+        return current
+    }
+
+    func advance(by seconds: TimeInterval) {
+        lock.lock()
+        current = current.addingTimeInterval(seconds)
+        lock.unlock()
+    }
+}
+
+private actor FallbackSpySelectedTextProvider: SelectedTextCaptureProvider {
+    private var nextResult: SelectedTextCaptureResult = .empty()
+    private(set) var recordedFallbackFlags: [Bool] = []
+
+    func setNext(_ result: SelectedTextCaptureResult) {
+        nextResult = result
+    }
+
+    func captureSelectedText() async -> SelectedTextCaptureResult {
+        await captureSelectedText(allowPasteboardFallback: true)
+    }
+
+    func captureSelectedText(allowPasteboardFallback: Bool) async -> SelectedTextCaptureResult {
+        recordedFallbackFlags.append(allowPasteboardFallback)
+        return nextResult
     }
 }
 

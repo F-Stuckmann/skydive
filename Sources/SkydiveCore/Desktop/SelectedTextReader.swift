@@ -48,6 +48,13 @@ public struct SelectedTextCaptureResult: Codable, Sendable, Equatable {
 /// Canonical abstraction for capturing currently selected text in any macOS app for Reader Mode.
 public protocol SelectedTextCaptureProvider: Sendable {
     func captureSelectedText() async -> SelectedTextCaptureResult
+    func captureSelectedText(allowPasteboardFallback: Bool) async -> SelectedTextCaptureResult
+}
+
+extension SelectedTextCaptureProvider {
+    public func captureSelectedText(allowPasteboardFallback: Bool) async -> SelectedTextCaptureResult {
+        await captureSelectedText()
+    }
 }
 
 /// Apple-native multi-tier selected text reader:
@@ -136,6 +143,10 @@ public struct AppleNativeSelectedTextCaptureProvider: SelectedTextCaptureProvide
     }
 
     public func captureSelectedText() async -> SelectedTextCaptureResult {
+        await captureSelectedText(allowPasteboardFallback: allowPasteboardFallback)
+    }
+
+    public func captureSelectedText(allowPasteboardFallback overrideAllowFallback: Bool) async -> SelectedTextCaptureResult {
         let axResult = await axReader()
         let trimmedAX = axResult.text.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedAX.isEmpty && axResult.source != .none {
@@ -147,7 +158,7 @@ public struct AppleNativeSelectedTextCaptureProvider: SelectedTextCaptureProvide
             )
         }
 
-        guard allowPasteboardFallback, !Task.isCancelled else {
+        guard self.allowPasteboardFallback && overrideAllowFallback, !Task.isCancelled else {
             return .empty(appName: axResult.appName)
         }
 

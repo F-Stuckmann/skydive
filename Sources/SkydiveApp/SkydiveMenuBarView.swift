@@ -201,22 +201,29 @@ public struct SkydiveMenuBarView: View {
     }
 
     private var readerQuickButton: some View {
-        Button {
+        let isReaderActive = viewModel.state.isSpeaking || viewModel.state.isAutoReadSelectionEnabled
+        let title: String = {
+            if viewModel.state.isSpeaking { return "Stop Reading" }
+            if viewModel.state.isAutoReadSelectionEnabled { return "Auto-Read ON · Stop" }
+            return "Read Selected Text"
+        }()
+
+        return Button {
             onReadSelectedText()
         } label: {
             HStack(spacing: 6) {
-                Image(systemName: viewModel.state.isSpeaking ? "stop.fill" : "speaker.wave.2.fill")
+                Image(systemName: isReaderActive ? "stop.fill" : "speaker.wave.2.fill")
                     .font(.system(size: 11, weight: .semibold))
-                Text(viewModel.state.isSpeaking ? "Stop Reading" : "Read Selected Text")
+                Text(title)
                     .font(.system(size: 11, weight: .semibold))
                 Spacer()
                 Text(viewModel.readSelectedTextHotkeySummary)
                     .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundStyle(viewModel.state.isSpeaking ? Color.white.opacity(0.9) : Color.secondary)
+                    .foregroundStyle(isReaderActive ? Color.white.opacity(0.9) : Color.secondary)
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1)
                     .background(
-                        (viewModel.state.isSpeaking ? Color.white.opacity(0.18) : Color.primary.opacity(0.06)),
+                        (isReaderActive ? Color.white.opacity(0.18) : Color.primary.opacity(0.06)),
                         in: RoundedRectangle(cornerRadius: 4)
                     )
             }
@@ -224,7 +231,7 @@ public struct SkydiveMenuBarView: View {
             .padding(.vertical, 2)
         }
         .buttonStyle(.bordered)
-        .tint(viewModel.state.isSpeaking ? .orange : .secondary)
+        .tint(isReaderActive ? .orange : .secondary)
         .controlSize(.small)
     }
 

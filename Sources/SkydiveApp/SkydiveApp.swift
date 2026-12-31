@@ -81,7 +81,7 @@ private struct SkydiveMenuBarLabel: View {
     private var iconName: String {
         if viewModel.state.isListening { return "record.circle.fill" }
         if viewModel.state.isProcessing { return "ellipsis.circle.fill" }
-        if viewModel.state.isSpeaking { return "speaker.wave.2.fill" }
+        if viewModel.state.isSpeaking || viewModel.state.isAutoReadSelectionEnabled { return "speaker.wave.2.fill" }
         if !viewModel.accessibilityTrusted || !viewModel.hotkeyTapActive {
             return "exclamationmark.triangle.fill"
         }
@@ -91,6 +91,7 @@ private struct SkydiveMenuBarLabel: View {
     private var shortBadge: String? {
         if viewModel.state.isListening { return "REC" }
         if viewModel.state.isProcessing { return "..." }
+        if viewModel.state.isAutoReadSelectionEnabled { return "READ" }
         return nil
     }
 
@@ -99,6 +100,9 @@ private struct SkydiveMenuBarLabel: View {
         if viewModel.state.isListening { return "Skydive: Listening (press \(shortcut) to stop)" }
         if viewModel.state.isProcessing { return "Skydive: \(viewModel.state.lastOverlayMessage)" }
         if viewModel.state.isSpeaking { return "Skydive: Reading aloud (press \(viewModel.readSelectedTextHotkeySummary) to stop)" }
+        if viewModel.state.isAutoReadSelectionEnabled {
+            return "Skydive: Auto-Read ON — highlight text to read (press \(viewModel.readSelectedTextHotkeySummary) to stop)"
+        }
         if !viewModel.accessibilityTrusted || !viewModel.hotkeyTapActive {
             return "Skydive: Grant Accessibility permission to enable \(shortcut) dictation"
         }
@@ -552,6 +556,7 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         viewModel.orchestrator.stopFocusMonitoring()
+        viewModel.orchestrator.stopSelectionMonitoring()
         viewModel.orchestrator.cancelRetentionTimer()
         viewModel.orchestrator.shutdownBackendsImmediately()
         if let wakeObserver {

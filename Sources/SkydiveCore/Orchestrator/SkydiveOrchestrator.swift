@@ -70,6 +70,7 @@ public struct SkydiveStateSnapshot: Sendable, Equatable {
     public var fsmPhase: SkydiveControlPhase
     public var isListening: Bool
     public var isSpeaking: Bool
+    public var isAutoReadSelectionEnabled: Bool
     public var isProcessing: Bool
     public var activeBackendName: String
     public var activeSpeechBackendName: String
@@ -113,6 +114,7 @@ public struct SkydiveStateSnapshot: Sendable, Equatable {
         fsmPhase: SkydiveControlPhase = .idle,
         isListening: Bool = false,
         isSpeaking: Bool = false,
+        isAutoReadSelectionEnabled: Bool = false,
         isProcessing: Bool = false,
         activeBackendName: String = "Local Stochastic Engine",
         activeSpeechBackendName: String = "Apple SpeechAnalyzer (ANE · 0% GPU)",
@@ -155,6 +157,7 @@ public struct SkydiveStateSnapshot: Sendable, Equatable {
         self.fsmPhase = fsmPhase
         self.isListening = isListening
         self.isSpeaking = isSpeaking
+        self.isAutoReadSelectionEnabled = isAutoReadSelectionEnabled
         self.isProcessing = isProcessing
         self.activeBackendName = activeBackendName
         self.activeSpeechBackendName = activeSpeechBackendName
@@ -368,6 +371,7 @@ public final class SkydiveOrchestrator {
     private let guiPerception: any GUIPerceptionProvider
     private let guiActuator: any GUIActuator
     private let focusObserver: (any WorkspaceFocusObserver)?
+    private let selectionObserver: (any SelectionChangeObserver)?
     private let ignoredFocusBundleIDs: Set<String>
     private let focusChangeDebounceNanoseconds: UInt64
     public let flightRecorder: InteractionFlightRecorder
@@ -387,6 +391,10 @@ public final class SkydiveOrchestrator {
     private var backgroundPrewarmTask: Task<Void, Never>?
     private var speakingMonitorTask: Task<Void, Never>?
     private var activeReadCaptureTask: Task<SelectedTextCaptureResult, Never>?
+    private var activeAutoReadProbeTask: Task<Void, Never>?
+    private var autoReadProbeGeneration: UInt64 = 0
+    private var lastAutoReadSignature: (appName: String, text: String)?
+    private var lastAutoReadAt: Date = .distantPast
     private var readingEpoch: UInt64 = 0
     private var isReadingStartupInFlight: Bool = false
     private var focusDebounceTask: Task<Void, Never>?
@@ -438,6 +446,7 @@ public final class SkydiveOrchestrator {
         guiPerception: (any GUIPerceptionProvider)? = nil,
         guiActuator: any GUIActuator = MacOSGUIActuator(),
         focusObserver: (any WorkspaceFocusObserver)? = nil,
+        selectionObserver: (any SelectionChangeObserver)? = nil,
         ignoredFocusBundleIDs: Set<String> = MacOSWorkspaceFocusObserver.defaultIgnoredBundleIDs(),
         focusChangeDebounceNanoseconds: UInt64 = 120_000_000,
         flightRecorder: InteractionFlightRecorder = InteractionFlightRecorder(),
@@ -484,6 +493,7 @@ public final class SkydiveOrchestrator {
         self.guiPerception = guiPerception ?? MacOSHybridGUIPerceptionEngine(screenCapture: screenCapture)
         self.guiActuator = guiActuator
         self.focusObserver = focusObserver
+        self.selectionObserver = selectionObserver
         self.ignoredFocusBundleIDs = ignoredFocusBundleIDs
         self.focusChangeDebounceNanoseconds = focusChangeDebounceNanoseconds
         self.flightRecorder = flightRecorder
@@ -618,6 +628,7 @@ public final class SkydiveOrchestrator {
             windowOCRContextProvider: ocrProvider,
             windowContextSummarizer: contextSummarizer,
             focusObserver: MacOSWorkspaceFocusObserver(),
+            selectionObserver: MacOSSelectionChangeObserver(),
             flightRecorder: recorder,
             benchmarksDirectory: benchmarksDir,
             datasetCurator: curator,
@@ -2787,15 +2798,26 @@ public final class SkydiveOrchestrator {
         return false
     }
 
-    /// True whenever Reader Mode or spoken output is actively playing or starting up.
+    /// True whenever Reader Mode or spoken output is actively playing, starting up, or armed for auto-read.
     public var isReadingActiveOrStarting: Bool {
-        state.isSpeaking || isSpeakingPhase || isReadingStartupInFlight
+        state.isSpeaking || isSpeakingPhase || isReadingStartupInFlight || state.isAutoReadSelectionEnabled
+    }
+
+    /// Disarms Auto-Read Selection Mode, cancels any pending selection probe, and tears down live observers.
+    public func stopSelectionMonitoring() {
+        state.isAutoReadSelectionEnabled = false
+        activeAutoReadProbeTask?.cancel()
+        activeAutoReadProbeTask = nil
+        autoReadProbeGeneration &+= 1
+        lastAutoReadSignature = nil
+        selectionObserver?.stopObserving()
     }
 
     @discardableResult
     private func invalidateReadingSessionSynchronously() -> UInt64 {
         readingEpoch &+= 1
         isReadingStartupInFlight = false
+        stopSelectionMonitoring()
         activeReadCaptureTask?.cancel()
         activeReadCaptureTask = nil
         speakingMonitorTask?.cancel()
@@ -2988,6 +3010,9 @@ public final class SkydiveOrchestrator {
                         if self.isSpeakingPhase {
                             _ = await self.dispatch(.ttsFinished)
                         }
+                        if self.state.isAutoReadSelectionEnabled {
+                            self.state.lastOverlayMessage = "Reading mode active — highlight text to read"
+                        }
                         return
                     }
                 }
@@ -2997,13 +3022,101 @@ public final class SkydiveOrchestrator {
             if isSpeakingPhase {
                 _ = await dispatch(.ttsFinished)
             }
+            if state.isAutoReadSelectionEnabled {
+                state.lastOverlayMessage = "Reading mode active — highlight text to read"
+            }
         }
     }
 
-    /// Global hotkey toggle for Reader Mode:
-    /// - If Skydive is currently speaking (or starting/capturing text to read), stops playback immediately.
-    /// - Otherwise captures highlighted text in the frontmost macOS app via Apple-native
-    ///   Accessibility (with non-destructive clipboard fallback) and reads it aloud on ANE.
+    private func startSelectionObserverIfNeeded() {
+        selectionObserver?.startObserving { [weak self] event in
+            self?.handleObservedSelectionChange(event)
+        }
+    }
+
+    /// Handles live text-selection events while Auto-Read Selection Mode is armed.
+    /// Captures the new selection (respecting `event.allowPasteboardFallback`) and interrupts any
+    /// ongoing speech to read the new selection immediately. Empty/duplicate selections and events
+    /// during dictation or processing are ignored safely without interrupting playback.
+    public func handleObservedSelectionChange(_ event: SelectionChangeEvent) {
+        guard state.isAutoReadSelectionEnabled,
+              !state.isListening,
+              !fsmContext.micActive,
+              !state.isProcessing
+        else {
+            return
+        }
+
+        activeAutoReadProbeTask?.cancel()
+        autoReadProbeGeneration &+= 1
+        let probeGen = autoReadProbeGeneration
+        let captureProvider = self.selectedTextCapture
+
+        activeAutoReadProbeTask = Task { @MainActor [weak self] in
+            let captureStartNs = DispatchTime.now().uptimeNanoseconds
+            let captured = await captureProvider.captureSelectedText(
+                allowPasteboardFallback: event.allowPasteboardFallback
+            )
+            let captureMs = Double(DispatchTime.now().uptimeNanoseconds - captureStartNs) / 1_000_000.0
+            guard !Task.isCancelled,
+                  let self,
+                  self.autoReadProbeGeneration == probeGen
+            else {
+                return
+            }
+            self.activeAutoReadProbeTask = nil
+
+            guard self.state.isAutoReadSelectionEnabled,
+                  !self.state.isListening,
+                  !self.fsmContext.micActive,
+                  !self.state.isProcessing
+            else {
+                return
+            }
+
+            let trimmed = captured.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                return
+            }
+
+            if let prev = self.lastAutoReadSignature,
+               prev.appName == captured.appName,
+               prev.text == trimmed
+            {
+                let isCurrentlySpeaking = self.state.isSpeaking || self.isSpeakingPhase || self.isReadingStartupInFlight
+                let isWithinCooldown = self.nowProvider().timeIntervalSince(self.lastAutoReadAt) < 1.5
+                if event.trigger == .accessibilitySelectionChanged || isCurrentlySpeaking || isWithinCooldown {
+                    return
+                }
+            }
+
+            self.lastAutoReadSignature = (captured.appName, trimmed)
+            self.lastAutoReadAt = self.nowProvider()
+            self.readingEpoch &+= 1
+            let myEpoch = self.readingEpoch
+
+            let headline = captured.appName.isEmpty
+                ? "Reading selected text"
+                : "Reading selection (\(captured.appName))"
+            SkydiveRuntimeLogger.shared.info(
+                "reader",
+                String(
+                    format: "auto_read_selection app=\"%@\" trigger=%@ source=%@ chars=%d restoredClipboard=%@ captureMs=%.1f",
+                    captured.appName,
+                    event.trigger.rawValue,
+                    captured.source.rawValue,
+                    trimmed.count,
+                    captured.restoredPasteboard ? "true" : "false",
+                    captureMs
+                )
+            )
+            await self.startSpeakingText(trimmed, headline: headline, expectedEpoch: myEpoch)
+        }
+    }
+
+    /// Global hotkey toggle for Auto-Read Selection Mode:
+    /// - When OFF: arms live selection observation AND immediately reads any currently highlighted text.
+    /// - When ON (speaking, starting, capturing, or armed and idle): stops speech immediately and disarms.
     @discardableResult
     public func handleReadSelectedTextHotkey() async -> SelectedTextCaptureResult {
         if isReadingActiveOrStarting {
@@ -3029,10 +3142,14 @@ public final class SkydiveOrchestrator {
             return .empty()
         }
 
+        state.isAutoReadSelectionEnabled = true
+        lastAutoReadSignature = nil
+        startSelectionObserverIfNeeded()
+
         let captureStartNs = DispatchTime.now().uptimeNanoseconds
         let captureProvider = self.selectedTextCapture
         let captureTask = Task {
-            await captureProvider.captureSelectedText()
+            await captureProvider.captureSelectedText(allowPasteboardFallback: true)
         }
         activeReadCaptureTask = captureTask
         let captured = await captureTask.value
@@ -3040,22 +3157,24 @@ public final class SkydiveOrchestrator {
             activeReadCaptureTask = nil
         }
         let captureMs = Double(DispatchTime.now().uptimeNanoseconds - captureStartNs) / 1_000_000.0
-        guard readingEpoch == myEpoch else {
+        guard readingEpoch == myEpoch, state.isAutoReadSelectionEnabled else {
             return .empty()
         }
         let trimmed = captured.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            state.lastOverlayMessage = "No text selected to read"
+            state.lastOverlayMessage = "Reading mode active — highlight text to read"
             SkydiveRuntimeLogger.shared.info(
                 "reader",
                 String(
-                    format: "read_selected_text empty app=\"%@\" source=%@ captureMs=%.1f",
+                    format: "read_selected_text armed_empty app=\"%@\" source=%@ captureMs=%.1f",
                     captured.appName, captured.source.rawValue, captureMs
                 )
             )
             return captured
         }
 
+        lastAutoReadSignature = (captured.appName, trimmed)
+        lastAutoReadAt = nowProvider()
         let headline = captured.appName.isEmpty
             ? "Reading selected text"
             : "Reading selection (\(captured.appName))"

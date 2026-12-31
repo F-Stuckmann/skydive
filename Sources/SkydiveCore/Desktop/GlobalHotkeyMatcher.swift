@@ -428,7 +428,7 @@ public enum SkydiveHotkeyTrigger: UInt32, Codable, Sendable, Equatable, Hashable
     public var subtitle: String {
         switch self {
         case .primaryVoiceToggle: return "Start/stop voice dictation at cursor"
-        case .readSelectedText: return "Speak highlighted text aloud / stop reading"
+        case .readSelectedText: return "Toggle auto-read mode for highlighted text"
         case .toggleInteractionMode: return "Toggle Guided Hotkey vs Live Hands-Free"
         case .flagLastInteraction: return "Flag last interaction for review & training"
         case .abortCurrentInsertion: return "Contextual bare Escape while active"
