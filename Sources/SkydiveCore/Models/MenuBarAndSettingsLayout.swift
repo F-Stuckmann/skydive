@@ -173,6 +173,17 @@ public struct SettingsWindowDimensions: Equatable, Sendable {
     }
 }
 
+/// Resolved content dimensions for the `Skydive Settings` window.
+public struct SettingsWindowSize: Equatable, Sendable {
+    public var width: Double
+    public var height: Double
+
+    public init(width: Double, height: Double) {
+        self.width = width
+        self.height = height
+    }
+}
+
 /// Screen-aware sizing policy keeping the Menu Bar popover and Settings window fully readable
 /// on small laptops and heavily zoomed macOS displays.
 public enum MenuBarPopoverSizingPolicy {
@@ -183,10 +194,10 @@ public enum MenuBarPopoverSizingPolicy {
     public static let minScrollBodyHeight: Double = 140
     public static let defaultScrollBodyFallbackHeight: Double = 260
 
-    public static let idealSettingsWidth: Double = 660
-    public static let idealSettingsHeight: Double = 560
-    public static let idealSettingsMinWidth: Double = 520
-    public static let idealSettingsMinHeight: Double = 380
+    public static let idealSettingsWidth: Double = 720
+    public static let idealSettingsHeight: Double = 580
+    public static let idealSettingsMinWidth: Double = 560
+    public static let idealSettingsMinHeight: Double = 400
     public static let settingsHorizontalMargin: Double = 40
     public static let settingsVerticalMargin: Double = 60
 
@@ -237,6 +248,39 @@ public enum MenuBarPopoverSizingPolicy {
             minWidth: min(idealSettingsMinWidth, width),
             minHeight: min(idealSettingsMinHeight, height)
         )
+    }
+
+    public static func resolvedSettingsContentSize(
+        currentWidth: Double,
+        currentHeight: Double,
+        screenVisibleWidth: Double?,
+        screenVisibleHeight: Double?
+    ) -> SettingsWindowSize {
+        let dims = settingsWindowDimensions(
+            screenVisibleWidth: screenVisibleWidth,
+            screenVisibleHeight: screenVisibleHeight
+        )
+        let validScreenWidth = screenVisibleWidth.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
+        let validScreenHeight = screenVisibleHeight.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
+
+        let maxUsableWidth = validScreenWidth.map { max(dims.minWidth, $0 - settingsHorizontalMargin) } ?? .greatestFiniteMagnitude
+        let maxUsableHeight = validScreenHeight.map { max(dims.minHeight, $0 - settingsVerticalMargin) } ?? .greatestFiniteMagnitude
+
+        let resolvedWidth: Double
+        if !currentWidth.isFinite || currentWidth < dims.minWidth {
+            resolvedWidth = dims.width
+        } else {
+            resolvedWidth = min(currentWidth, maxUsableWidth)
+        }
+
+        let resolvedHeight: Double
+        if !currentHeight.isFinite || currentHeight < dims.minHeight {
+            resolvedHeight = dims.height
+        } else {
+            resolvedHeight = min(currentHeight, maxUsableHeight)
+        }
+
+        return SettingsWindowSize(width: resolvedWidth, height: resolvedHeight)
     }
 }
 

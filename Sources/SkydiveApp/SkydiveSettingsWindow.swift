@@ -147,6 +147,7 @@ public final class SkydiveSettingsWindowController: NSWindowController, NSWindow
             actions: actions
         )
         let hostingController = NSHostingController(rootView: rootView)
+        hostingController.sizingOptions = []
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: dims.width, height: dims.height),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -155,9 +156,9 @@ public final class SkydiveSettingsWindowController: NSWindowController, NSWindow
         )
         window.title = "Skydive Settings"
         window.contentViewController = hostingController
-        window.minSize = NSSize(width: dims.minWidth, height: dims.minHeight)
+        window.contentMinSize = NSSize(width: dims.minWidth, height: dims.minHeight)
+        window.setContentSize(NSSize(width: dims.width, height: dims.height))
         window.isReleasedWhenClosed = false
-        window.toolbarStyle = .unified
         window.center()
 
         super.init(window: window)
@@ -186,17 +187,38 @@ public final class SkydiveSettingsWindowController: NSWindowController, NSWindow
             screenVisibleWidth: Double(visible.width),
             screenVisibleHeight: Double(visible.height)
         )
-        window.minSize = NSSize(width: dims.minWidth, height: dims.minHeight)
-        var frame = window.frame
-        let maxW = max(CGFloat(dims.minWidth), visible.width - CGFloat(MenuBarPopoverSizingPolicy.settingsHorizontalMargin))
-        let maxH = max(CGFloat(dims.minHeight), visible.height - CGFloat(MenuBarPopoverSizingPolicy.settingsVerticalMargin))
-        if frame.width > maxW || frame.height > maxH {
-            frame.size.width = min(frame.width, maxW)
-            frame.size.height = min(frame.height, maxH)
-            frame.origin.x = min(max(frame.origin.x, visible.minX), visible.maxX - frame.width)
-            frame.origin.y = min(max(frame.origin.y, visible.minY), visible.maxY - frame.height)
-            window.setFrame(frame, display: true)
+        let currentContentSize = window.contentView?.frame.size ?? window.contentLayoutRect.size
+        let resolved = MenuBarPopoverSizingPolicy.resolvedSettingsContentSize(
+            currentWidth: Double(currentContentSize.width),
+            currentHeight: Double(currentContentSize.height),
+            screenVisibleWidth: Double(visible.width),
+            screenVisibleHeight: Double(visible.height)
+        )
+        window.contentMinSize = NSSize(width: dims.minWidth, height: dims.minHeight)
+        if abs(Double(currentContentSize.width) - resolved.width) > 1
+            || abs(Double(currentContentSize.height) - resolved.height) > 1
+        {
+            window.setContentSize(NSSize(width: resolved.width, height: resolved.height))
         }
+        var frame = window.frame
+        let fitsHorizontally = frame.width <= visible.width
+        let fitsVertically = frame.height <= visible.height
+        let isOffscreen = !visible.intersects(frame)
+        if isOffscreen {
+            window.center()
+            frame = window.frame
+        }
+        if fitsHorizontally {
+            frame.origin.x = min(max(frame.origin.x, visible.minX), visible.maxX - frame.width)
+        } else {
+            frame.origin.x = visible.minX
+        }
+        if fitsVertically {
+            frame.origin.y = min(max(frame.origin.y, visible.minY), visible.maxY - frame.height)
+        } else {
+            frame.origin.y = visible.minY
+        }
+        window.setFrameOrigin(frame.origin)
     }
 
     public func windowWillClose(_ notification: Notification) {
@@ -231,28 +253,35 @@ public struct SkydiveSettingsView: View {
     }
 
     public var body: some View {
-        VStack(spacing: 0) {
-            tabBar
+        HStack(spacing: 0) {
+            sidebar
             Divider()
-            ScrollView(.vertical, showsIndicators: true) {
-                VStack(alignment: .leading, spacing: 14) {
-                    switch settingsState.selectedTab {
-                    case .dictation:
-                        dictationTabContent
-                    case .voiceAndVocabulary:
-                        voiceAndVocabularyTabContent
-                    case .hotkeys:
-                        hotkeysTabContent
-                    case .modelsAndUpdates:
-                        modelsAndUpdatesTabContent
-                    case .diagnostics:
-                        diagnosticsTabContent
+            VStack(spacing: 0) {
+                detailHeader
+                Divider()
+                ScrollView(.vertical, showsIndicators: true) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        switch settingsState.selectedTab {
+                        case .dictation:
+                            dictationTabContent
+                        case .voiceAndVocabulary:
+                            voiceAndVocabularyTabContent
+                        case .hotkeys:
+                            hotkeysTabContent
+                        case .modelsAndUpdates:
+                            modelsAndUpdatesTabContent
+                        case .diagnostics:
+                            diagnosticsTabContent
+                        }
                     }
+                    .padding(16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(16)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear {
             contextSizeDraft = Double(viewModel.state.windowContextMaxCharacters)
@@ -297,35 +326,55 @@ public struct SkydiveSettingsView: View {
         }
     }
 
-    // MARK: - Tab Bar
+    // MARK: - Sidebar Navigation
 
-    private var tabBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 4) {
-                ForEach(SkydiveSettingsTab.allCases) { tab in
-                    tabButton(tab)
-                }
+    private var sidebar: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Image(systemName: "waveform.circle.fill")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                Text("Skydive")
+                    .font(.system(size: 13.5, weight: .bold))
+                Spacer(minLength: 4)
+                Text(viewModel.appVersionString)
+                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(Color.primary.opacity(0.08), in: Capsule())
+                    .foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .padding(.horizontal, 10)
+            .padding(.top, 14)
+            .padding(.bottom, 10)
+
+            ForEach(SkydiveSettingsTab.allCases) { tab in
+                sidebarButton(tab)
+            }
+
+            Spacer(minLength: 0)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(nsColor: .controlBackgroundColor).opacity(0.6))
+        .padding(.horizontal, 8)
+        .frame(width: 192)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .background(Color(nsColor: .controlBackgroundColor).opacity(0.55))
     }
 
-    private func tabButton(_ tab: SkydiveSettingsTab) -> some View {
+    private func sidebarButton(_ tab: SkydiveSettingsTab) -> some View {
         let isSelected = settingsState.selectedTab == tab
         let badgeColor = tabBadgeColor(tab)
 
         return Button {
             settingsState.selectedTab = tab
         } label: {
-            HStack(spacing: 5) {
+            HStack(spacing: 8) {
                 Image(systemName: tab.symbolName)
-                    .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                    .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+                    .frame(width: 16)
                 Text(tab.shortTitle)
-                    .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                    .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
                     .lineLimit(1)
+                Spacer(minLength: 4)
                 if let badgeColor {
                     Circle()
                         .fill(badgeColor)
@@ -333,15 +382,32 @@ public struct SkydiveSettingsView: View {
                 }
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 6)
+            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 isSelected ? Color.accentColor.opacity(0.16) : Color.clear,
                 in: RoundedRectangle(cornerRadius: 7, style: .continuous)
             )
             .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .help(tab.title)
+    }
+
+    private var detailHeader: some View {
+        HStack(spacing: 8) {
+            Image(systemName: settingsState.selectedTab.symbolName)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(Color.accentColor)
+            Text(settingsState.selectedTab.title)
+                .font(.system(size: 15, weight: .semibold))
+            Spacer()
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: .windowBackgroundColor))
     }
 
     private func tabBadgeColor(_ tab: SkydiveSettingsTab) -> Color? {

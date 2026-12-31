@@ -154,6 +154,80 @@ final class MenuBarAndSettingsLayoutTests: XCTestCase {
         XCTAssertLessThanOrEqual(extreme.minHeight, extreme.height)
     }
 
+    func testResolvedSettingsContentSizeRestoresCollapsedWindowAndClampsOverflow() {
+        let desktopDims = MenuBarPopoverSizingPolicy.settingsWindowDimensions(
+            screenVisibleWidth: 1440,
+            screenVisibleHeight: 900
+        )
+
+        // Collapsed, tiny, negative, and NaN content sizes must always restore to ideal default size.
+        let collapsedInputs: [(Double, Double)] = [
+            (0, 0),
+            (120, 40),
+            (-50, -20),
+            (.nan, .infinity),
+            (desktopDims.minWidth - 1, desktopDims.minHeight - 1),
+        ]
+        for (w, h) in collapsedInputs {
+            let resolved = MenuBarPopoverSizingPolicy.resolvedSettingsContentSize(
+                currentWidth: w,
+                currentHeight: h,
+                screenVisibleWidth: 1440,
+                screenVisibleHeight: 900
+            )
+            XCTAssertEqual(
+                resolved,
+                SettingsWindowSize(width: desktopDims.width, height: desktopDims.height),
+                "Expected collapsed size (\(w), \(h)) to restore to default (\(desktopDims.width), \(desktopDims.height))"
+            )
+        }
+
+        // Valid user-resized window within screen bounds is preserved unchanged.
+        let preserved = MenuBarPopoverSizingPolicy.resolvedSettingsContentSize(
+            currentWidth: 680,
+            currentHeight: 520,
+            screenVisibleWidth: 1440,
+            screenVisibleHeight: 900
+        )
+        XCTAssertEqual(preserved, SettingsWindowSize(width: 680, height: 520))
+
+        // Partially collapsed (only height collapsed) restores just the collapsed dimension.
+        let partialCollapse = MenuBarPopoverSizingPolicy.resolvedSettingsContentSize(
+            currentWidth: 800,
+            currentHeight: 80,
+            screenVisibleWidth: 1440,
+            screenVisibleHeight: 900
+        )
+        XCTAssertEqual(partialCollapse, SettingsWindowSize(width: 800, height: desktopDims.height))
+
+        // Oversized window on zoomed 800x600 display clamps cleanly inside screen margins.
+        let clampedZoomed = MenuBarPopoverSizingPolicy.resolvedSettingsContentSize(
+            currentWidth: 1200,
+            currentHeight: 900,
+            screenVisibleWidth: 800,
+            screenVisibleHeight: 600
+        )
+        XCTAssertEqual(clampedZoomed, SettingsWindowSize(width: 760, height: 540))
+
+        // Extreme tiny display clamps safely without NaN or min > size.
+        let tinyDims = MenuBarPopoverSizingPolicy.settingsWindowDimensions(
+            screenVisibleWidth: 300,
+            screenVisibleHeight: 240
+        )
+        let clampedTiny = MenuBarPopoverSizingPolicy.resolvedSettingsContentSize(
+            currentWidth: 0,
+            currentHeight: 900,
+            screenVisibleWidth: 300,
+            screenVisibleHeight: 240
+        )
+        XCTAssertTrue(clampedTiny.width.isFinite)
+        XCTAssertTrue(clampedTiny.height.isFinite)
+        XCTAssertEqual(clampedTiny.width, tinyDims.width)
+        XCTAssertEqual(clampedTiny.height, tinyDims.height)
+        XCTAssertLessThanOrEqual(tinyDims.minWidth, clampedTiny.width)
+        XCTAssertLessThanOrEqual(tinyDims.minHeight, clampedTiny.height)
+    }
+
     // MARK: - Attention Banner Resolver
 
     func testAttentionResolverHealthyStateReturnsNilBanner() {

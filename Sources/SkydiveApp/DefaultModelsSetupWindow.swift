@@ -258,6 +258,7 @@ public final class DefaultModelsSetupWindowController: NSWindowController, NSWin
             }
         )
         let hostingController = NSHostingController(rootView: rootView)
+        hostingController.sizingOptions = []
         let visible = activeScreenForCursor()?.visibleFrame
         let maxW = visible.map { max(360, $0.width - 40) } ?? 490
         let maxH = visible.map { max(300, $0.height - 60) } ?? 590
@@ -271,7 +272,8 @@ public final class DefaultModelsSetupWindowController: NSWindowController, NSWin
         )
         window.title = "Skydive — Default Models Setup"
         window.contentViewController = hostingController
-        window.minSize = NSSize(width: min(420, initialW), height: min(320, initialH))
+        window.contentMinSize = NSSize(width: min(420, initialW), height: min(320, initialH))
+        window.setContentSize(NSSize(width: initialW, height: initialH))
         window.isReleasedWhenClosed = false
         window.center()
 
@@ -289,14 +291,23 @@ public final class DefaultModelsSetupWindowController: NSWindowController, NSWin
         if let window, let visible = activeScreenForCursor()?.visibleFrame {
             let maxW = max(360, visible.width - 40)
             let maxH = max(300, visible.height - 60)
-            var frame = window.frame
-            if frame.width > maxW || frame.height > maxH {
-                frame.size.width = min(frame.width, maxW)
-                frame.size.height = min(frame.height, maxH)
-                frame.origin.x = min(max(frame.origin.x, visible.minX), visible.maxX - frame.width)
-                frame.origin.y = min(max(frame.origin.y, visible.minY), visible.maxY - frame.height)
-                window.setFrame(frame, display: true)
+            let minW = min(420, maxW)
+            let minH = min(320, maxH)
+            let currentSize = window.contentView?.frame.size ?? window.contentLayoutRect.size
+            let targetW: CGFloat = currentSize.width < minW ? min(490, maxW) : min(currentSize.width, maxW)
+            let targetH: CGFloat = currentSize.height < minH ? min(590, maxH) : min(currentSize.height, maxH)
+            window.contentMinSize = NSSize(width: minW, height: minH)
+            if abs(currentSize.width - targetW) > 1 || abs(currentSize.height - targetH) > 1 {
+                window.setContentSize(NSSize(width: targetW, height: targetH))
             }
+            var frame = window.frame
+            if frame.width <= visible.width {
+                frame.origin.x = min(max(frame.origin.x, visible.minX), visible.maxX - frame.width)
+            }
+            if frame.height <= visible.height {
+                frame.origin.y = min(max(frame.origin.y, visible.minY), visible.maxY - frame.height)
+            }
+            window.setFrameOrigin(frame.origin)
         }
         NSApp.setActivationPolicy(.regular)
         showWindow(nil)
