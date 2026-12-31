@@ -386,6 +386,7 @@ public final class SkydiveOrchestrator {
     private var backgroundContextRefreshTask: Task<Void, Never>?
     private var backgroundPrewarmTask: Task<Void, Never>?
     private var speakingMonitorTask: Task<Void, Never>?
+    private var activeReadCaptureTask: Task<SelectedTextCaptureResult, Never>?
     private var readingEpoch: UInt64 = 0
     private var isReadingStartupInFlight: Bool = false
     private var focusDebounceTask: Task<Void, Never>?
@@ -2795,6 +2796,8 @@ public final class SkydiveOrchestrator {
     private func invalidateReadingSessionSynchronously() -> UInt64 {
         readingEpoch &+= 1
         isReadingStartupInFlight = false
+        activeReadCaptureTask?.cancel()
+        activeReadCaptureTask = nil
         speakingMonitorTask?.cancel()
         speakingMonitorTask = nil
         state.isSpeaking = false
@@ -3027,7 +3030,15 @@ public final class SkydiveOrchestrator {
         }
 
         let captureStartNs = DispatchTime.now().uptimeNanoseconds
-        let captured = await selectedTextCapture.captureSelectedText()
+        let captureProvider = self.selectedTextCapture
+        let captureTask = Task {
+            await captureProvider.captureSelectedText()
+        }
+        activeReadCaptureTask = captureTask
+        let captured = await captureTask.value
+        if readingEpoch == myEpoch {
+            activeReadCaptureTask = nil
+        }
         let captureMs = Double(DispatchTime.now().uptimeNanoseconds - captureStartNs) / 1_000_000.0
         guard readingEpoch == myEpoch else {
             return .empty()

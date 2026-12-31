@@ -168,13 +168,21 @@ public struct SkydiveHotkeyConfiguration: Codable, Sendable, Equatable {
         optionSide: HotkeyModifierSide?,
         excluding action: SkydiveHotkeyTrigger
     ) -> SkydiveHotkeyTrigger? {
-        let normalizedSide = Self.normalizedOptionSide(for: chord.modifiers, rawSide: optionSide)
+        let normalizedModifiers = HotkeyKeyCodeCatalog.normalizedModifiers(
+            for: chord.keyCode,
+            rawModifiers: chord.modifiers
+        )
+        let normalizedSide = Self.normalizedOptionSide(for: normalizedModifiers, rawSide: optionSide)
         for other in SkydiveHotkeyTrigger.configurableActions where other != action {
             let otherChord = self.chord(for: other)
+            let otherModifiers = HotkeyKeyCodeCatalog.normalizedModifiers(
+                for: otherChord.keyCode,
+                rawModifiers: otherChord.modifiers
+            )
             guard otherChord.keyCode == chord.keyCode,
-                  otherChord.modifiers == chord.modifiers
+                  otherModifiers == normalizedModifiers
             else { continue }
-            let otherSide = Self.normalizedOptionSide(for: otherChord.modifiers, rawSide: self.optionSide(for: other))
+            let otherSide = Self.normalizedOptionSide(for: otherModifiers, rawSide: self.optionSide(for: other))
             if otherSide == nil || normalizedSide == nil || otherSide == normalizedSide {
                 return other
             }
@@ -188,13 +196,17 @@ public struct SkydiveHotkeyConfiguration: Codable, Sendable, Equatable {
         optionSide: HotkeyModifierSide? = nil,
         for action: SkydiveHotkeyTrigger
     ) {
-        let normalizedSide = Self.normalizedOptionSide(for: chord.modifiers, rawSide: optionSide)
+        let normalizedModifiers = HotkeyKeyCodeCatalog.normalizedModifiers(
+            for: chord.keyCode,
+            rawModifiers: chord.modifiers
+        )
+        let normalizedSide = Self.normalizedOptionSide(for: normalizedModifiers, rawSide: optionSide)
         let normalizedChord = HotkeyChord(
             keyCode: chord.keyCode,
-            modifiers: chord.modifiers,
+            modifiers: normalizedModifiers,
             displayName: HotkeyKeyCodeCatalog.formatChord(
                 keyCode: chord.keyCode,
-                modifiers: chord.modifiers,
+                modifiers: normalizedModifiers,
                 optionSide: normalizedSide
             )
         )
@@ -235,12 +247,16 @@ public struct SkydiveHotkeyConfiguration: Codable, Sendable, Equatable {
         optionSide: HotkeyModifierSide? = nil,
         at timestamp: Date = Date()
     ) {
+        let normalizedModifiers = HotkeyKeyCodeCatalog.normalizedModifiers(
+            for: chord.keyCode,
+            rawModifiers: chord.modifiers
+        )
         let normalizedChord = HotkeyChord(
             keyCode: chord.keyCode,
-            modifiers: chord.modifiers,
+            modifiers: normalizedModifiers,
             displayName: HotkeyKeyCodeCatalog.formatChord(
                 keyCode: chord.keyCode,
-                modifiers: chord.modifiers,
+                modifiers: normalizedModifiers,
                 optionSide: optionSide
             )
         )
@@ -248,7 +264,7 @@ public struct SkydiveHotkeyConfiguration: Codable, Sendable, Equatable {
             device: device,
             deviceName: deviceName,
             chord: normalizedChord,
-            requiredOptionSide: chord.modifiers.contains(.option) ? optionSide : nil,
+            requiredOptionSide: normalizedModifiers.contains(.option) ? optionSide : nil,
             updatedAt: timestamp
         )
         if let idx = keyboardOverrides.firstIndex(where: { $0.device == device }) {

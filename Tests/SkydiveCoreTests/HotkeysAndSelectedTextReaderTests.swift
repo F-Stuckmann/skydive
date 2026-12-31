@@ -592,6 +592,409 @@ final class HotkeysAndSelectedTextReaderTests: XCTestCase {
         let after = await backend.isSpeaking
         XCTAssertFalse(after)
     }
+
+    // MARK: - Function/Navigation Key Modifier Normalization
+
+    func testFunctionAndNavigationKeysStripSyntheticFnWhileRegularKeysPreserveIt() {
+        let f8KeyCode: UInt16 = 100
+        // Standalone F8 matches even when macOS attaches synthetic .fn flag
+        var cfg = SkydiveHotkeyConfiguration.default
+        cfg.setChord(
+            HotkeyChord(keyCode: f8KeyCode, modifiers: [.fn], displayName: "Fn + F8"),
+            optionSide: nil,
+            for: .readSelectedText
+        )
+        XCTAssertEqual(cfg.readSelectedTextChord.modifiers, [])
+        XCTAssertEqual(cfg.readSelectedTextChord.displayName, "F8")
+
+        // Option + F8 with synthetic .fn strips .fn while preserving .option and side
+        cfg.setChord(
+            HotkeyChord(keyCode: f8KeyCode, modifiers: [.fn, .option], displayName: "Fn + Option + F8"),
+            optionSide: .left,
+            for: .flagLastInteraction
+        )
+        XCTAssertEqual(cfg.flagLastInteractionChord.modifiers, [.option])
+        XCTAssertEqual(cfg.flagLastInteractionOptionSide, .left)
+        XCTAssertEqual(cfg.flagLastInteractionChord.displayName, "Left Option + F8")
+
+        // Per-keyboard override also strips synthetic .fn on function keys
+        cfg.setOverride(
+            for: .razerOrnataChroma,
+            deviceName: "Razer Ornata Chroma",
+            chord: HotkeyChord(keyCode: f8KeyCode, modifiers: [.fn], displayName: "Fn + F8")
+        )
+        let razerOverride = cfg.override(for: .razerOrnataChroma)
+        XCTAssertEqual(razerOverride?.chord.modifiers, [])
+        XCTAssertEqual(razerOverride?.chord.displayName, "F8")
+
+        // Conflict detection compares normalized modifiers
+        XCTAssertEqual(
+            cfg.conflictingAction(
+                for: HotkeyChord(keyCode: f8KeyCode, modifiers: [.fn], displayName: "Fn + F8"),
+                optionSide: nil,
+                excluding: .toggleInteractionMode
+            ),
+            .readSelectedText
+        )
+        XCTAssertEqual(
+            cfg.conflictingAction(
+                for: HotkeyChord(keyCode: f8KeyCode, modifiers: [.option], displayName: "Option + F8"),
+                optionSide: .left,
+                excluding: .toggleInteractionMode
+            ),
+            .flagLastInteraction
+        )
+
+        var matcher = GlobalHotkeyEventMatcher(bindings: cfg.buildBindings())
+        // F8 event with synthetic .fn matches standalone F8 binding
+        let f8Hit = matcher.handleKeyEvent(keyCode: f8KeyCode, kind: .keyDown, modifiers: [.fn])
+        XCTAssertEqual(f8Hit.triggeredAction, .readSelectedText)
+        _ = matcher.handleKeyEvent(keyCode: f8KeyCode, kind: .keyUp, modifiers: [])
+
+        // Option + F8 matches with and without synthetic .fn
+        XCTAssertEqual(
+            matcher.handleKeyEvent(keyCode: f8KeyCode, kind: .keyDown, modifiers: [.option, .fn], optionSide: .left).triggeredAction,
+            .flagLastInteraction
+        )
+        _ = matcher.handleKeyEvent(keyCode: f8KeyCode, kind: .keyUp, modifiers: [])
+        XCTAssertEqual(
+            matcher.handleKeyEvent(keyCode: f8KeyCode, kind: .keyDown, modifiers: [.option], optionSide: .left).triggeredAction,
+            .flagLastInteraction
+        )
+        _ = matcher.handleKeyEvent(keyCode: f8KeyCode, kind: .keyUp, modifiers: [])
+
+        // Legacy persisted Fn + F8 binding matches plain F8 event (and vice versa)
+        var legacyMatcher = GlobalHotkeyEventMatcher(bindings: [
+            GlobalHotkeyEventMatcher.Binding(
+                chord: HotkeyChord(keyCode: f8KeyCode, modifiers: [.fn], displayName: "Fn + F8"),
+                action: .readSelectedText
+            ),
+        ])
+        XCTAssertEqual(
+            legacyMatcher.handleKeyEvent(keyCode: f8KeyCode, kind: .keyDown, modifiers: []).triggeredAction,
+            .readSelectedText
+        )
+
+        // Navigation keys strip synthetic .fn
+        for navCode: UInt16 in [115, 116, 117, 119, 121, 123, 124, 125, 126] {
+            XCTAssertEqual(
+                HotkeyKeyCodeCatalog.normalizedModifiers(for: navCode, rawModifiers: [.fn, .shift]),
+                [.shift],
+                "Expected synthetic .fn to be stripped for keyCode \(navCode)"
+            )
+        }
+
+        // Ordinary keys (Space, R) preserve .fn strictly
+        XCTAssertEqual(
+            HotkeyKeyCodeCatalog.normalizedModifiers(for: HotkeyChord.spacebarKeyCode, rawModifiers: [.fn]),
+            [.fn]
+        )
+        XCTAssertEqual(
+            HotkeyKeyCodeCatalog.normalizedModifiers(for: HotkeyChord.keyRCode, rawModifiers: [.fn, .option]),
+            [.fn, .option]
+        )
+        var fnSpaceMatcher = GlobalHotkeyEventMatcher(bindings: [
+            GlobalHotkeyEventMatcher.Binding(chord: .fnSpace, action: .primaryVoiceToggle),
+        ])
+        XCTAssertEqual(
+            fnSpaceMatcher.handleKeyEvent(keyCode: HotkeyChord.spacebarKeyCode, kind: .keyDown, modifiers: []),
+            .passThrough
+        )
+        XCTAssertEqual(
+            fnSpaceMatcher.handleKeyEvent(keyCode: HotkeyChord.spacebarKeyCode, kind: .keyDown, modifiers: [.fn]).triggeredAction,
+            .primaryVoiceToggle
+        )
+    }
+
+    // MARK: - SelectedTextReader Tier 4A (AXMenuBar Copy) & Tier 4B (Modifier-Release Wait + Cmd+C)
+
+    func testSelectedTextReaderMenuCopyAndModifierReleaseFallbacks() async throws {
+        // Codable & raw value round-trip for accessibilityMenuCopyFallback
+        XCTAssertEqual(SelectedTextCaptureSource.accessibilityMenuCopyFallback.rawValue, "ax_menu_copy_fallback")
+        let encodedSource = try JSONEncoder().encode(SelectedTextCaptureSource.accessibilityMenuCopyFallback)
+        let decodedSource = try JSONDecoder().decode(SelectedTextCaptureSource.self, from: encodedSource)
+        XCTAssertEqual(decodedSource, .accessibilityMenuCopyFallback)
+
+        let original = [
+            PasteboardItemSnapshot(payloads: [
+                "public.utf8-plain-text": Data("Original clipboard".utf8),
+                "public.html": Data("<i>Original</i>".utf8),
+            ]),
+        ]
+
+        // 1. Tier 4A succeeds -> returns .accessibilityMenuCopyFallback, restores clipboard,
+        //    and does NOT call waitForModifiersRelease or copyKeystroke
+        let pbMenu = MockReaderPasteboard(items: original, initialCount: 1)
+        let logMenu = EventOrderLog()
+        let menuReader = AppleNativeSelectedTextCaptureProvider(
+            axReader: { ("", .none, "Safari") },
+            pasteboard: pbMenu,
+            axMenuCopyAction: {
+                await logMenu.append("axMenuCopy")
+                await pbMenu.simulateAppCopy("Tweet text via Edit->Copy")
+                return true
+            },
+            waitForModifiersRelease: {
+                await logMenu.append("waitModifiers")
+            },
+            copyKeystroke: {
+                await logMenu.append("cmdC")
+            },
+            pollIntervalNanoseconds: 1_000_000,
+            maxPollAttempts: 4
+        )
+        let rMenu = await menuReader.captureSelectedText()
+        XCTAssertEqual(rMenu.text, "Tweet text via Edit->Copy")
+        XCTAssertEqual(rMenu.source, .accessibilityMenuCopyFallback)
+        XCTAssertTrue(rMenu.restoredPasteboard)
+        let menuEvents = await logMenu.events
+        XCTAssertEqual(menuEvents, ["axMenuCopy"])
+        let pbMenuAfter = await pbMenu.currentItems
+        XCTAssertEqual(pbMenuAfter, original)
+
+        // 2. Tier 4A returns false -> calls waitForModifiersRelease BEFORE copyKeystroke
+        let pbWait = MockReaderPasteboard(items: original, initialCount: 2)
+        let logWait = EventOrderLog()
+        let waitReader = AppleNativeSelectedTextCaptureProvider(
+            axReader: { ("", .none, "Safari") },
+            pasteboard: pbWait,
+            axMenuCopyAction: {
+                await logWait.append("axMenuCopy")
+                return false
+            },
+            waitForModifiersRelease: {
+                await logWait.append("waitModifiers")
+            },
+            copyKeystroke: {
+                await logWait.append("cmdC")
+                await pbWait.simulateAppCopy("Copied after modifier release")
+            },
+            pollIntervalNanoseconds: 1_000_000,
+            maxPollAttempts: 4
+        )
+        let rWait = await waitReader.captureSelectedText()
+        XCTAssertEqual(rWait.text, "Copied after modifier release")
+        XCTAssertEqual(rWait.source, .pasteboardCopyFallback)
+        XCTAssertTrue(rWait.restoredPasteboard)
+        let waitEvents = await logWait.events
+        XCTAssertEqual(waitEvents, ["axMenuCopy", "waitModifiers", "cmdC"])
+        let pbWaitAfter = await pbWait.currentItems
+        XCTAssertEqual(pbWaitAfter, original)
+
+        // 3. Tier 4A returns true but changeCount never moves -> falls through cleanly to Tier 4B
+        let pbFallthrough = MockReaderPasteboard(items: original, initialCount: 3)
+        let logFallthrough = EventOrderLog()
+        let fallthroughReader = AppleNativeSelectedTextCaptureProvider(
+            axReader: { ("", .none, "Safari") },
+            pasteboard: pbFallthrough,
+            axMenuCopyAction: {
+                await logFallthrough.append("axMenuCopy")
+                return true
+            },
+            waitForModifiersRelease: {
+                await logFallthrough.append("waitModifiers")
+            },
+            copyKeystroke: {
+                await logFallthrough.append("cmdC")
+                await pbFallthrough.simulateAppCopy("Tier 4B rescued selection")
+            },
+            pollIntervalNanoseconds: 1_000_000,
+            maxPollAttempts: 2
+        )
+        let rFallthrough = await fallthroughReader.captureSelectedText()
+        XCTAssertEqual(rFallthrough.text, "Tier 4B rescued selection")
+        XCTAssertEqual(rFallthrough.source, .pasteboardCopyFallback)
+        XCTAssertTrue(rFallthrough.restoredPasteboard)
+        let fallthroughEvents = await logFallthrough.events
+        XCTAssertEqual(fallthroughEvents, ["axMenuCopy", "waitModifiers", "cmdC"])
+
+        // 4. Tier 4A copies whitespace-only text -> restores clipboard and returns .empty without Tier 4B
+        let pbMenuWS = MockReaderPasteboard(items: original, initialCount: 4)
+        let logMenuWS = EventOrderLog()
+        let menuWSReader = AppleNativeSelectedTextCaptureProvider(
+            axReader: { ("", .none, "Safari") },
+            pasteboard: pbMenuWS,
+            axMenuCopyAction: {
+                await logMenuWS.append("axMenuCopy")
+                await pbMenuWS.simulateAppCopy("   \n\t  ")
+                return true
+            },
+            waitForModifiersRelease: {
+                await logMenuWS.append("waitModifiers")
+            },
+            copyKeystroke: {
+                await logMenuWS.append("cmdC")
+            },
+            pollIntervalNanoseconds: 1_000_000,
+            maxPollAttempts: 2
+        )
+        let rMenuWS = await menuWSReader.captureSelectedText()
+        XCTAssertTrue(rMenuWS.isEmpty)
+        XCTAssertEqual(rMenuWS.source, .none)
+        XCTAssertTrue(rMenuWS.restoredPasteboard)
+        let menuWSEvents = await logMenuWS.events
+        XCTAssertEqual(menuWSEvents, ["axMenuCopy"])
+        let pbMenuWSAfter = await pbMenuWS.currentItems
+        XCTAssertEqual(pbMenuWSAfter, original)
+
+        // 5. Cancellation during waitForModifiersRelease -> returns .empty without copyKeystroke or restore
+        let pbCancel = MockReaderPasteboard(items: original, initialCount: 5)
+        let logCancel = EventOrderLog()
+        let waitGate = CancellationWaitGate()
+        let cancelReader = AppleNativeSelectedTextCaptureProvider(
+            axReader: { ("", .none, "Safari") },
+            pasteboard: pbCancel,
+            axMenuCopyAction: {
+                await logCancel.append("axMenuCopy")
+                return false
+            },
+            waitForModifiersRelease: {
+                await logCancel.append("waitModifiers")
+                await waitGate.waitUntilCancelled()
+            },
+            copyKeystroke: {
+                await logCancel.append("cmdC")
+            },
+            pollIntervalNanoseconds: 1_000_000,
+            maxPollAttempts: 2
+        )
+        let cancelTask = Task { await cancelReader.captureSelectedText() }
+        await waitGate.waitUntilStarted()
+        cancelTask.cancel()
+        let rCancel = await cancelTask.value
+        XCTAssertTrue(rCancel.isEmpty)
+        XCTAssertEqual(rCancel.source, .none)
+        XCTAssertFalse(rCancel.restoredPasteboard)
+        let cancelEvents = await logCancel.events
+        XCTAssertEqual(cancelEvents, ["axMenuCopy", "waitModifiers"])
+        let cancelRestores = await pbCancel.restoreCalls
+        XCTAssertEqual(cancelRestores, 0)
+
+        // 6. allowPasteboardFallback: false -> invokes none of axMenuCopy, waitForModifiersRelease, copyKeystroke
+        let logDisabled = EventOrderLog()
+        let disabledReader = AppleNativeSelectedTextCaptureProvider(
+            axReader: { ("", .none, "Safari") },
+            pasteboard: pbCancel,
+            axMenuCopyAction: {
+                await logDisabled.append("axMenuCopy")
+                return true
+            },
+            waitForModifiersRelease: {
+                await logDisabled.append("waitModifiers")
+            },
+            copyKeystroke: {
+                await logDisabled.append("cmdC")
+            },
+            allowPasteboardFallback: false
+        )
+        let rDisabled = await disabledReader.captureSelectedText()
+        XCTAssertTrue(rDisabled.isEmpty)
+        let disabledEvents = await logDisabled.events
+        XCTAssertTrue(disabledEvents.isEmpty)
+    }
+
+    @MainActor
+    func testSecondReadHotkeyCancelsInFlightCaptureTaskWithoutSpeakingOrCopy() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("skydive-reader-cancel-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let mockTTS = MockToggleSpeechOutput()
+        let pb = MockReaderPasteboard(
+            items: [PasteboardItemSnapshot(payloads: ["public.utf8-plain-text": Data("keep".utf8)])],
+            initialCount: 42
+        )
+        let waitGate = CancellationWaitGate()
+        let log = EventOrderLog()
+        let provider = AppleNativeSelectedTextCaptureProvider(
+            axReader: { ("", .none, "Safari") },
+            pasteboard: pb,
+            axMenuCopyAction: { false },
+            waitForModifiersRelease: {
+                await log.append("waitModifiers")
+                await waitGate.waitUntilCancelled()
+            },
+            copyKeystroke: {
+                await log.append("cmdC")
+                await pb.simulateAppCopy("Should never run")
+            },
+            pollIntervalNanoseconds: 1_000_000,
+            maxPollAttempts: 2
+        )
+        let orchestrator = SkydiveOrchestrator(
+            backend: ReaderDummyBackend(),
+            speechInput: ReaderDummySpeechInput(),
+            speechOutput: mockTTS,
+            selectedTextCapture: provider,
+            screenCapture: nil,
+            flightRecorder: InteractionFlightRecorder(rootDirectory: tmp),
+            benchmarksDirectory: tmp
+        )
+
+        let firstPress = Task { @MainActor in
+            await orchestrator.handleReadSelectedTextHotkey()
+        }
+        await waitGate.waitUntilStarted()
+        XCTAssertTrue(orchestrator.isReadingActiveOrStarting)
+
+        // Second press cancels the in-flight capture task immediately
+        _ = await orchestrator.handleReadSelectedTextHotkey()
+        let sawCancellation = await waitGate.observedCancellation
+        XCTAssertTrue(sawCancellation, "Second read hotkey must cancel activeReadCaptureTask")
+
+        let firstResult = await firstPress.value
+        XCTAssertTrue(firstResult.isEmpty)
+        let events = await log.events
+        XCTAssertEqual(events, ["waitModifiers"], "Cancelled capture must never invoke copyKeystroke")
+        let spoken = await mockTTS.spokenTexts
+        XCTAssertTrue(spoken.isEmpty)
+        XCTAssertFalse(orchestrator.state.isSpeaking)
+        XCTAssertEqual(orchestrator.state.lastOverlayMessage, "Reading stopped")
+    }
+}
+
+private actor EventOrderLog {
+    private(set) var events: [String] = []
+    func append(_ name: String) { events.append(name) }
+}
+
+private actor CancellationWaitGate {
+    private var started = false
+    private(set) var observedCancellation = false
+    private var startWaiters: [CheckedContinuation<Void, Never>] = []
+    private var cancelContinuation: CheckedContinuation<Void, Never>?
+
+    func waitUntilStarted() async {
+        if started { return }
+        await withCheckedContinuation { cont in
+            startWaiters.append(cont)
+        }
+    }
+
+    func waitUntilCancelled() async {
+        started = true
+        let waiters = startWaiters
+        startWaiters.removeAll()
+        for w in waiters { w.resume() }
+
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                if Task.isCancelled {
+                    observedCancellation = true
+                    cont.resume()
+                    return
+                }
+                cancelContinuation = cont
+            }
+        } onCancel: {
+            Task { await self.markCancelled() }
+        }
+    }
+
+    private func markCancelled() {
+        observedCancellation = true
+        cancelContinuation?.resume()
+        cancelContinuation = nil
+    }
 }
 
 private actor CopyCallCounter {

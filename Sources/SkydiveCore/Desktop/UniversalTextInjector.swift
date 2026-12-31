@@ -445,15 +445,53 @@ public struct CGEventKeystrokeSynthesizer: KeystrokeSynthesizer, Sendable {
     }
 
     public func postCommandC() async throws {
-        try await MainActor.run {
-            try Self.postKey(virtualKey: CGKeyCode(kVK_ANSI_C), flags: .maskCommand)
-        }
+        try await Self.postAsyncKey(
+            virtualKey: CGKeyCode(kVK_ANSI_C),
+            flags: .maskCommand,
+            tap: .cgSessionEventTap,
+            holdNanoseconds: 8_000_000
+        )
     }
 
     public func postReturnKey() async throws {
         try await MainActor.run {
             try Self.postKey(virtualKey: CGKeyCode(kVK_Return), flags: [])
         }
+    }
+
+    @MainActor
+    private static func postAsyncKey(
+        virtualKey: CGKeyCode,
+        flags: CGEventFlags,
+        tap: CGEventTapLocation,
+        holdNanoseconds: UInt64
+    ) async throws {
+        guard AXIsProcessTrusted() else {
+            throw KeystrokeSynthesisError.accessibilityPermissionRequired
+        }
+        guard let source = CGEventSource(stateID: .privateState)
+            ?? CGEventSource(stateID: .combinedSessionState)
+        else {
+            throw KeystrokeSynthesisError.eventSourceCreationFailed
+        }
+        source.localEventsSuppressionInterval = 0.0
+        guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: virtualKey, keyDown: true),
+              let keyUp = CGEvent(keyboardEventSource: source, virtualKey: virtualKey, keyDown: false)
+        else {
+            throw KeystrokeSynthesisError.eventCreationFailed
+        }
+        keyDown.flags = flags
+        keyUp.flags = flags
+        keyDown.post(tap: tap)
+
+        do {
+            try await Task.sleep(nanoseconds: holdNanoseconds)
+        } catch {
+            keyUp.post(tap: tap)
+            throw error
+        }
+
+        keyUp.post(tap: tap)
     }
 
     @MainActor

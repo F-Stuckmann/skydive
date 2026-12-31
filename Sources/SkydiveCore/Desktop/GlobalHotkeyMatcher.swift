@@ -145,6 +145,18 @@ public enum HotkeyKeyCodeCatalog {
         105, 107, 113, 106, 64, 79, 80, 90,                     // F13..F20
     ]
 
+    /// Keys on which macOS automatically sets `CGEventFlags.maskSecondaryFn` even when the user
+    /// did not press the physical Fn/Globe key (`F1`–`F20`, arrows, Home/End, Page Up/Down, Forward Delete).
+    public static let implicitSecondaryFnKeyCodes: Set<UInt16> = standaloneFunctionKeyCodes.union([
+        115, 116, 117, 119, 121, 123, 124, 125, 126,
+    ])
+
+    /// Strips the synthetic `.fn` flag macOS attaches to function and navigation keys while
+    /// preserving `.fn` on ordinary keys (such as `Fn + Space` or `Fn + R`).
+    public static func normalizedModifiers(for keyCode: UInt16, rawModifiers: HotkeyModifiers) -> HotkeyModifiers {
+        implicitSecondaryFnKeyCodes.contains(keyCode) ? rawModifiers.subtracting(.fn) : rawModifiers
+    }
+
     /// Modifier-only virtual key codes that cannot be used as the trigger key of a chord.
     public static let modifierOnlyKeyCodes: Set<UInt16> = [
         54, 55, // Right/Left Command
@@ -555,7 +567,15 @@ public struct GlobalHotkeyEventMatcher: Sendable {
             sourceDevice: KeyboardDeviceIdentifier?,
             optionSide: HotkeyModifierSide?
         ) -> Bool {
-            guard chord.keyCode == keyCode, chord.modifiers == modifiers else {
+            let normalizedBindingModifiers = HotkeyKeyCodeCatalog.normalizedModifiers(
+                for: chord.keyCode,
+                rawModifiers: chord.modifiers
+            )
+            let normalizedEventModifiers = HotkeyKeyCodeCatalog.normalizedModifiers(
+                for: keyCode,
+                rawModifiers: modifiers
+            )
+            guard chord.keyCode == keyCode, normalizedBindingModifiers == normalizedEventModifiers else {
                 return false
             }
             if let requiredDevice, sourceDevice != requiredDevice {

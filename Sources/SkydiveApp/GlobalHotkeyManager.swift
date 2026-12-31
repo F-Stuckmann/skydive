@@ -397,7 +397,7 @@ public final class GlobalHotkeyManager {
 
         let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
         let isAutorepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
-        let modifiers = Self.convertModifiers(event.flags)
+        let modifiers = Self.convertModifiers(event.flags, keyCode: keyCode)
         let optionSide = Self.extractOptionSide(event.flags)
         let sourceDevice = recentKeyboardTracker.currentDevice(at: ProcessInfo.processInfo.systemUptime)
 
@@ -501,14 +501,14 @@ public final class GlobalHotkeyManager {
         return nil
     }
 
-    private static func convertModifiers(_ flags: CGEventFlags) -> HotkeyModifiers {
+    private static func convertModifiers(_ flags: CGEventFlags, keyCode: UInt16) -> HotkeyModifiers {
         var result: HotkeyModifiers = []
         if flags.contains(.maskSecondaryFn) { result.insert(.fn) }
         if flags.contains(.maskCommand) { result.insert(.command) }
         if flags.contains(.maskAlternate) { result.insert(.option) }
         if flags.contains(.maskControl) { result.insert(.control) }
         if flags.contains(.maskShift) { result.insert(.shift) }
-        return result
+        return HotkeyKeyCodeCatalog.normalizedModifiers(for: keyCode, rawModifiers: result)
     }
 
     private static func extractOptionSide(_ flags: CGEventFlags) -> HotkeyModifierSide? {
