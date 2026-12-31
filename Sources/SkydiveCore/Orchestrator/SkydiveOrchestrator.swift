@@ -395,6 +395,10 @@ public final class SkydiveOrchestrator {
     private var autoReadProbeGeneration: UInt64 = 0
     private var lastAutoReadSignature: (appName: String, text: String)?
     private var lastAutoReadAt: Date = .distantPast
+    private var activeReadingSelectionSignature: (appName: String, text: String)?
+    private var droppedAbortedSelectionSignature: (appName: String, text: String)?
+    private var activeSpeechOwnerEpoch: UInt64?
+    private var pendingStopSpeechOutputEpoch: UInt64?
     private var readingEpoch: UInt64 = 0
     private var isReadingStartupInFlight: Bool = false
     private var focusDebounceTask: Task<Void, Never>?
@@ -1521,10 +1525,13 @@ public final class SkydiveOrchestrator {
             await speechInput.discardBufferedVoice()
 
         case .stopSpeakingImmediately:
-            invalidateReadingSessionSynchronously()
+            let stopEpoch = invalidateReadingSessionSynchronously()
+            pendingStopSpeechOutputEpoch = nil
             await speechOutput.stopImmediately()
-            state.isSpeaking = false
-            state.lastOverlayMessage = "Reading interrupted"
+            if readingEpoch == stopEpoch {
+                state.isSpeaking = false
+                state.lastOverlayMessage = "Reading interrupted"
+            }
 
         case .runNNPipeline(let rawTranscript):
             _ = await runNNInference(rawTranscript: rawTranscript, attachActiveWindowScreenshot: false)
@@ -2777,7 +2784,25 @@ public final class SkydiveOrchestrator {
         userQuestion: String? = nil,
         speakAudio: Bool = true
     ) async -> ReadingSynthesisOutput {
+        let myEpoch: UInt64?
+        if speakAudio {
+            readingEpoch &+= 1
+            let epoch = readingEpoch
+            myEpoch = epoch
+            isReadingStartupInFlight = true
+        } else {
+            myEpoch = nil
+        }
+        defer {
+            if let myEpoch, readingEpoch == myEpoch {
+                isReadingStartupInFlight = false
+            }
+        }
+
         let workspace = await refreshWorkspaceSnapshot(userQuery: userQuestion)
+        if let myEpoch, readingEpoch != myEpoch {
+            return ReadingSynthesisOutput(spokenText: "", headline: "Reading stopped", hasUrgentQuestionOrError: false)
+        }
         let synthesis = await reader.synthesize(
             sourceKind: source,
             style: style,
@@ -2786,9 +2811,17 @@ public final class SkydiveOrchestrator {
             targetWindowID: windowID,
             userQuestion: userQuestion
         )
+        if let myEpoch, readingEpoch != myEpoch {
+            return synthesis
+        }
         state.lastOverlayMessage = synthesis.headline
         if speakAudio {
-            await startSpeakingText(synthesis.spokenText, headline: synthesis.headline)
+            await startSpeakingText(
+                synthesis.spokenText,
+                headline: synthesis.headline,
+                expectedEpoch: myEpoch,
+                selectionSignature: nil
+            )
         }
         return synthesis
     }
@@ -2813,8 +2846,22 @@ public final class SkydiveOrchestrator {
         selectionObserver?.stopObserving()
     }
 
+    private func selectionSignatureMatches(
+        _ lhs: (appName: String, text: String),
+        appName: String,
+        text: String
+    ) -> Bool {
+        lhs.text == text && (lhs.appName == appName || lhs.appName.isEmpty || appName.isEmpty)
+    }
+
     @discardableResult
     private func invalidateReadingSessionSynchronously() -> UInt64 {
+        let wasReadingActive = state.isSpeaking || isSpeakingPhase || isReadingStartupInFlight
+        if wasReadingActive, let activeSelection = activeReadingSelectionSignature {
+            droppedAbortedSelectionSignature = activeSelection
+        }
+        activeReadingSelectionSignature = nil
+        activeSpeechOwnerEpoch = nil
         readingEpoch &+= 1
         isReadingStartupInFlight = false
         stopSelectionMonitoring()
@@ -2823,6 +2870,9 @@ public final class SkydiveOrchestrator {
         speakingMonitorTask?.cancel()
         speakingMonitorTask = nil
         state.isSpeaking = false
+        if let syncStoppable = speechOutput as? any MainActorSynchronouslyStoppableSpeechOutput {
+            syncStoppable.stopSynchronouslyForImmediateAbort()
+        }
         return readingEpoch
     }
 
@@ -2836,6 +2886,7 @@ public final class SkydiveOrchestrator {
         let previousPhase = fsmContext.phase
         let wasSpeakingPhase = isSpeakingPhase
         let stopEpoch = invalidateReadingSessionSynchronously()
+        pendingStopSpeechOutputEpoch = stopEpoch
         var record: FSMTransitionRecord?
         if wasSpeakingPhase {
             let (nextContext, _) = SkydiveControlFSM.reduce(state: fsmContext, event: .ttsFinished)
@@ -2854,7 +2905,12 @@ public final class SkydiveOrchestrator {
 
     /// Completes the async portion of a synchronous Reader-Mode stop.
     public func finishImmediateStopReading(token: ImmediateStopReadingToken) async {
-        await speechOutput.stopImmediately()
+        if pendingStopSpeechOutputEpoch == token.stopEpoch {
+            pendingStopSpeechOutputEpoch = nil
+            if activeSpeechOwnerEpoch == nil {
+                await speechOutput.stopImmediately()
+            }
+        }
         if let record = token.transitionRecord {
             await flightRecorder.recordFSMTransition(record)
         }
@@ -2872,6 +2928,7 @@ public final class SkydiveOrchestrator {
             return
         }
         let stopEpoch = invalidateReadingSessionSynchronously()
+        pendingStopSpeechOutputEpoch = nil
         await speechOutput.stopImmediately()
         if readingEpoch == stopEpoch {
             state.isSpeaking = false
@@ -2950,7 +3007,12 @@ public final class SkydiveOrchestrator {
         await startSpeakingText(sample, headline: "Voice Preview (\(voice))", expectedEpoch: myEpoch)
     }
 
-    private func startSpeakingText(_ text: String, headline: String, expectedEpoch: UInt64? = nil) async {
+    private func startSpeakingText(
+        _ text: String,
+        headline: String,
+        expectedEpoch: UInt64? = nil,
+        selectionSignature: (appName: String, text: String)? = nil
+    ) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
@@ -2973,18 +3035,23 @@ public final class SkydiveOrchestrator {
         speakingMonitorTask?.cancel()
         speakingMonitorTask = nil
 
+        droppedAbortedSelectionSignature = nil
+        activeReadingSelectionSignature = selectionSignature
+        activeSpeechOwnerEpoch = myEpoch
         state.lastOverlayMessage = headline
         state.isSpeaking = true
         await speechOutput.speak(trimmed, rate: nil)
         guard readingEpoch == myEpoch else {
-            if !isReadingActiveOrStarting {
+            if activeSpeechOwnerEpoch == nil || activeSpeechOwnerEpoch == myEpoch {
+                activeSpeechOwnerEpoch = nil
                 await speechOutput.stopImmediately()
             }
             return
         }
         let stillSpeaking = await speechOutput.isSpeaking
         guard readingEpoch == myEpoch else {
-            if !isReadingActiveOrStarting {
+            if activeSpeechOwnerEpoch == nil || activeSpeechOwnerEpoch == myEpoch {
+                activeSpeechOwnerEpoch = nil
                 await speechOutput.stopImmediately()
             }
             return
@@ -2992,7 +3059,8 @@ public final class SkydiveOrchestrator {
         if stillSpeaking {
             _ = await dispatch(.readingStarted(headline: headline))
             guard readingEpoch == myEpoch else {
-                if !isReadingActiveOrStarting {
+                if activeSpeechOwnerEpoch == nil || activeSpeechOwnerEpoch == myEpoch {
+                    activeSpeechOwnerEpoch = nil
                     await speechOutput.stopImmediately()
                 }
                 return
@@ -3006,6 +3074,10 @@ public final class SkydiveOrchestrator {
                     guard !Task.isCancelled, self.readingEpoch == myEpoch else { return }
                     if !active {
                         self.speakingMonitorTask = nil
+                        if self.activeSpeechOwnerEpoch == myEpoch {
+                            self.activeSpeechOwnerEpoch = nil
+                        }
+                        self.activeReadingSelectionSignature = nil
                         self.state.isSpeaking = false
                         if self.isSpeakingPhase {
                             _ = await self.dispatch(.ttsFinished)
@@ -3018,6 +3090,10 @@ public final class SkydiveOrchestrator {
                 }
             }
         } else {
+            if activeSpeechOwnerEpoch == myEpoch {
+                activeSpeechOwnerEpoch = nil
+            }
+            activeReadingSelectionSignature = nil
             state.isSpeaking = false
             if isSpeakingPhase {
                 _ = await dispatch(.ttsFinished)
@@ -3110,7 +3186,12 @@ public final class SkydiveOrchestrator {
                     captureMs
                 )
             )
-            await self.startSpeakingText(trimmed, headline: headline, expectedEpoch: myEpoch)
+            await self.startSpeakingText(
+                trimmed,
+                headline: headline,
+                expectedEpoch: myEpoch,
+                selectionSignature: (captured.appName, trimmed)
+            )
         }
     }
 
@@ -3130,6 +3211,14 @@ public final class SkydiveOrchestrator {
         defer {
             if readingEpoch == myEpoch {
                 isReadingStartupInFlight = false
+            }
+        }
+
+        if pendingStopSpeechOutputEpoch != nil {
+            pendingStopSpeechOutputEpoch = nil
+            await speechOutput.stopImmediately()
+            guard readingEpoch == myEpoch else {
+                return .empty()
             }
         }
 
@@ -3162,6 +3251,7 @@ public final class SkydiveOrchestrator {
         }
         let trimmed = captured.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
+            droppedAbortedSelectionSignature = nil
             state.lastOverlayMessage = "Reading mode active — highlight text to read"
             SkydiveRuntimeLogger.shared.info(
                 "reader",
@@ -3173,6 +3263,28 @@ public final class SkydiveOrchestrator {
             return captured
         }
 
+        if let dropped = droppedAbortedSelectionSignature,
+           selectionSignatureMatches(dropped, appName: captured.appName, text: trimmed)
+        {
+            droppedAbortedSelectionSignature = nil
+            lastAutoReadSignature = (captured.appName, trimmed)
+            lastAutoReadAt = nowProvider()
+            state.lastOverlayMessage = "Reading mode active — highlight text to read"
+            SkydiveRuntimeLogger.shared.info(
+                "reader",
+                String(
+                    format: "read_selected_text dropped_aborted_selection app=\"%@\" source=%@ chars=%d restoredClipboard=%@ captureMs=%.1f",
+                    captured.appName,
+                    captured.source.rawValue,
+                    trimmed.count,
+                    captured.restoredPasteboard ? "true" : "false",
+                    captureMs
+                )
+            )
+            return .empty(appName: captured.appName, restoredPasteboard: captured.restoredPasteboard)
+        }
+
+        droppedAbortedSelectionSignature = nil
         lastAutoReadSignature = (captured.appName, trimmed)
         lastAutoReadAt = nowProvider()
         let headline = captured.appName.isEmpty
@@ -3189,7 +3301,12 @@ public final class SkydiveOrchestrator {
                 captureMs
             )
         )
-        await startSpeakingText(trimmed, headline: headline, expectedEpoch: myEpoch)
+        await startSpeakingText(
+            trimmed,
+            headline: headline,
+            expectedEpoch: myEpoch,
+            selectionSignature: (captured.appName, trimmed)
+        )
         return captured
     }
 

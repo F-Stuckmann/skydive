@@ -195,9 +195,16 @@ extension SpeechOutputBackend {
     public func applyVoicePreferences(voice: String, speed: Float) async {}
 }
 
+/// Optional `@MainActor` refinement allowing zero-latency synchronous abort of active TTS playback
+/// (safe to invoke directly inside `CGEventTap` callbacks before any `await` hop).
+@MainActor
+public protocol MainActorSynchronouslyStoppableSpeechOutput: SpeechOutputBackend {
+    func stopSynchronouslyForImmediateAbort()
+}
+
 /// Native macOS `AVSpeechSynthesizer` backend: 0ms cold start and instant `.immediate` stop for VAD barge-in.
 @MainActor
-public final class AVSpeechOutputBackend: NSObject, SpeechOutputBackend, AVSpeechSynthesizerDelegate {
+public final class AVSpeechOutputBackend: NSObject, MainActorSynchronouslyStoppableSpeechOutput, AVSpeechSynthesizerDelegate {
     private let nameBox: LockedNameBox
     public nonisolated var backendName: String { nameBox.get() }
 
@@ -236,7 +243,7 @@ public final class AVSpeechOutputBackend: NSObject, SpeechOutputBackend, AVSpeec
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
-        if synthesizer.isSpeaking {
+        if activeUtterance != nil || speakingState || synthesizer.isSpeaking || synthesizer.isPaused {
             synthesizer.stopSpeaking(at: .immediate)
         }
 
@@ -253,12 +260,17 @@ public final class AVSpeechOutputBackend: NSObject, SpeechOutputBackend, AVSpeec
         synthesizer.speak(utterance)
     }
 
-    public func stopImmediately() async {
+    public func stopSynchronouslyForImmediateAbort() {
+        let shouldStop = activeUtterance != nil || speakingState || synthesizer.isSpeaking || synthesizer.isPaused
         activeUtterance = nil
         speakingState = false
-        if synthesizer.isSpeaking || synthesizer.isPaused {
+        if shouldStop {
             synthesizer.stopSpeaking(at: .immediate)
         }
+    }
+
+    public func stopImmediately() async {
+        stopSynchronouslyForImmediateAbort()
     }
 
     private static func pickBestEnglishVoice() -> AVSpeechSynthesisVoice? {
@@ -296,7 +308,7 @@ public final class AVSpeechOutputBackend: NSObject, SpeechOutputBackend, AVSpeec
 /// preparation, 6 ms onset/offset anti-pop fade ramps, and instant barge-in cancellation.
 /// Falls back to `AVSpeechOutputBackend` only if Supertonic is unreachable.
 @MainActor
-public final class LocalHTTPNeuralTTSBackend: NSObject, SpeechOutputBackend, AVAudioPlayerDelegate {
+public final class LocalHTTPNeuralTTSBackend: NSObject, MainActorSynchronouslyStoppableSpeechOutput, AVAudioPlayerDelegate {
     private let nameBox: LockedNameBox
     public nonisolated var backendName: String { nameBox.get() }
 
@@ -610,10 +622,14 @@ public final class LocalHTTPNeuralTTSBackend: NSObject, SpeechOutputBackend, AVA
         }
     }
 
-    public func stopImmediately() async {
+    public func stopSynchronouslyForImmediateAbort() {
         playbackGeneration &+= 1
         stopActivePlaybackSynchronously()
-        await fallback.stopImmediately()
+        fallback.stopSynchronouslyForImmediateAbort()
+    }
+
+    public func stopImmediately() async {
+        stopSynchronouslyForImmediateAbort()
     }
 
     private func playWAVAndWait(_ data: Data, preparedPlayer: AVAudioPlayer? = nil, generation myGen: UInt64) async {
@@ -783,9 +799,12 @@ private actor Supertonic3ANEEngineActor: Supertonic3ANEEngineControlling {
     }
 
     func synthesizeWAVWithTelemetry(text: String, voice: String?, speed: Float?) -> Supertonic3WAVSynthesisResult? {
+        guard !Task.isCancelled else { return nil }
         do {
             let eng = try ensureEngine()
+            guard !Task.isCancelled else { return nil }
             let res = try eng.synthesize(text: text, voice: voice, speed: speed)
+            guard !Task.isCancelled else { return nil }
             let wav = PCM16WAVEncoder.encodeMonoWAV(samples: res.samples, sampleRate: res.sampleRate)
             return Supertonic3WAVSynthesisResult(
                 wavData: wav,
@@ -811,7 +830,7 @@ private actor Supertonic3ANEEngineActor: Supertonic3ANEEngineControlling {
 /// lazy-loads on first speak, auto-unloads after idle timeout, and supports instant barge-in cancellation
 /// on `stopImmediately()`. Falls back to `AVSpeechOutputBackend` only if native ANE synthesis fails.
 @MainActor
-public final class Supertonic3NativeANESpeechOutputBackend: NSObject, SpeechOutputBackend, AVAudioPlayerDelegate {
+public final class Supertonic3NativeANESpeechOutputBackend: NSObject, MainActorSynchronouslyStoppableSpeechOutput, AVAudioPlayerDelegate {
     private let nameBox: LockedNameBox
     public nonisolated var backendName: String { nameBox.get() }
     public let configuration: Supertonic3ANEConfiguration
@@ -1117,6 +1136,13 @@ public final class Supertonic3NativeANESpeechOutputBackend: NSObject, SpeechOutp
         }
     }
 
+    public func stopSynchronouslyForImmediateAbort() {
+        playbackGeneration &+= 1
+        stopActivePlaybackSynchronously()
+        fallback.stopSynchronouslyForImmediateAbort()
+        scheduleIdleUnloadIfNeeded()
+    }
+
     public func stopImmediately() async {
         await stopPlayback(rescheduleIdleUnload: true)
     }
@@ -1125,7 +1151,7 @@ public final class Supertonic3NativeANESpeechOutputBackend: NSObject, SpeechOutp
         playbackGeneration &+= 1
         let stopGen = playbackGeneration
         stopActivePlaybackSynchronously()
-        await fallback.stopImmediately()
+        fallback.stopSynchronouslyForImmediateAbort()
         if rescheduleIdleUnload && playbackGeneration == stopGen {
             scheduleIdleUnloadIfNeeded()
         }

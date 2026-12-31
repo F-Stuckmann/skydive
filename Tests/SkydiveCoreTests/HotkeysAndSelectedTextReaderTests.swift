@@ -1210,6 +1210,429 @@ final class HotkeysAndSelectedTextReaderTests: XCTestCase {
             await orchestrator.finishImmediateStopReading(token: stopToken)
         }
     }
+
+    // MARK: - Abort & Re-Enable Drop Semantics
+
+    @MainActor
+    func testAbortThenReenableDropsSameHighlightedSelectionForDirectAndAutoRead() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("skydive-abort-drop-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let mockTTS = MockToggleSpeechOutput()
+        let spyCapture = FallbackSpySelectedTextProvider()
+        let mockObserver = MockSelectionObserver()
+        let clock = MutableClock(start: Date(timeIntervalSince1970: 2_000))
+
+        let orchestrator = SkydiveOrchestrator(
+            backend: ReaderDummyBackend(),
+            speechInput: ReaderDummySpeechInput(),
+            speechOutput: mockTTS,
+            selectedTextCapture: spyCapture,
+            screenCapture: nil,
+            selectionObserver: mockObserver,
+            flightRecorder: InteractionFlightRecorder(rootDirectory: tmp),
+            benchmarksDirectory: tmp,
+            nowProvider: { clock.now }
+        )
+
+        func waitForSpoken(_ expected: [String]) async {
+            for _ in 0..<40 {
+                let current = await mockTTS.spokenTexts
+                if current == expected { return }
+                try? await Task.sleep(nanoseconds: 20_000_000)
+            }
+        }
+
+        // Part A: Direct hotkey starts reading Passage A -> hotkey aborts -> hotkey re-enables with A still selected
+        await spyCapture.setNext(SelectedTextCaptureResult(text: "Passage A", source: .accessibilityDirect, appName: "Safari"))
+        let started = await orchestrator.handleReadSelectedTextHotkey()
+        XCTAssertEqual(started.text, "Passage A")
+        XCTAssertTrue(orchestrator.state.isSpeaking)
+        var spoken = await mockTTS.spokenTexts
+        XCTAssertEqual(spoken, ["Passage A"])
+
+        // Abort active reading via hotkey
+        _ = await orchestrator.handleReadSelectedTextHotkey()
+        XCTAssertFalse(orchestrator.state.isSpeaking)
+        XCTAssertFalse(orchestrator.state.isAutoReadSelectionEnabled)
+
+        // Re-enable while Passage A is STILL highlighted -> must drop A and arm idle!
+        let reenabled = await orchestrator.handleReadSelectedTextHotkey()
+        XCTAssertTrue(reenabled.isEmpty)
+        XCTAssertTrue(orchestrator.state.isAutoReadSelectionEnabled)
+        XCTAssertFalse(orchestrator.state.isSpeaking)
+        XCTAssertEqual(orchestrator.state.lastOverlayMessage, "Reading mode active — highlight text to read")
+        spoken = await mockTTS.spokenTexts
+        XCTAssertEqual(spoken, ["Passage A"], "Aborted reading must not continue or re-speak on re-enable")
+
+        // Stray AX selection notification for untouched Passage A must be ignored
+        mockObserver.emit(SelectionChangeEvent(trigger: .accessibilitySelectionChanged, allowPasteboardFallback: false))
+        try await Task.sleep(nanoseconds: 60_000_000)
+        spoken = await mockTTS.spokenTexts
+        XCTAssertEqual(spoken, ["Passage A"])
+
+        // Selecting a new passage B reads immediately
+        await spyCapture.setNext(SelectedTextCaptureResult(text: "Passage B", source: .accessibilityDirect, appName: "Safari"))
+        mockObserver.emit(SelectionChangeEvent(trigger: .mouseDrag, allowPasteboardFallback: true))
+        await waitForSpoken(["Passage A", "Passage B"])
+        spoken = await mockTTS.spokenTexts
+        XCTAssertEqual(spoken, ["Passage A", "Passage B"])
+
+        // Part B: Auto-Read highlight-started reading B -> hotkey aborts -> hotkey re-enables with B still selected
+        _ = await orchestrator.handleReadSelectedTextHotkey()
+        XCTAssertFalse(orchestrator.state.isSpeaking)
+        XCTAssertFalse(orchestrator.state.isAutoReadSelectionEnabled)
+
+        let reenabledB = await orchestrator.handleReadSelectedTextHotkey()
+        XCTAssertTrue(reenabledB.isEmpty)
+        XCTAssertTrue(orchestrator.state.isAutoReadSelectionEnabled)
+        XCTAssertFalse(orchestrator.state.isSpeaking)
+        XCTAssertEqual(orchestrator.state.lastOverlayMessage, "Reading mode active — highlight text to read")
+        spoken = await mockTTS.spokenTexts
+        XCTAssertEqual(spoken, ["Passage A", "Passage B"], "Auto-Read aborted selection must also be dropped on re-enable")
+
+        // Deliberate mouse re-drag of B after > 1.5s cooldown is allowed
+        clock.advance(by: 2.0)
+        mockObserver.emit(SelectionChangeEvent(trigger: .mouseDrag, allowPasteboardFallback: true))
+        await waitForSpoken(["Passage A", "Passage B", "Passage B"])
+        spoken = await mockTTS.spokenTexts
+        XCTAssertEqual(spoken, ["Passage A", "Passage B", "Passage B"])
+    }
+
+    @MainActor
+    func testAbortThenReenableReadsDifferentTextOrDifferentAppImmediately() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("skydive-abort-diff-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let mockTTS = MockToggleSpeechOutput()
+        let spyCapture = FallbackSpySelectedTextProvider()
+        let orchestrator = SkydiveOrchestrator(
+            backend: ReaderDummyBackend(),
+            speechInput: ReaderDummySpeechInput(),
+            speechOutput: mockTTS,
+            selectedTextCapture: spyCapture,
+            screenCapture: nil,
+            flightRecorder: InteractionFlightRecorder(rootDirectory: tmp),
+            benchmarksDirectory: tmp
+        )
+
+        // Start & abort "Shared text" in Safari
+        await spyCapture.setNext(SelectedTextCaptureResult(text: "Shared text", source: .accessibilityDirect, appName: "Safari"))
+        _ = await orchestrator.handleReadSelectedTextHotkey()
+        _ = await orchestrator.handleReadSelectedTextHotkey()
+        XCTAssertFalse(orchestrator.state.isSpeaking)
+
+        // Re-enable with DIFFERENT text in same app -> reads immediately
+        await spyCapture.setNext(SelectedTextCaptureResult(text: "Brand new text", source: .accessibilityDirect, appName: "Safari"))
+        let resDiffText = await orchestrator.handleReadSelectedTextHotkey()
+        XCTAssertEqual(resDiffText.text, "Brand new text")
+        XCTAssertTrue(orchestrator.state.isSpeaking)
+
+        // Abort "Brand new text" in Safari
+        _ = await orchestrator.handleReadSelectedTextHotkey()
+        XCTAssertFalse(orchestrator.state.isSpeaking)
+
+        // Re-enable with SAME text in a DIFFERENT app -> reads immediately
+        await spyCapture.setNext(SelectedTextCaptureResult(text: "Brand new text", source: .accessibilityDirect, appName: "Notes"))
+        let resDiffApp = await orchestrator.handleReadSelectedTextHotkey()
+        XCTAssertEqual(resDiffApp.text, "Brand new text")
+        XCTAssertTrue(orchestrator.state.isSpeaking)
+
+        let spoken = await mockTTS.spokenTexts
+        XCTAssertEqual(spoken, ["Shared text", "Brand new text", "Brand new text"])
+    }
+
+    @MainActor
+    func testNaturalFinishToggleOffThenReenableReadsSameTextAgain() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("skydive-natural-reenable-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let mockTTS = MockToggleSpeechOutput()
+        let spyCapture = FallbackSpySelectedTextProvider()
+        let orchestrator = SkydiveOrchestrator(
+            backend: ReaderDummyBackend(),
+            speechInput: ReaderDummySpeechInput(),
+            speechOutput: mockTTS,
+            selectedTextCapture: spyCapture,
+            screenCapture: nil,
+            flightRecorder: InteractionFlightRecorder(rootDirectory: tmp),
+            benchmarksDirectory: tmp
+        )
+
+        await spyCapture.setNext(SelectedTextCaptureResult(text: "Replay me.", source: .accessibilityDirect, appName: "Notes"))
+        _ = await orchestrator.handleReadSelectedTextHotkey()
+        XCTAssertTrue(orchestrator.state.isSpeaking)
+
+        // Finish naturally
+        await mockTTS.setSpeaking(false)
+        for _ in 0..<20 {
+            if !orchestrator.state.isSpeaking { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertFalse(orchestrator.state.isSpeaking)
+        XCTAssertTrue(orchestrator.state.isAutoReadSelectionEnabled)
+
+        // Toggle off while idle (NOT an abort of active speech)
+        _ = await orchestrator.handleReadSelectedTextHotkey()
+        XCTAssertFalse(orchestrator.state.isAutoReadSelectionEnabled)
+
+        // Re-enable with same selection -> must read again
+        let replayed = await orchestrator.handleReadSelectedTextHotkey()
+        XCTAssertEqual(replayed.text, "Replay me.")
+        XCTAssertTrue(orchestrator.state.isSpeaking)
+        let spoken = await mockTTS.spokenTexts
+        XCTAssertEqual(spoken, ["Replay me.", "Replay me."])
+    }
+
+    @MainActor
+    func testLateUnwindingSpeakAfterAbortAndReenableIdleStopsOldSpeech() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("skydive-late-speak-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let gatedTTS = GatedSpeechOutput()
+        let spyCapture = FallbackSpySelectedTextProvider()
+        let orchestrator = SkydiveOrchestrator(
+            backend: ReaderDummyBackend(),
+            speechInput: ReaderDummySpeechInput(),
+            speechOutput: gatedTTS,
+            selectedTextCapture: spyCapture,
+            screenCapture: nil,
+            flightRecorder: InteractionFlightRecorder(rootDirectory: tmp),
+            benchmarksDirectory: tmp
+        )
+
+        // Start reading; suspend inside speak()
+        await spyCapture.setNext(SelectedTextCaptureResult(text: "Stale delayed text", source: .accessibilityDirect, appName: "Safari"))
+        let firstPress = Task { @MainActor in
+            await orchestrator.handleReadSelectedTextHotkey()
+        }
+        await gatedTTS.waitUntilSpeakStarted()
+
+        // Abort reading
+        _ = await orchestrator.handleReadSelectedTextHotkey()
+        XCTAssertFalse(orchestrator.state.isAutoReadSelectionEnabled)
+        XCTAssertFalse(orchestrator.state.isSpeaking)
+
+        // Re-enable Auto-Read with empty selection (isReadingActiveOrStarting is now TRUE while idle)
+        await spyCapture.setNext(.empty(appName: "Safari"))
+        _ = await orchestrator.handleReadSelectedTextHotkey()
+        XCTAssertTrue(orchestrator.state.isAutoReadSelectionEnabled)
+        XCTAssertFalse(orchestrator.state.isSpeaking)
+
+        // Now old speak() finally returns stillSpeaking: true -> MUST stop old speech and keep Auto-Read armed!
+        await gatedTTS.resumeSpeak(stillSpeaking: true)
+        _ = await firstPress.value
+
+        let ttsSpeaking = await gatedTTS.isSpeaking
+        XCTAssertFalse(ttsSpeaking, "Late-unwinding speak() must be stopped even when Auto-Read is re-enabled idle")
+        XCTAssertFalse(orchestrator.state.isSpeaking)
+        XCTAssertTrue(orchestrator.state.isAutoReadSelectionEnabled)
+        XCTAssertEqual(orchestrator.fsmContext.phase, .idle)
+    }
+
+    @MainActor
+    func testRapidImmediateStopThenReenableBeforeFinishHandlesSameAndNewSelection() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("skydive-rapid-token-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let mockTTS = MockToggleSpeechOutput()
+        let spyCapture = FallbackSpySelectedTextProvider()
+        let orchestrator = SkydiveOrchestrator(
+            backend: ReaderDummyBackend(),
+            speechInput: ReaderDummySpeechInput(),
+            speechOutput: mockTTS,
+            selectedTextCapture: spyCapture,
+            screenCapture: nil,
+            flightRecorder: InteractionFlightRecorder(rootDirectory: tmp),
+            benchmarksDirectory: tmp
+        )
+
+        // Subcase A: Same selection still highlighted -> pending stop drains, old reading dropped,
+        // late finishImmediateStopReading does not clobber overlay message.
+        await spyCapture.setNext(SelectedTextCaptureResult(text: "Same old passage", source: .accessibilityDirect, appName: "Safari"))
+        _ = await orchestrator.handleReadSelectedTextHotkey()
+        XCTAssertTrue(orchestrator.state.isSpeaking)
+
+        let stopTokenA = try XCTUnwrap(orchestrator.beginImmediateStopReadingIfActive())
+        // Re-enable BEFORE finishImmediateStopReading runs
+        let reenableA = await orchestrator.handleReadSelectedTextHotkey()
+        XCTAssertTrue(reenableA.isEmpty)
+        XCTAssertTrue(orchestrator.state.isAutoReadSelectionEnabled)
+        XCTAssertFalse(orchestrator.state.isSpeaking)
+        XCTAssertEqual(orchestrator.state.lastOverlayMessage, "Reading mode active — highlight text to read")
+
+        await orchestrator.finishImmediateStopReading(token: stopTokenA)
+        XCTAssertTrue(orchestrator.state.isAutoReadSelectionEnabled)
+        XCTAssertFalse(orchestrator.state.isSpeaking)
+        XCTAssertEqual(orchestrator.state.lastOverlayMessage, "Reading mode active — highlight text to read")
+        let spokenA = await mockTTS.spokenTexts
+        XCTAssertEqual(spokenA, ["Same old passage"])
+        let stopsA = await mockTTS.stopCalls
+        XCTAssertEqual(stopsA, 1)
+
+        // Subcase B: New selection highlighted -> pending stop drains, new selection speaks,
+        // late finishImmediateStopReading does NOT kill the new reading.
+        await spyCapture.setNext(SelectedTextCaptureResult(text: "Fresh passage", source: .accessibilityDirect, appName: "Safari"))
+        let freshStart = await orchestrator.handleReadSelectedTextHotkey()
+        // Wait—handleReadSelectedTextHotkey above disarmed because Auto-Read was ON; re-enable fresh now.
+        XCTAssertTrue(freshStart.isEmpty)
+        _ = await orchestrator.handleReadSelectedTextHotkey()
+        XCTAssertTrue(orchestrator.state.isSpeaking)
+
+        let stopTokenB = try XCTUnwrap(orchestrator.beginImmediateStopReadingIfActive())
+        await spyCapture.setNext(SelectedTextCaptureResult(text: "Brand new passage", source: .accessibilityDirect, appName: "Safari"))
+        let reenableB = await orchestrator.handleReadSelectedTextHotkey()
+        XCTAssertEqual(reenableB.text, "Brand new passage")
+        XCTAssertTrue(orchestrator.state.isSpeaking)
+
+        // Now late finishImmediateStopReading from old token arrives -> MUST NOT kill new reading!
+        await orchestrator.finishImmediateStopReading(token: stopTokenB)
+        XCTAssertTrue(orchestrator.state.isSpeaking, "Late finishImmediateStopReading must not stop the new reading")
+        let ttsSpeakingB = await mockTTS.isSpeaking
+        XCTAssertTrue(ttsSpeakingB)
+        XCTAssertEqual(orchestrator.state.lastOverlayMessage, "Reading selection (Safari)")
+    }
+
+    @MainActor
+    func testSynchronousImmediateStopOnSupertonic3AndLocalHTTPBackends() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("skydive-sync-stop-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let multiChunkText = "First chunk is long enough to stand completely alone. Second chunk must never play after abort. Third chunk must also remain silent."
+
+        // 1. Supertonic3NativeANESpeechOutputBackend
+        let stController = GatedSupertonic3Controller()
+        let stPlayer = ChunkPlayerSpy()
+        let stCfg = Supertonic3ANEConfiguration(modelDirectory: "/nonexistent/supertonic-3-ane", maxChunkCharacters: 45)
+        let stBackend = Supertonic3NativeANESpeechOutputBackend(
+            configuration: stCfg,
+            engineController: stController,
+            testChunkPlayer: { data, gen in
+                await stPlayer.play(data: data, generation: gen)
+            }
+        )
+        let stCapture = FallbackSpySelectedTextProvider()
+        await stCapture.setNext(SelectedTextCaptureResult(text: multiChunkText, source: .accessibilityDirect, appName: "Safari"))
+        let stOrch = SkydiveOrchestrator(
+            backend: ReaderDummyBackend(),
+            speechInput: ReaderDummySpeechInput(),
+            speechOutput: stBackend,
+            selectedTextCapture: stCapture,
+            screenCapture: nil,
+            flightRecorder: InteractionFlightRecorder(rootDirectory: tmp),
+            benchmarksDirectory: tmp
+        )
+
+        _ = await stOrch.handleReadSelectedTextHotkey()
+        await stPlayer.waitUntilPlayedCount(atLeast: 1)
+        let stSpeakingBefore = await stBackend.isSpeaking
+        XCTAssertTrue(stSpeakingBefore)
+
+        // beginImmediateStopReadingIfActive() MUST synchronously clear backend.isSpeaking BEFORE finishImmediateStopReading runs
+        let stToken = try XCTUnwrap(stOrch.beginImmediateStopReadingIfActive())
+        let stSpeakingRightAfterBegin = await stBackend.isSpeaking
+        XCTAssertFalse(stSpeakingRightAfterBegin, "Supertonic3 backend must stop synchronously in beginImmediateStopReadingIfActive()")
+
+        // Re-enable immediately while same text is still selected -> dropped, no extra chunks
+        _ = await stOrch.handleReadSelectedTextHotkey()
+        await stPlayer.releaseCurrentPlay()
+        await stOrch.finishImmediateStopReading(token: stToken)
+        try await Task.sleep(nanoseconds: 80_000_000)
+
+        let stPlayedCount = await stPlayer.playedEvents.count
+        XCTAssertEqual(stPlayedCount, 1, "Aborted Supertonic3 chunks must never continue after re-enable")
+        XCTAssertTrue(stOrch.state.isAutoReadSelectionEnabled)
+        XCTAssertFalse(stOrch.state.isSpeaking)
+
+        // 2. LocalHTTPNeuralTTSBackend
+        let fakeWAV = PCM16WAVEncoder.encodeMonoWAV(samples: [0.0, 0.1, -0.1, 0.0], sampleRate: 24_000)
+        let httpGate = SlowHTTPSynthGate(wavData: fakeWAV)
+        let httpPlayer = ChunkPlayerSpy()
+        let httpBackend = LocalHTTPNeuralTTSBackend(
+            maxChunkCharacters: 45,
+            firstChunkTargetCharacters: 28,
+            testChunkSynthesizer: { text, _, _ in
+                await httpGate.synthesize(text: text)
+            },
+            testChunkPlayer: { data, gen in
+                await httpPlayer.play(data: data, generation: gen)
+            }
+        )
+        let httpCapture = FallbackSpySelectedTextProvider()
+        await httpCapture.setNext(SelectedTextCaptureResult(text: multiChunkText, source: .accessibilityDirect, appName: "Notes"))
+        let httpOrch = SkydiveOrchestrator(
+            backend: ReaderDummyBackend(),
+            speechInput: ReaderDummySpeechInput(),
+            speechOutput: httpBackend,
+            selectedTextCapture: httpCapture,
+            screenCapture: nil,
+            flightRecorder: InteractionFlightRecorder(rootDirectory: tmp),
+            benchmarksDirectory: tmp
+        )
+
+        _ = await httpOrch.handleReadSelectedTextHotkey()
+        await httpPlayer.waitUntilPlayedCount(atLeast: 1)
+        let httpSpeakingBefore = await httpBackend.isSpeaking
+        XCTAssertTrue(httpSpeakingBefore)
+
+        let httpToken = try XCTUnwrap(httpOrch.beginImmediateStopReadingIfActive())
+        let httpSpeakingRightAfterBegin = await httpBackend.isSpeaking
+        XCTAssertFalse(httpSpeakingRightAfterBegin, "LocalHTTP backend must stop synchronously in beginImmediateStopReadingIfActive()")
+
+        _ = await httpOrch.handleReadSelectedTextHotkey()
+        await httpPlayer.releaseCurrentPlay()
+        await httpOrch.finishImmediateStopReading(token: httpToken)
+        try await Task.sleep(nanoseconds: 80_000_000)
+
+        let httpPlayedCount = await httpPlayer.playedEvents.count
+        XCTAssertEqual(httpPlayedCount, 1, "Aborted LocalHTTP chunks must never continue after re-enable")
+        XCTAssertTrue(httpOrch.state.isAutoReadSelectionEnabled)
+        XCTAssertFalse(httpOrch.state.isSpeaking)
+    }
+
+    @MainActor
+    func testAbortDuringReadSourceAloudSynthesisDropsOldReading() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("skydive-abort-synth-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let gatedBackend = GatedReaderJSONBackend()
+        let mockTTS = MockToggleSpeechOutput()
+        let capture = FallbackSpySelectedTextProvider()
+        await capture.setNext(.empty(appName: "Safari"))
+        let orchestrator = SkydiveOrchestrator(
+            backend: gatedBackend,
+            speechInput: ReaderDummySpeechInput(),
+            speechOutput: mockTTS,
+            selectedTextCapture: capture,
+            screenCapture: nil,
+            flightRecorder: InteractionFlightRecorder(rootDirectory: tmp),
+            benchmarksDirectory: tmp
+        )
+
+        let readTask = Task { @MainActor in
+            await orchestrator.readSourceAloud(source: .allSessionsOverview, speakAudio: true)
+        }
+        await gatedBackend.waitUntilStarted()
+        XCTAssertTrue(orchestrator.isReadingActiveOrStarting)
+
+        // Abort via hotkey during synthesis
+        _ = await orchestrator.handleReadSelectedTextHotkey()
+        XCTAssertFalse(orchestrator.isReadingActiveOrStarting)
+
+        // Re-enable Auto-Read (idle)
+        _ = await orchestrator.handleReadSelectedTextHotkey()
+        XCTAssertTrue(orchestrator.state.isAutoReadSelectionEnabled)
+        XCTAssertFalse(orchestrator.state.isSpeaking)
+
+        // Now synthesis finishes -> must be dropped and never spoken!
+        await gatedBackend.resume(json: #"{"spokenText":"Stale overview summary.","headline":"Overview","hasUrgentQuestionOrError":false}"#)
+        _ = await readTask.value
+
+        let spoken = await mockTTS.spokenTexts
+        XCTAssertTrue(spoken.isEmpty, "Synthesis aborted mid-flight must never be spoken after re-enable")
+        XCTAssertFalse(orchestrator.state.isSpeaking)
+        XCTAssertTrue(orchestrator.state.isAutoReadSelectionEnabled)
+    }
 }
 
 @MainActor
@@ -1476,6 +1899,43 @@ private struct MockReaderJSONBackend: StochasticModelBackend {
         request: StochasticGenerationRequest
     ) async throws -> T {
         let json = #"{"spokenText":"All sessions look healthy.","headline":"Overview","hasUrgentQuestionOrError":false}"#
+        return try JSONDecoder().decode(T.self, from: Data(json.utf8))
+    }
+}
+
+private actor GatedReaderJSONBackend: StochasticModelBackend {
+    nonisolated let backendName = "GatedReaderJSON"
+    private var started = false
+    private var startWaiters: [CheckedContinuation<Void, Never>] = []
+    private var responseContinuation: CheckedContinuation<String, Never>?
+
+    func checkHealth() async -> StochasticBackendStatus {
+        StochasticBackendStatus(backendName: backendName, isAvailable: true, detail: "mock")
+    }
+
+    func waitUntilStarted() async {
+        if started { return }
+        await withCheckedContinuation { cont in
+            startWaiters.append(cont)
+        }
+    }
+
+    func resume(json: String) {
+        responseContinuation?.resume(returning: json)
+        responseContinuation = nil
+    }
+
+    func generateStructured<T: StructuredGenerable>(
+        _ type: T.Type,
+        request: StochasticGenerationRequest
+    ) async throws -> T {
+        started = true
+        let waiters = startWaiters
+        startWaiters.removeAll()
+        for w in waiters { w.resume() }
+        let json = await withCheckedContinuation { cont in
+            responseContinuation = cont
+        }
         return try JSONDecoder().decode(T.self, from: Data(json.utf8))
     }
 }

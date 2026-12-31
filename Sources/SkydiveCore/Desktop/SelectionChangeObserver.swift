@@ -89,6 +89,25 @@ public protocol SelectionChangeObserver: AnyObject {
     func stopObserving()
 }
 
+private final class LockedObserverGeneration: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: UInt64 = 0
+
+    func get() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func increment() -> UInt64 {
+        lock.lock()
+        value &+= 1
+        let next = value
+        lock.unlock()
+        return next
+    }
+}
+
 /// Live macOS selection observer combining:
 /// 1. Global mouse gesture monitoring (`leftMouseDown` -> `leftMouseDragged` -> `leftMouseUp`)
 ///    for drag-selects and double/triple-clicks (allowing non-destructive clipboard fallback).
@@ -111,6 +130,7 @@ public final class MacOSSelectionChangeObserver: SelectionChangeObserver {
     private var observedPID: pid_t?
     private var debounceTask: Task<Void, Never>?
     private var pendingDebounceIsMouse: Bool = false
+    private let observationGeneration = LockedObserverGeneration()
 
     public init(
         ignoredBundleIdentifiers: Set<String> = MacOSWorkspaceFocusObserver.defaultIgnoredBundleIDs(),
@@ -126,6 +146,7 @@ public final class MacOSSelectionChangeObserver: SelectionChangeObserver {
 
     public func startObserving(onSelectionChange: @escaping @MainActor (SelectionChangeEvent) -> Void) {
         stopObserving()
+        let gen = observationGeneration.increment()
         self.onSelectionChange = onSelectionChange
 
         mouseMonitor = NSEvent.addGlobalMonitorForEvents(
@@ -135,7 +156,8 @@ public final class MacOSSelectionChangeObserver: SelectionChangeObserver {
             let point = event.locationInWindow
             let clickCount = event.clickCount
             Task { @MainActor [weak self] in
-                self?.handleMouseEvent(type: type, point: point, clickCount: clickCount)
+                guard let self, self.observationGeneration.get() == gen else { return }
+                self.handleMouseEvent(type: type, point: point, clickCount: clickCount)
             }
         }
 
@@ -149,7 +171,8 @@ public final class MacOSSelectionChangeObserver: SelectionChangeObserver {
             let pid = app?.processIdentifier
             let bundleID = app?.bundleIdentifier
             Task { @MainActor [weak self] in
-                self?.handleAppActivated(pid: pid, bundleID: bundleID)
+                guard let self, self.observationGeneration.get() == gen else { return }
+                self.handleAppActivated(pid: pid, bundleID: bundleID)
             }
         }
 
@@ -161,6 +184,7 @@ public final class MacOSSelectionChangeObserver: SelectionChangeObserver {
     }
 
     public func stopObserving() {
+        _ = observationGeneration.increment()
         cancelPendingDebounce()
 
         if let monitor = mouseMonitor {
@@ -273,8 +297,10 @@ public final class MacOSSelectionChangeObserver: SelectionChangeObserver {
         let callback: AXObserverCallback = { _, _, _, refcon in
             guard let refcon else { return }
             let observer = Unmanaged<MacOSSelectionChangeObserver>.fromOpaque(refcon).takeUnretainedValue()
+            let gen = observer.observationGeneration.get()
             Task { @MainActor [weak observer] in
-                observer?.handleAXSelectionChanged()
+                guard let observer, observer.observationGeneration.get() == gen else { return }
+                observer.handleAXSelectionChanged()
             }
         }
 
