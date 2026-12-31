@@ -239,6 +239,10 @@ public struct SkydiveSettingsView: View {
     @State private var vocabularyFeedback: String?
     @State private var speechSpeedDraft: Double = Double(SpeechOutputPreferences.defaultSpeed)
     @State private var isEditingSpeedSlider: Bool = false
+    @State private var speechVolumeDraft: Double = Double(SpeechOutputPreferences.defaultVolume)
+    @State private var isEditingVolumeSlider: Bool = false
+    @State private var audioDuckLevelDraft: Double = Double(SystemAudioDuckingPreferences.defaultDuckLevel)
+    @State private var isEditingDuckLevelSlider: Bool = false
     @State private var contextSizeDraft: Double = Double(WindowContextBudget.defaultMaxCharacters)
     @State private var isEditingContextSlider: Bool = false
 
@@ -286,6 +290,8 @@ public struct SkydiveSettingsView: View {
         .onAppear {
             contextSizeDraft = Double(viewModel.state.windowContextMaxCharacters)
             speechSpeedDraft = Double(viewModel.state.speechSpeed)
+            speechVolumeDraft = Double(viewModel.state.speechVolume)
+            audioDuckLevelDraft = Double(viewModel.state.audioDuckLevel)
             actions.onRefreshKeyboards()
             actions.onRefreshPermissions()
             Task {
@@ -317,6 +323,16 @@ public struct SkydiveSettingsView: View {
         .onChange(of: viewModel.state.speechSpeed) { _, newValue in
             if !isEditingSpeedSlider {
                 speechSpeedDraft = Double(newValue)
+            }
+        }
+        .onChange(of: viewModel.state.speechVolume) { _, newValue in
+            if !isEditingVolumeSlider {
+                speechVolumeDraft = Double(newValue)
+            }
+        }
+        .onChange(of: viewModel.state.audioDuckLevel) { _, newValue in
+            if !isEditingDuckLevelSlider {
+                audioDuckLevelDraft = Double(newValue)
             }
         }
         .onDisappear {
@@ -553,6 +569,115 @@ public struct SkydiveSettingsView: View {
                     ok: viewModel.microphoneStatus == .authorized
                 )
             }
+
+            backgroundAudioDuckingCard
+        }
+    }
+
+    private var backgroundAudioDuckingCard: some View {
+        let anyDuckEnabled = viewModel.state.duckDuringDictation || viewModel.state.duckDuringReading
+        let displayedLevel = SystemAudioDuckingPreferences.clampLevel(Float(audioDuckLevelDraft))
+        let levelPct = Int((displayedLevel * 100.0).rounded())
+        let isDefaultLevel = abs(displayedLevel - SystemAudioDuckingPreferences.defaultDuckLevel) <= 0.005
+
+        return settingsCard(title: "Background Audio Ducking", symbol: "speaker.wave.1.fill") {
+            Toggle(
+                "Duck background audio while dictating",
+                isOn: Binding(
+                    get: { viewModel.state.duckDuringDictation },
+                    set: { enabled in
+                        viewModel.orchestrator.setDuckDuringDictation(enabled)
+                        actions.onRefreshPermissions()
+                    }
+                )
+            )
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .font(.system(size: 11.5))
+
+            Toggle(
+                "Duck background audio while reading",
+                isOn: Binding(
+                    get: { viewModel.state.duckDuringReading },
+                    set: { enabled in
+                        viewModel.orchestrator.setDuckDuringReading(enabled)
+                        actions.onRefreshPermissions()
+                    }
+                )
+            )
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .font(.system(size: 11.5))
+
+            Divider().opacity(0.5)
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Text("Background volume when ducked")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(levelPct == 0 ? "Mute" : "\(levelPct)%")
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                    if !isDefaultLevel {
+                        Button("Reset") {
+                            let def = SystemAudioDuckingPreferences.defaultDuckLevel
+                            audioDuckLevelDraft = Double(def)
+                            viewModel.orchestrator.setAudioDuckLevel(def)
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                    }
+                }
+
+                Slider(
+                    value: Binding(
+                        get: { audioDuckLevelDraft },
+                        set: { newValue in
+                            audioDuckLevelDraft = newValue
+                            let committed = SystemAudioDuckingPreferences.clampLevel(Float(newValue))
+                            viewModel.orchestrator.setAudioDuckLevel(committed)
+                        }
+                    ),
+                    in: Double(SystemAudioDuckingPreferences.minDuckLevel)...Double(SystemAudioDuckingPreferences.maxDuckLevel),
+                    step: Double(SystemAudioDuckingPreferences.duckLevelStep),
+                    onEditingChanged: { editing in
+                        isEditingDuckLevelSlider = editing
+                    }
+                )
+                .controlSize(.small)
+                .disabled(!anyDuckEnabled)
+
+                HStack(spacing: 5) {
+                    ForEach(SystemAudioDuckingPreferences.duckLevelPresets, id: \.self) { preset in
+                        let isSelected = abs(displayedLevel - preset) <= 0.015
+                        let label = preset == 0 ? "Mute" : "\(Int((preset * 100.0).rounded()))%"
+                        Button {
+                            audioDuckLevelDraft = Double(preset)
+                            viewModel.orchestrator.setAudioDuckLevel(preset)
+                        } label: {
+                            Text(label)
+                                .font(.system(size: 10, weight: isSelected ? .bold : .medium, design: .monospaced))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 4)
+                                .background(
+                                    isSelected ? Color.accentColor.opacity(0.20) : Color.primary.opacity(0.05),
+                                    in: RoundedRectangle(cornerRadius: 5)
+                                )
+                                .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!anyDuckEnabled)
+                    }
+                }
+            }
+            .opacity(anyDuckEnabled ? 1.0 : 0.5)
+
+            Text("Lowers other apps universally on MacBook speakers and Bluetooth A2DP (no HFP quality drop) while keeping Skydive's reading voice at full volume.")
+                .font(.system(size: 10))
+                .foregroundStyle(.tertiary)
         }
     }
 
@@ -699,6 +824,75 @@ public struct SkydiveSettingsView: View {
 
     // MARK: - Tab 2: Voice & Vocabulary
 
+    private var readingVolumeControl: some View {
+        let displayedVolume = SpeechOutputPreferences.clampVolume(Float(speechVolumeDraft))
+        let volumePct = Int((displayedVolume * 100.0).rounded())
+        let isDefaultVolume = abs(displayedVolume - SpeechOutputPreferences.defaultVolume) <= 0.005
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: volumePct == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                Text("Reading Volume")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("\(volumePct)%")
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                if !isDefaultVolume {
+                    Button("Reset") {
+                        let def = SpeechOutputPreferences.defaultVolume
+                        speechVolumeDraft = Double(def)
+                        viewModel.orchestrator.setSpeechVolume(def)
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                }
+            }
+
+            Slider(
+                value: Binding(
+                    get: { speechVolumeDraft },
+                    set: { newValue in
+                        speechVolumeDraft = newValue
+                        let committed = SpeechOutputPreferences.clampVolume(Float(newValue))
+                        viewModel.orchestrator.setSpeechVolume(committed)
+                    }
+                ),
+                in: Double(SpeechOutputPreferences.minVolume)...Double(SpeechOutputPreferences.maxVolume),
+                step: Double(SpeechOutputPreferences.volumeStep),
+                onEditingChanged: { editing in
+                    isEditingVolumeSlider = editing
+                }
+            )
+            .controlSize(.small)
+
+            HStack(spacing: 5) {
+                ForEach(SpeechOutputPreferences.volumePresets, id: \.self) { preset in
+                    let isSelected = abs(displayedVolume - preset) <= 0.015
+                    Button {
+                        speechVolumeDraft = Double(preset)
+                        viewModel.orchestrator.setSpeechVolume(preset)
+                    } label: {
+                        Text("\(Int((preset * 100.0).rounded()))%")
+                            .font(.system(size: 10, weight: isSelected ? .bold : .medium, design: .monospaced))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 4)
+                            .background(
+                                isSelected ? Color.accentColor.opacity(0.20) : Color.primary.opacity(0.05),
+                                in: RoundedRectangle(cornerRadius: 5)
+                            )
+                            .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
     private var voiceAndVocabularyTabContent: some View {
         let displayedSpeed = Double(SpeechOutputPreferences.clampSpeed(Float(speechSpeedDraft)))
         let speedLabel = String(format: "%.2fx", displayedSpeed)
@@ -811,6 +1005,10 @@ public struct SkydiveSettingsView: View {
                         }
                     }
                 }
+
+                Divider().opacity(0.5)
+
+                readingVolumeControl
 
                 Text("Active backend: \(viewModel.state.activeSpeechOutputBackendName)")
                     .font(.system(size: 10))

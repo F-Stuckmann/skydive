@@ -893,6 +893,84 @@ final class Supertonic3CoreMLANEBackendTests: XCTestCase {
         XCTAssertGreaterThan(utterances[1].postUtteranceDelay, utterances[2].postUtteranceDelay)
         XCTAssertGreaterThan(utterances[2].postUtteranceDelay, utterances[3].postUtteranceDelay)
     }
+
+    @MainActor
+    func testSpeechOutputVolumePreferencesBackendLiveApplicationAndOrchestrator() async throws {
+        let suiteName = "com.skydive.tests.speechvol.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // 1. Default & clamping [0.0, 1.0]
+        XCTAssertEqual(SpeechOutputPreferences.loadPersistedVolume(from: defaults), 1.0, accuracy: 1e-6)
+        XCTAssertEqual(SpeechOutputPreferences.clampVolume(-0.5), 0.0, accuracy: 1e-6)
+        XCTAssertEqual(SpeechOutputPreferences.clampVolume(0.0), 0.0, accuracy: 1e-6)
+        XCTAssertEqual(SpeechOutputPreferences.clampVolume(0.65), 0.65, accuracy: 1e-6)
+        XCTAssertEqual(SpeechOutputPreferences.clampVolume(1.5), 1.0, accuracy: 1e-6)
+        XCTAssertEqual(SpeechOutputPreferences.clampVolume(.nan), 1.0, accuracy: 1e-6)
+        XCTAssertEqual(SpeechOutputPreferences.clampVolume(.infinity), 1.0, accuracy: 1e-6)
+
+        SpeechOutputPreferences.persistVolume(0.45, to: defaults)
+        XCTAssertEqual(SpeechOutputPreferences.loadPersistedVolume(from: defaults), 0.45, accuracy: 1e-6)
+        XCTAssertEqual(
+            SpeechOutputPreferences.resolveVolume(environment: ["SKYDIVE_TTS_VOLUME": "0.30"], defaults: defaults),
+            0.30,
+            accuracy: 1e-6
+        )
+        XCTAssertEqual(
+            SpeechOutputPreferences.resolveVolume(environment: ["SKYDIVE_TTS_VOLUME": "bad"], defaults: defaults),
+            0.45,
+            accuracy: 1e-6
+        )
+
+        // 2. AVSpeechOutputBackend propagates clamped volume to every utterance
+        let utterances = AVSpeechOutputBackend.buildUtterances(
+            for: "# Heading\n\nBody text.",
+            speed: 1.0,
+            rate: 0.5,
+            volume: 0.40,
+            voice: nil
+        )
+        XCTAssertEqual(utterances.count, 2)
+        for u in utterances {
+            XCTAssertEqual(u.volume, 0.40, accuracy: 1e-6)
+        }
+
+        // 3. Supertonic 3 ANE & HTTP backends apply volume live and clamp invalid values
+        let aneCfg = Supertonic3ANEConfiguration(modelDirectory: "/nonexistent/supertonic-3-ane")
+        let aneBackend = Supertonic3NativeANESpeechOutputBackend(configuration: aneCfg, volume: 0.80)
+        XCTAssertEqual(aneBackend.currentOutputVolume, 0.80, accuracy: 1e-6)
+        await aneBackend.applyOutputVolume(0.25)
+        XCTAssertEqual(aneBackend.currentOutputVolume, 0.25, accuracy: 1e-6)
+        await aneBackend.applyOutputVolume(9.0)
+        XCTAssertEqual(aneBackend.currentOutputVolume, 1.0, accuracy: 1e-6)
+
+        let httpBackend = LocalHTTPNeuralTTSBackend(volume: 0.70)
+        XCTAssertEqual(httpBackend.currentOutputVolume, 0.70, accuracy: 1e-6)
+        await httpBackend.applyOutputVolume(-1.0)
+        XCTAssertEqual(httpBackend.currentOutputVolume, 0.0, accuracy: 1e-6)
+
+        // 4. Orchestrator setSpeechVolume persists and pushes live to speechOutput
+        let spy = SpyVoiceSpeechOutputBackend()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("skydive-vol-orch-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let orch = SkydiveOrchestrator(
+            backend: NoopVoiceLLMBackend(),
+            speechInput: NoopVoiceSpeechInputBackend(),
+            speechOutput: spy,
+            flightRecorder: InteractionFlightRecorder(rootDirectory: dir),
+            benchmarksDirectory: dir
+        )
+        orch.setSpeechVolume(0.35, persistTo: defaults)
+        XCTAssertEqual(orch.state.speechVolume, 0.35, accuracy: 1e-6)
+        XCTAssertEqual(SpeechOutputPreferences.loadPersistedVolume(from: defaults), 0.35, accuracy: 1e-6)
+        for _ in 0..<20 {
+            let vol = await spy.lastVolume
+            if vol != nil { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let appliedVol = await spy.lastVolume
+        XCTAssertEqual(appliedVol ?? -1, 0.35, accuracy: 1e-6)
+    }
 }
 
 @MainActor
@@ -913,6 +991,7 @@ private actor SpyVoiceSpeechOutputBackend: SpeechOutputBackend {
     nonisolated let backendName = "SpyVoiceTTS"
     private(set) var speaking = false
     private(set) var lastApplied: (voice: String, speed: Float)?
+    private(set) var lastVolume: Float?
     private(set) var appliedCount = 0
     private(set) var lastSpokenText: String?
     private(set) var stopCount = 0
@@ -932,6 +1011,10 @@ private actor SpyVoiceSpeechOutputBackend: SpeechOutputBackend {
     func applyVoicePreferences(voice: String, speed: Float) async {
         lastApplied = (voice, speed)
         appliedCount += 1
+    }
+
+    func applyOutputVolume(_ volume: Float) async {
+        lastVolume = volume
     }
 }
 

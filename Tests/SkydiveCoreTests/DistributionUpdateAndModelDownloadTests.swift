@@ -1308,10 +1308,10 @@ final class DistributionUpdateAndModelDownloadTests: XCTestCase {
         XCTAssertTrue(releaseScript.contains("^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.0$"))
 
         let readme = try String(contentsOf: repoRoot.appendingPathComponent("README.md"), encoding: .utf8)
-        XCTAssertTrue(readme.contains("## Download & Install (`v0.7.0`)"))
-        XCTAssertTrue(readme.contains("### Direct Downloads (`v0.7.0`)"))
-        XCTAssertTrue(readme.contains("/releases/tag/v0.7.0"))
-        for hiddenVersion in ["v0.5.0", "v0.5.1", "v0.5.2", "v0.5.3", "v0.5.4", "v0.5.5", "v0.6.0"] {
+        XCTAssertTrue(readme.contains("## Download & Install (`v0.8.0`)"))
+        XCTAssertTrue(readme.contains("### Direct Downloads (`v0.8.0`)"))
+        XCTAssertTrue(readme.contains("/releases/tag/v0.8.0"))
+        for hiddenVersion in ["v0.5.0", "v0.5.1", "v0.5.2", "v0.5.3", "v0.5.4", "v0.5.5", "v0.6.0", "v0.7.0"] {
             XCTAssertFalse(readme.contains("/releases/tag/\(hiddenVersion)"), "README should not advertise \(hiddenVersion)")
             XCTAssertFalse(readme.contains("/releases/download/\(hiddenVersion)"), "README should not link \(hiddenVersion)")
         }

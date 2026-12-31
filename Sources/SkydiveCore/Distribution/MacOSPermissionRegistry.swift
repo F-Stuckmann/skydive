@@ -164,6 +164,7 @@ public struct SkydivePermissionPolicyContext: Sendable, Equatable {
     public var perKeyboardOverridesEnabled: Bool
     public var musicEchoCancellationEnabled: Bool
     public var captureSystemAudioForFlagging: Bool
+    public var audioDuckingEnabled: Bool
     public var appleSpeechFallbackActive: Bool
     public var isTerminalRunning: Bool
     public var dismissedOptionalPermissions: Set<SkydivePermissionKind>
@@ -173,6 +174,7 @@ public struct SkydivePermissionPolicyContext: Sendable, Equatable {
         perKeyboardOverridesEnabled: Bool = true,
         musicEchoCancellationEnabled: Bool = true,
         captureSystemAudioForFlagging: Bool = true,
+        audioDuckingEnabled: Bool = false,
         appleSpeechFallbackActive: Bool = false,
         isTerminalRunning: Bool = false,
         dismissedOptionalPermissions: Set<SkydivePermissionKind> = []
@@ -181,6 +183,7 @@ public struct SkydivePermissionPolicyContext: Sendable, Equatable {
         self.perKeyboardOverridesEnabled = perKeyboardOverridesEnabled
         self.musicEchoCancellationEnabled = musicEchoCancellationEnabled
         self.captureSystemAudioForFlagging = captureSystemAudioForFlagging
+        self.audioDuckingEnabled = audioDuckingEnabled
         self.appleSpeechFallbackActive = appleSpeechFallbackActive
         self.isTerminalRunning = isTerminalRunning
         self.dismissedOptionalPermissions = dismissedOptionalPermissions
@@ -364,13 +367,13 @@ public struct SkydivePermissionSnapshot: Sendable, Equatable {
 
             case .systemAudioRecording:
                 let dismissed = policy.dismissedOptionalPermissions.contains(kind)
-                guard policy.musicEchoCancellationEnabled || policy.captureSystemAudioForFlagging else {
+                guard policy.musicEchoCancellationEnabled || policy.captureSystemAudioForFlagging || policy.audioDuckingEnabled else {
                     return SkydivePermissionEntry(
                         kind: kind,
                         status: .notRequired,
                         isRequiredForCoreUsage: false,
                         isDismissedFromMenuBar: false,
-                        detail: "Off while Music AEC3 & speaker flagging are disabled"
+                        detail: "Off while Music AEC3, audio ducking & speaker flagging are disabled"
                     )
                 }
                 let status: SkydivePermissionStatus
@@ -378,13 +381,13 @@ public struct SkydivePermissionSnapshot: Sendable, Equatable {
                 switch signals.systemAudioRecordedState {
                 case .granted:
                     status = .granted
-                    detail = "System audio reference tap authorized"
+                    detail = "System audio tap authorized (AEC3 & background ducking)"
                 case .denied:
                     status = .denied
                     detail = "Denied or unavailable — check Screen & System Audio Recording"
                 case .notRequested:
                     status = .notDetermined
-                    detail = "Needed for Music Echo Cancellation & flagged playback capture"
+                    detail = "Needed for Music Echo Cancellation, background ducking & flagged capture"
                 }
                 return SkydivePermissionEntry(
                     kind: kind,

@@ -553,10 +553,10 @@ final class AudioIsolationAndFlaggingTests: XCTestCase {
         XCTAssertTrue(DualPathVADGate.hasSustainedSpeech(vadSignal16k: vadDummy, scorer: MockSpeechScorerSequence(probs: probs), minConsecutiveOnsetFrames: 2, minTotalSpeechFrames: 3))
     }
 
-    // MARK: - 9. v0.7.0 Dual-Path Layer 2 Integration Edge Cases
+    // MARK: - 9. v0.8.0 Release Version & Dual-Path Layer 2 Integration Edge Cases
 
-    func testVersionIs070() {
-        XCTAssertEqual(SkydiveBuildInfo.defaultVersion, "0.7.0")
+    func testVersionIs080() {
+        XCTAssertEqual(SkydiveBuildInfo.defaultVersion, "0.8.0")
     }
 
     func testMusicEchoCancellationPreferenceParsingAndPersistence() {
@@ -741,6 +741,280 @@ final class AudioIsolationAndFlaggingTests: XCTestCase {
         XCTAssertTrue(emitted.contains(where: { abs($0 - 0.42) < 1e-5 }), "Emitted utterance must carry exact linear STT samples")
         XCTAssertFalse(emitted.contains(where: { abs($0 - 0.30) < 1e-5 }), "Emitted utterance must NOT leak vadControl samples")
     }
+
+    // MARK: - 10. v0.8.0 Universal Background Audio Ducking Edge Cases
+
+    func testSystemAudioDuckingPreferencesEdgeCases() {
+        let suiteName = "com.skydive.tests.duckprefs.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Defaults: both ON, level 0.25
+        XCTAssertTrue(SystemAudioDuckingPreferences.isEnabledForDictation(from: defaults, environment: [:]))
+        XCTAssertTrue(SystemAudioDuckingPreferences.isEnabledForReading(from: defaults, environment: [:]))
+        XCTAssertEqual(SystemAudioDuckingPreferences.loadLevel(from: defaults, environment: [:]), 0.25, accuracy: 1e-6)
+
+        // Clamping edge cases [0.0, 0.70]
+        XCTAssertEqual(SystemAudioDuckingPreferences.clampLevel(-1.0), 0.0, accuracy: 1e-6)
+        XCTAssertEqual(SystemAudioDuckingPreferences.clampLevel(0.0), 0.0, accuracy: 1e-6)
+        XCTAssertEqual(SystemAudioDuckingPreferences.clampLevel(0.42), 0.42, accuracy: 1e-6)
+        XCTAssertEqual(SystemAudioDuckingPreferences.clampLevel(0.70), 0.70, accuracy: 1e-6)
+        XCTAssertEqual(SystemAudioDuckingPreferences.clampLevel(1.50), 0.70, accuracy: 1e-6)
+        XCTAssertEqual(SystemAudioDuckingPreferences.clampLevel(.nan), 0.25, accuracy: 1e-6)
+        XCTAssertEqual(SystemAudioDuckingPreferences.clampLevel(.infinity), 0.25, accuracy: 1e-6)
+        XCTAssertEqual(SystemAudioDuckingPreferences.clampLevel(-.infinity), 0.25, accuracy: 1e-6)
+
+        // Persistence round-trip
+        SystemAudioDuckingPreferences.persistDuckDuringDictation(false, to: defaults)
+        SystemAudioDuckingPreferences.persistDuckDuringReading(false, to: defaults)
+        SystemAudioDuckingPreferences.persistLevel(0.55, to: defaults)
+        XCTAssertFalse(SystemAudioDuckingPreferences.isEnabledForDictation(from: defaults, environment: [:]))
+        XCTAssertFalse(SystemAudioDuckingPreferences.isEnabledForReading(from: defaults, environment: [:]))
+        XCTAssertEqual(SystemAudioDuckingPreferences.loadLevel(from: defaults, environment: [:]), 0.55, accuracy: 1e-6)
+
+        // Out-of-range persisted level clamps cleanly
+        SystemAudioDuckingPreferences.persistLevel(9.0, to: defaults)
+        XCTAssertEqual(SystemAudioDuckingPreferences.loadLevel(from: defaults, environment: [:]), 0.70, accuracy: 1e-6)
+
+        // Environment overrides & invalid env fallback
+        let envOn: [String: String] = [
+            SystemAudioDuckingPreferences.duckDuringDictationEnvKey: "true",
+            SystemAudioDuckingPreferences.duckDuringReadingEnvKey: "1",
+            SystemAudioDuckingPreferences.duckLevelEnvKey: "0.15",
+        ]
+        XCTAssertTrue(SystemAudioDuckingPreferences.isEnabledForDictation(from: defaults, environment: envOn))
+        XCTAssertTrue(SystemAudioDuckingPreferences.isEnabledForReading(from: defaults, environment: envOn))
+        XCTAssertEqual(SystemAudioDuckingPreferences.loadLevel(from: defaults, environment: envOn), 0.15, accuracy: 1e-6)
+
+        let envBad: [String: String] = [
+            SystemAudioDuckingPreferences.duckDuringDictationEnvKey: "maybe",
+            SystemAudioDuckingPreferences.duckDuringReadingEnvKey: "??",
+            SystemAudioDuckingPreferences.duckLevelEnvKey: "nan",
+        ]
+        XCTAssertFalse(SystemAudioDuckingPreferences.isEnabledForDictation(from: defaults, environment: envBad))
+        XCTAssertFalse(SystemAudioDuckingPreferences.isEnabledForReading(from: defaults, environment: envBad))
+        XCTAssertEqual(SystemAudioDuckingPreferences.loadLevel(from: defaults, environment: envBad), 0.70, accuracy: 1e-6)
+    }
+
+    func testSystemAudioDuckingGainRampDSPAndSanitization() {
+        // Attack (120ms @ 1000 Hz = 120 samples from 1.0 -> 0.0; 1.0 -> 0.25 takes ~90 samples)
+        var ramp = SystemAudioDuckingGainRamp(initialGain: 1.0, targetGain: 0.25, attackSeconds: 0.12, releaseSeconds: 0.25)
+        XCTAssertFalse(ramp.isAtUnityRelease)
+        for _ in 0..<45 { _ = ramp.stepGain(sampleRate: 1_000) }
+        XCTAssertGreaterThan(ramp.currentGain, 0.25)
+        XCTAssertLessThan(ramp.currentGain, 1.0)
+        for _ in 0..<60 { _ = ramp.stepGain(sampleRate: 1_000) }
+        XCTAssertEqual(ramp.currentGain, 0.25, accuracy: 1e-4)
+
+        // Release (250ms @ 1000 Hz): mid-release re-ducking resumes smoothly from currentGain
+        ramp.setTargetGain(1.0)
+        for _ in 0..<80 { _ = ramp.stepGain(sampleRate: 1_000) }
+        let midGain = ramp.currentGain
+        XCTAssertGreaterThan(midGain, 0.25)
+        XCTAssertLessThan(midGain, 1.0)
+        ramp.setTargetGain(0.10)
+        let firstStepDown = ramp.stepGain(sampleRate: 1_000)
+        XCTAssertLessThan(firstStepDown, midGain)
+
+        // Full release reaches unity
+        ramp.setTargetGain(1.0)
+        for _ in 0..<300 { _ = ramp.stepGain(sampleRate: 1_000) }
+        XCTAssertTrue(ramp.isAtUnityRelease)
+
+        // Invalid sampleRate falls back safely without NaN
+        var invalidRateRamp = SystemAudioDuckingGainRamp(initialGain: 1.0, targetGain: 0.0)
+        let gNaN = invalidRateRamp.stepGain(sampleRate: .nan)
+        let gZero = invalidRateRamp.stepGain(sampleRate: 0.0)
+        XCTAssertTrue(gNaN.isFinite && gZero.isFinite && gZero < gNaN)
+
+        // Mono -> stereo duplication, non-finite sample sanitization, and >2ch zeroing
+        var bufRamp = SystemAudioDuckingGainRamp(initialGain: 0.5, targetGain: 0.5)
+        let monoIn: [[Float]] = [[0.8, .nan, .infinity, -2.0]]
+        let out4Ch = bufRamp.processFloatBuffers(inputChannels: monoIn, outputChannelCount: 4, sampleRate: 48_000)
+        XCTAssertEqual(out4Ch.count, 4)
+        XCTAssertEqual(out4Ch[0][0], 0.4, accuracy: 1e-5)
+        XCTAssertEqual(out4Ch[1][0], 0.4, accuracy: 1e-5)
+        XCTAssertEqual(out4Ch[0][1], 0.0, accuracy: 1e-6)
+        XCTAssertEqual(out4Ch[0][2], 0.0, accuracy: 1e-6)
+        XCTAssertEqual(out4Ch[0][3], -1.0, accuracy: 1e-6)
+        XCTAssertEqual(out4Ch[2], [0, 0, 0, 0])
+        XCTAssertEqual(out4Ch[3], [0, 0, 0, 0])
+    }
+
+    @MainActor
+    func testSystemAudioDuckingCoordinatorReferenceCountingPermissionsAndLiveUpdates() {
+        let spy = SpySystemAudioDuckingController()
+        let permitted = LockedBoolBox(false)
+        let coordinator = SystemAudioDuckingCoordinator(
+            controller: spy,
+            duckDuringDictation: true,
+            duckDuringReading: true,
+            duckLevel: 0.25,
+            isPermissionAllowed: { permitted.value }
+        )
+
+        // Permission denied blocks ducking completely
+        coordinator.setReasonActive(.dictation, active: true)
+        XCTAssertFalse(coordinator.isCurrentlyDucked)
+        XCTAssertTrue(spy.events.isEmpty)
+
+        // Granting permission + reconcile starts ducking immediately
+        permitted.value = true
+        coordinator.reconcile()
+        XCTAssertTrue(coordinator.isCurrentlyDucked)
+        XCTAssertEqual(spy.events, [.setDucking(active: true, targetGain: 0.25)])
+
+        // Overlapping reading keeps ducked; ending dictation keeps ducked for reading
+        coordinator.setReasonActive(.reading, active: true)
+        XCTAssertTrue(coordinator.isCurrentlyDucked)
+        coordinator.setReasonActive(.dictation, active: false)
+        XCTAssertTrue(coordinator.isCurrentlyDucked)
+        XCTAssertEqual(spy.events.count, 1)
+
+        // Live duck level update while already ducked
+        coordinator.updatePreferences(duckLevel: 0.15)
+        XCTAssertEqual(spy.events.last, .updateTargetGain(0.15))
+
+        // Toggling reading off while active unducks immediately
+        coordinator.updatePreferences(duckDuringReading: false)
+        XCTAssertFalse(coordinator.isCurrentlyDucked)
+        XCTAssertEqual(spy.events.last, .setDucking(active: false, targetGain: 1.0))
+
+        // Re-enabling reading re-ducks; stopImmediately tears down and clears reasons
+        coordinator.updatePreferences(duckDuringReading: true)
+        XCTAssertTrue(coordinator.isCurrentlyDucked)
+        coordinator.stopImmediately()
+        XCTAssertFalse(coordinator.isCurrentlyDucked)
+        XCTAssertTrue(coordinator.activeReasons.isEmpty)
+        XCTAssertEqual(spy.events.last, .stopImmediately)
+    }
+
+    @MainActor
+    func testOrchestratorAudioDuckingLifecycleAndAutoReadArmedIdleDoesNotDuck() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("skydive-orch-duck-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let spyDuck = SpySystemAudioDuckingController()
+        let orchestrator = SkydiveOrchestrator(
+            backend: NoopDuckTestBackend(),
+            speechInput: NoopDuckTestSpeechInput(),
+            speechOutput: MockDuckTestSpeechOutput(),
+            selectedTextCapture: EmptyDuckTestSelectionCapture(),
+            screenCapture: nil,
+            selectionObserver: NoopDuckTestSelectionObserver(),
+            flightRecorder: InteractionFlightRecorder(rootDirectory: tmp),
+            benchmarksDirectory: tmp,
+            initialDuckDuringDictation: true,
+            initialDuckDuringReading: true,
+            initialAudioDuckLevel: 0.20,
+            audioDuckingController: spyDuck,
+            isSystemAudioDuckingPermitted: { true }
+        )
+
+        // 1. Dictation starts -> ducks; stop -> unducks
+        await orchestrator.handlePrimaryHotkey()
+        XCTAssertTrue(orchestrator.state.isListening)
+        XCTAssertEqual(spyDuck.events, [.setDucking(active: true, targetGain: 0.20)])
+        await orchestrator.handlePrimaryHotkey()
+        XCTAssertFalse(orchestrator.state.isListening)
+        XCTAssertEqual(spyDuck.events.last, .setDucking(active: false, targetGain: 1.0))
+
+        // 2. Auto-Read armed-idle MUST NOT duck
+        let countBeforeArm = spyDuck.events.count
+        _ = await orchestrator.handleReadSelectedTextHotkey()
+        XCTAssertTrue(orchestrator.state.isAutoReadSelectionEnabled)
+        XCTAssertFalse(orchestrator.state.isSpeaking)
+        XCTAssertEqual(spyDuck.events.count, countBeforeArm)
+
+        // Disarm cleanly
+        _ = await orchestrator.handleReadSelectedTextHotkey()
+        XCTAssertFalse(orchestrator.state.isAutoReadSelectionEnabled)
+
+        // 3. Speaking via previewSpeechVoice ducks; stopping unducks
+        await orchestrator.previewSpeechVoice()
+        XCTAssertTrue(orchestrator.state.isSpeaking)
+        XCTAssertEqual(spyDuck.events.last, .setDucking(active: true, targetGain: 0.20))
+
+        await orchestrator.stopReadingAloud()
+        XCTAssertFalse(orchestrator.state.isSpeaking)
+        XCTAssertEqual(spyDuck.events.last, .setDucking(active: false, targetGain: 1.0))
+
+        // 4. shutdownBackendsImmediately calls stopImmediately on ducker
+        orchestrator.shutdownBackendsImmediately()
+        XCTAssertEqual(spyDuck.events.last, .stopImmediately)
+    }
+}
+
+private final class SpySystemAudioDuckingController: SystemAudioDuckingControlling, @unchecked Sendable {
+    enum Event: Equatable, Sendable {
+        case setDucking(active: Bool, targetGain: Float)
+        case updateTargetGain(Float)
+        case stopImmediately
+    }
+    private let lock = NSLock()
+    private var _events: [Event] = []
+    var events: [Event] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _events
+    }
+    func setDucking(active: Bool, targetGain: Float) {
+        lock.lock()
+        _events.append(.setDucking(active: active, targetGain: targetGain))
+        lock.unlock()
+    }
+    func updateTargetGain(_ targetGain: Float) {
+        lock.lock()
+        _events.append(.updateTargetGain(targetGain))
+        lock.unlock()
+    }
+    func stopImmediately() {
+        lock.lock()
+        _events.append(.stopImmediately)
+        lock.unlock()
+    }
+}
+
+private struct NoopDuckTestBackend: StochasticModelBackend {
+    let backendName = "NoopDuckTest"
+    func checkHealth() async -> StochasticBackendStatus {
+        StochasticBackendStatus(backendName: backendName, isAvailable: false, detail: "noop")
+    }
+    func generateStructured<T: StructuredGenerable>(
+        _ type: T.Type,
+        request: StochasticGenerationRequest
+    ) async throws -> T {
+        throw StochasticBackendError.invalidResponse("noop")
+    }
+}
+
+private actor NoopDuckTestSpeechInput: SpeechInputBackend {
+    nonisolated let backendName = "NoopDuckSTT"
+    func startListening(onEvent: @escaping @Sendable (SpeechInputEvent) -> Void) async throws {}
+    func stopListening() async {}
+    func cancel() async {}
+}
+
+private actor MockDuckTestSpeechOutput: SpeechOutputBackend {
+    nonisolated let backendName = "MockDuckTTS"
+    private(set) var isSpeaking: Bool = false
+    func speak(_ text: String, rate: Float?) async { isSpeaking = true }
+    func stopImmediately() async { isSpeaking = false }
+}
+
+private struct EmptyDuckTestSelectionCapture: SelectedTextCaptureProvider {
+    func captureSelectedText() async -> SelectedTextCaptureResult {
+        .empty(appName: "Safari")
+    }
+    func captureSelectedText(allowPasteboardFallback: Bool) async -> SelectedTextCaptureResult {
+        .empty(appName: "Safari")
+    }
+}
+
+@MainActor
+private final class NoopDuckTestSelectionObserver: SelectionChangeObserver {
+    func startObserving(onSelectionChange: @escaping @MainActor @Sendable (SelectionChangeEvent) -> Void) {}
+    func stopObserving() {}
 }
 
 private final class MockDualPathAECKernel: DualPathAECKernel, @unchecked Sendable {
@@ -770,6 +1044,16 @@ private final class MockDualPathAECKernel: DualPathAECKernel, @unchecked Sendabl
         }
         let full = mic.map { $0 * 0.1 }
         return DualPathAECBlockOutput(linearSamples: linear, fullSamples: full, erleDB: 12.0, delayMs: 24)
+    }
+}
+
+private final class LockedBoolBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Bool
+    init(_ initial: Bool) { self.stored = initial }
+    var value: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return stored }
+        set { lock.lock(); stored = newValue; lock.unlock() }
     }
 }
 

@@ -10,7 +10,8 @@ A local-model, voice-first macOS desktop agent inspired by OpenAI Skydive — bu
   - Measured on Skydive's verified 20-clip flagged benchmark (Release, solo ANE): **`1.72%` corpus WER (`4/233`)**, **`0/6` silence hallucinations**, **`0` context leaks**, **`9.5 ms` encoder / `3.4 ms` prefill / `113.3 ms` full p50**, **`495.7 MB` physical footprint / `797.4 MB` peak RSS**, and **`~528–530 MB` disk bundle** — converted directly from Hugging Face `CohereLabs/cohere-transcribe-2.0-nano` in pure Swift (`Cohere2NanoSafetensorsToCoreMLV2Converter`).
   - Legacy `WhisperCoreMLANEBackend` (`SKYDIVE_STT_ENGINE=whisper_ane`), `Qwen3ASRHybridBackend` (`SKYDIVE_STT_ENGINE=qwen3_ane`), and native macOS Apple `SpeechAnalyzer` (`SKYDIVE_STT_ENGINE=apple`) remain available as overrides/fallbacks.
 - **Supertonic 3 Pure-ANE TTS, Read Selected Text & Press-to-Bind Hotkeys**:
-  - Native on-device **Supertonic 3 TTS** converted from ONNX to CoreML V2 (`CPU_AND_NE`) with fast-first-chunk splitting, parallel ANE loading, menu bar voice selector & speed controls with live persistence, and Apple-native **Read Selected Text** reader mode (`Option+Shift+R`) with playback generation isolation.
+  - Native on-device **Supertonic 3 TTS** converted from ONNX to CoreML V2 (`CPU_AND_NE`) with fast-first-chunk splitting, parallel ANE loading, natural structure-aware pauses between headings/paragraphs/lists, live Reading Mode volume control (`0%–100%`), menu bar voice selector & speed controls with live persistence, and Apple-native **Read Selected Text** reader mode (`Option+Shift+R`) with playback generation isolation.
+  - **Universal Selective Background Audio Ducking** via Core Audio Process Tap (`CATapDescription` + `.mutedWhenTapped`) smoothly lowers other apps' audio during dictation and reading across MacBook speakers, Bluetooth A2DP (preserving stereo quality without dropping to HFP/SCO), USB DACs, and HDMI while keeping Skydive's own reading voice at full Reading Volume.
   - Interactive press-to-bind hotkey configuration for every action in the Menu Bar popover, plus single canonical app installation with local dev auto-downgrade protection.
 - **100% Local Stochastic LLM Stack (Unified Abstraction)** — with **Automatic Pressure-Aware Memory Management**:
   - Automatically probes and fails over across **Metal+ANE Single-Encoder (`Qwen3-1.7B-4bit`)**, **Apple `FoundationModels`** (`DynamicGenerationSchema`), **LM Studio** (`127.0.0.1:1234`), and **MLX / `fm serve`** (`127.0.0.1:8080`).
@@ -27,9 +28,9 @@ A local-model, voice-first macOS desktop agent inspired by OpenAI Skydive — bu
   - `Benchmarks/` is local-only and git-ignored, because flagged voice recordings and transcripts are saved there. Tests that need it are skipped when it is absent.
   - `skydive export-finetune` writes MLX-LM LoRA `train.jsonl` & `valid.jsonl` to fine-tune fast local models (`mlx-community/Qwen3-1.7B-4bit`, `Qwen3-4B-Instruct-2507-4bit`).
 
-## Download & Install (`v0.7.0`)
+## Download & Install (`v0.8.0`)
 
-Install Skydive `v0.7.0` (`.app`, `skydive` CLI, `qwen3_metal_single_encoder` & `libskydive_aec3` helpers, and default local models **Cohere Transcribe 2 Nano Pure-ANE** + **Qwen3-1.7B-4bit Metal+ANE** + **Supertonic 3 TTS Pure-ANE** + **Silero VAD v6.2**):
+Install Skydive `v0.8.0` (`.app`, `skydive` CLI, `qwen3_metal_single_encoder` & `libskydive_aec3` helpers, and default local models **Cohere Transcribe 2 Nano Pure-ANE** + **Qwen3-1.7B-4bit Metal+ANE** + **Supertonic 3 TTS Pure-ANE** + **Silero VAD v6.2**):
 
 ```bash
 # One-line standalone install — Releases (default; verifies SHA-256 and downloads default local models)
@@ -42,13 +43,13 @@ curl -fsSL https://github.com/F-Stuckmann/skydive/releases/download/nightly/inst
 ./scripts/build_release_bundle.sh
 ```
 
-### Direct Downloads (`v0.7.0`)
+### Direct Downloads (`v0.8.0`)
 
-- **Release Notes**: [Skydive v0.7.0](https://github.com/F-Stuckmann/skydive/releases/tag/v0.7.0) · [Latest Release](https://github.com/F-Stuckmann/skydive/releases/latest)
-- **macOS Disk Image (`.dmg`)**: [Skydive-v0.7.0-macos-arm64.dmg](https://github.com/F-Stuckmann/skydive/releases/download/v0.7.0/Skydive-v0.7.0-macos-arm64.dmg)
-- **macOS App Archive (`.zip`)**: [Skydive-v0.7.0-macos-arm64.zip](https://github.com/F-Stuckmann/skydive/releases/download/v0.7.0/Skydive-v0.7.0-macos-arm64.zip)
-- **Standalone Installer Script**: [install.sh](https://github.com/F-Stuckmann/skydive/releases/download/v0.7.0/install.sh)
-- **SHA-256 Checksums**: [SHA256SUMS.txt](https://github.com/F-Stuckmann/skydive/releases/download/v0.7.0/SHA256SUMS.txt)
+- **Release Notes**: [Skydive v0.8.0](https://github.com/F-Stuckmann/skydive/releases/tag/v0.8.0) · [Latest Release](https://github.com/F-Stuckmann/skydive/releases/latest)
+- **macOS Disk Image (`.dmg`)**: [Skydive-v0.8.0-macos-arm64.dmg](https://github.com/F-Stuckmann/skydive/releases/download/v0.8.0/Skydive-v0.8.0-macos-arm64.dmg)
+- **macOS App Archive (`.zip`)**: [Skydive-v0.8.0-macos-arm64.zip](https://github.com/F-Stuckmann/skydive/releases/download/v0.8.0/Skydive-v0.8.0-macos-arm64.zip)
+- **Standalone Installer Script**: [install.sh](https://github.com/F-Stuckmann/skydive/releases/download/v0.8.0/install.sh)
+- **SHA-256 Checksums**: [SHA256SUMS.txt](https://github.com/F-Stuckmann/skydive/releases/download/v0.8.0/SHA256SUMS.txt)
 
 Pick between two mutually exclusive channels under **Updates & Default Models** in the Menu Bar popover — **Releases** (tracks major and minor `vX.Y.0` GitHub releases only) or **Head (Nightly)** (always tracks `master` `HEAD`, auto-rebuilt on every push to `master` with automatic source-build fallback when Xcode Command Line Tools are installed) — updates install automatically over public HTTPS with no GitHub login or `git` required. You can also switch or check via CLI:
 

@@ -1126,6 +1126,7 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
         let perKeyboardEnabled = viewModel.hotkeyConfig.enablePerKeyboardOverrides
         let musicAECEnabled = viewModel.state.musicEchoCancellationEnabled
         let captureSysAudio = viewModel.state.captureSystemAudioForFlagging
+        let audioDuckingEnabled = viewModel.state.duckDuringDictation || viewModel.state.duckDuringReading
         let appleSpeechActive = viewModel.state.activeSpeechBackendName
             .localizedCaseInsensitiveContains("apple speech")
 
@@ -1189,6 +1190,7 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
                     perKeyboardOverridesEnabled: perKeyboardEnabled,
                     musicEchoCancellationEnabled: musicAECEnabled,
                     captureSystemAudioForFlagging: captureSysAudio,
+                    audioDuckingEnabled: audioDuckingEnabled,
                     appleSpeechFallbackActive: appleSpeechActive,
                     isTerminalRunning: isTerminalRunning,
                     dismissedOptionalPermissions: dismissed

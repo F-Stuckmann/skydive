@@ -78,17 +78,23 @@ public struct SpeechVoiceOption: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
-/// Canonical persistent voice & speed preferences shared across `Skydive.app`, `skydive` CLI,
+/// Canonical persistent voice, speed & volume preferences shared across `Skydive.app`, `skydive` CLI,
 /// and all `SpeechOutputBackend` implementations.
 public enum SpeechOutputPreferences {
     public static let voiceUserDefaultsKey = "skydive.speechOutputVoice"
     public static let speedUserDefaultsKey = "skydive.speechOutputSpeed"
+    public static let volumeUserDefaultsKey = "skydive.speechOutputVolume"
     public static let defaultVoice: String = Supertonic3ANEConfiguration.defaultVoice
     public static let defaultSpeed: Float = Supertonic3ANEConfiguration.defaultSpeed
+    public static let defaultVolume: Float = 1.0
     public static let minSpeed: Float = 0.50
     public static let maxSpeed: Float = 2.00
     public static let speedStep: Float = 0.05
     public static let speedPresets: [Float] = [0.80, 1.00, 1.05, 1.25, 1.50]
+    public static let minVolume: Float = 0.0
+    public static let maxVolume: Float = 1.0
+    public static let volumeStep: Float = 0.05
+    public static let volumePresets: [Float] = [0.25, 0.50, 0.75, 1.00]
 
     public static func normalizeVoice(_ raw: String?) -> String {
         let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -98,6 +104,11 @@ public enum SpeechOutputPreferences {
     public static func clampSpeed(_ raw: Float) -> Float {
         guard raw.isFinite else { return defaultSpeed }
         return max(minSpeed, min(maxSpeed, raw))
+    }
+
+    public static func clampVolume(_ raw: Float) -> Float {
+        guard raw.isFinite else { return defaultVolume }
+        return max(minVolume, min(maxVolume, raw))
     }
 
     public static func loadPersistedVoice(
@@ -129,6 +140,22 @@ public enum SpeechOutputPreferences {
         defaults.set(clampSpeed(speed), forKey: speedUserDefaultsKey)
     }
 
+    public static func loadPersistedVolume(
+        from defaults: UserDefaults = SkydivePreferences.sharedStore()
+    ) -> Float {
+        guard let raw = defaults.object(forKey: volumeUserDefaultsKey) as? NSNumber else {
+            return defaultVolume
+        }
+        return clampVolume(raw.floatValue)
+    }
+
+    public static func persistVolume(
+        _ volume: Float,
+        to defaults: UserDefaults = SkydivePreferences.sharedStore()
+    ) {
+        defaults.set(clampVolume(volume), forKey: volumeUserDefaultsKey)
+    }
+
     public static func resolveVoice(
         environment: [String: String] = ProcessInfo.processInfo.environment,
         defaults: UserDefaults = SkydivePreferences.sharedStore()
@@ -154,6 +181,20 @@ public enum SpeechOutputPreferences {
             return clampSpeed(parsed)
         }
         return loadPersistedSpeed(from: defaults)
+    }
+
+    public static func resolveVolume(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        defaults: UserDefaults = SkydivePreferences.sharedStore()
+    ) -> Float {
+        if let rawStr = environment["SKYDIVE_TTS_VOLUME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawStr.isEmpty,
+           let parsed = Float(rawStr),
+           parsed.isFinite
+        {
+            return clampVolume(parsed)
+        }
+        return loadPersistedVolume(from: defaults)
     }
 }
 
@@ -187,12 +228,14 @@ public protocol SpeechOutputBackend: Sendable {
     func prewarm() async
     func unloadModels() async
     func applyVoicePreferences(voice: String, speed: Float) async
+    func applyOutputVolume(_ volume: Float) async
 }
 
 extension SpeechOutputBackend {
     public func prewarm() async {}
     public func unloadModels() async {}
     public func applyVoicePreferences(voice: String, speed: Float) async {}
+    public func applyOutputVolume(_ volume: Float) async {}
 }
 
 /// Optional `@MainActor` refinement allowing zero-latency synchronous abort of active TTS playback
@@ -215,13 +258,16 @@ public final class AVSpeechOutputBackend: NSObject, MainActorSynchronouslyStoppa
     private let preferredVoiceIdentifier: String?
     private var currentRate: Float
     private var currentSpeed: Float = SpeechOutputPreferences.defaultSpeed
+    private var currentVolume: Float
 
     public init(
         preferredVoiceIdentifier: String? = nil,
-        defaultRate: Float = AVSpeechUtteranceDefaultSpeechRate * 1.06
+        defaultRate: Float = AVSpeechUtteranceDefaultSpeechRate * 1.06,
+        defaultVolume: Float = SpeechOutputPreferences.defaultVolume
     ) {
         self.preferredVoiceIdentifier = preferredVoiceIdentifier
         self.currentRate = defaultRate
+        self.currentVolume = SpeechOutputPreferences.clampVolume(defaultVolume)
         self.nameBox = LockedNameBox("macOS AVSpeechSynthesizer")
         super.init()
         self.synthesizer.delegate = self
@@ -236,11 +282,16 @@ public final class AVSpeechOutputBackend: NSObject, MainActorSynchronouslyStoppa
         self.nameBox.set("macOS AVSpeechSynthesizer (\(formattedSpeed))")
     }
 
+    public func applyOutputVolume(_ volume: Float) async {
+        self.currentVolume = SpeechOutputPreferences.clampVolume(volume)
+    }
+
     /// Builds structure-aware `AVSpeechUtterance` entries with `postUtteranceDelay` scaled by `speed`.
     public static func buildUtterances(
         for text: String,
         speed: Float,
         rate: Float,
+        volume: Float = SpeechOutputPreferences.defaultVolume,
         voice: AVSpeechSynthesisVoice?
     ) -> [AVSpeechUtterance] {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -250,9 +301,11 @@ public final class AVSpeechOutputBackend: NSObject, MainActorSynchronouslyStoppa
             maxCharacters: 400,
             firstChunkTargetCharacters: nil
         )
+        let clampedVolume = SpeechOutputPreferences.clampVolume(volume)
         return chunks.map { chunk in
             let utterance = AVSpeechUtterance(string: chunk.text)
             utterance.rate = rate
+            utterance.volume = clampedVolume
             utterance.voice = voice
             utterance.postUtteranceDelay = chunk.pauseAfterSeconds(atSpeed: speed)
             return utterance
@@ -284,6 +337,7 @@ public final class AVSpeechOutputBackend: NSObject, MainActorSynchronouslyStoppa
             for: trimmed,
             speed: currentSpeed,
             rate: rate ?? currentRate,
+            volume: currentVolume,
             voice: resolvedVoice
         )
         guard let last = utterances.last else { return }
@@ -355,6 +409,7 @@ public final class LocalHTTPNeuralTTSBackend: NSObject, MainActorSynchronouslySt
     private let model: String
     private var activeVoice: String
     private var activeSpeed: Float
+    private var activeVolume: Float
     private let fadeMs: Double
     private let maxChunkCharacters: Int
     private let firstChunkTargetCharacters: Int
@@ -380,6 +435,7 @@ public final class LocalHTTPNeuralTTSBackend: NSObject, MainActorSynchronouslySt
         model: String = LocalHTTPNeuralTTSBackend.defaultSupertonicModel,
         voice: String = LocalHTTPNeuralTTSBackend.defaultSupertonicVoice,
         speed: Float = SpeechOutputPreferences.defaultSpeed,
+        volume: Float = SpeechOutputPreferences.defaultVolume,
         fadeMs: Double = 6.0,
         maxChunkCharacters: Int = 140,
         firstChunkTargetCharacters: Int = 60,
@@ -389,8 +445,10 @@ public final class LocalHTTPNeuralTTSBackend: NSObject, MainActorSynchronouslySt
         self.model = model
         let normalizedVoice = SpeechOutputPreferences.normalizeVoice(voice)
         let clampedSpeed = SpeechOutputPreferences.clampSpeed(speed)
+        let clampedVolume = SpeechOutputPreferences.clampVolume(volume)
         self.activeVoice = normalizedVoice
         self.activeSpeed = clampedSpeed
+        self.activeVolume = clampedVolume
         self.fadeMs = fadeMs
         self.maxChunkCharacters = max(40, maxChunkCharacters)
         self.firstChunkTargetCharacters = max(24, min(firstChunkTargetCharacters, self.maxChunkCharacters))
@@ -407,6 +465,7 @@ public final class LocalHTTPNeuralTTSBackend: NSObject, MainActorSynchronouslySt
         model: String = LocalHTTPNeuralTTSBackend.defaultSupertonicModel,
         voice: String = LocalHTTPNeuralTTSBackend.defaultSupertonicVoice,
         speed: Float = SpeechOutputPreferences.defaultSpeed,
+        volume: Float = SpeechOutputPreferences.defaultVolume,
         fadeMs: Double = 6.0,
         maxChunkCharacters: Int = 140,
         firstChunkTargetCharacters: Int = 60,
@@ -419,8 +478,10 @@ public final class LocalHTTPNeuralTTSBackend: NSObject, MainActorSynchronouslySt
         self.model = model
         let normalizedVoice = SpeechOutputPreferences.normalizeVoice(voice)
         let clampedSpeed = SpeechOutputPreferences.clampSpeed(speed)
+        let clampedVolume = SpeechOutputPreferences.clampVolume(volume)
         self.activeVoice = normalizedVoice
         self.activeSpeed = clampedSpeed
+        self.activeVolume = clampedVolume
         self.fadeMs = fadeMs
         self.maxChunkCharacters = max(40, maxChunkCharacters)
         self.firstChunkTargetCharacters = max(24, min(firstChunkTargetCharacters, self.maxChunkCharacters))
@@ -448,6 +509,16 @@ public final class LocalHTTPNeuralTTSBackend: NSObject, MainActorSynchronouslySt
         await fallback.applyVoicePreferences(voice: normalizedVoice, speed: clampedSpeed)
     }
 
+    public func applyOutputVolume(_ volume: Float) async {
+        let clamped = SpeechOutputPreferences.clampVolume(volume)
+        self.activeVolume = clamped
+        self.player?.volume = clamped
+        self.preparedNextPlayer?.volume = clamped
+        await fallback.applyOutputVolume(clamped)
+    }
+
+    public var currentOutputVolume: Float { activeVolume }
+
     public static func makeFromEnvironment(
         _ env: [String: String] = ProcessInfo.processInfo.environment,
         defaults: UserDefaults = SkydivePreferences.sharedStore()
@@ -458,11 +529,14 @@ public final class LocalHTTPNeuralTTSBackend: NSObject, MainActorSynchronouslySt
         let model = env["SKYDIVE_TTS_MODEL"]?.trimmingCharacters(in: .whitespacesAndNewlines)
         let voice = SpeechOutputPreferences.resolveVoice(environment: env, defaults: defaults)
         let speed = SpeechOutputPreferences.resolveSpeed(environment: env, defaults: defaults)
+        let volume = SpeechOutputPreferences.resolveVolume(environment: env, defaults: defaults)
         return LocalHTTPNeuralTTSBackend(
             endpointURL: url,
             model: (model?.isEmpty == false) ? model! : defaultSupertonicModel,
             voice: voice,
-            speed: speed
+            speed: speed,
+            volume: volume,
+            fallback: AVSpeechOutputBackend(defaultVolume: volume)
         )
     }
 
@@ -588,6 +662,7 @@ public final class LocalHTTPNeuralTTSBackend: NSObject, MainActorSynchronouslySt
                             return data
                         }
                         let prepared = try? AVAudioPlayer(data: data)
+                        prepared?.volume = self.activeVolume
                         prepared?.prepareToPlay()
                         guard !Task.isCancelled, self.playbackGeneration == myGen else {
                             prepared?.stop()
@@ -703,6 +778,7 @@ public final class LocalHTTPNeuralTTSBackend: NSObject, MainActorSynchronouslySt
         }
         do {
             let audioPlayer = try (preparedPlayer ?? AVAudioPlayer(data: data))
+            audioPlayer.volume = self.activeVolume
             audioPlayer.delegate = self
             guard !Task.isCancelled, self.playbackGeneration == myGen else {
                 audioPlayer.stop()
@@ -902,6 +978,7 @@ public final class Supertonic3NativeANESpeechOutputBackend: NSObject, MainActorS
 
     private var activeVoice: String
     private var activeSpeed: Float
+    private var activeVolume: Float
     private let engineController: any Supertonic3ANEEngineControlling
     private let fallback: AVSpeechOutputBackend
     private let chunkPlayer: (@MainActor (Data, UInt64) async -> Void)?
@@ -921,12 +998,14 @@ public final class Supertonic3NativeANESpeechOutputBackend: NSObject, MainActorS
     public convenience init(
         configuration: Supertonic3ANEConfiguration,
         fallback: AVSpeechOutputBackend = AVSpeechOutputBackend(),
-        idleUnloadSeconds: TimeInterval? = SkydiveMemoryPolicy.default.ttsIdleUnloadSeconds
+        idleUnloadSeconds: TimeInterval? = SkydiveMemoryPolicy.default.ttsIdleUnloadSeconds,
+        volume: Float = SpeechOutputPreferences.defaultVolume
     ) {
         self.init(
             configuration: configuration,
             fallback: fallback,
             idleUnloadSeconds: idleUnloadSeconds,
+            volume: volume,
             engineController: Supertonic3ANEEngineActor(configuration: configuration)
         )
     }
@@ -935,6 +1014,7 @@ public final class Supertonic3NativeANESpeechOutputBackend: NSObject, MainActorS
         configuration: Supertonic3ANEConfiguration,
         fallback: AVSpeechOutputBackend = AVSpeechOutputBackend(),
         idleUnloadSeconds: TimeInterval? = SkydiveMemoryPolicy.default.ttsIdleUnloadSeconds,
+        volume: Float = SpeechOutputPreferences.defaultVolume,
         engineController: any Supertonic3ANEEngineControlling,
         testChunkPlayer: (@MainActor (Data, UInt64) async -> Void)? = nil,
         testPauseHandler: (@MainActor (Double, UInt64) async -> Void)? = nil
@@ -943,6 +1023,7 @@ public final class Supertonic3NativeANESpeechOutputBackend: NSObject, MainActorS
         self.idleUnloadSeconds = idleUnloadSeconds.map { max(0.05, $0) }
         self.activeVoice = SpeechOutputPreferences.normalizeVoice(configuration.voice)
         self.activeSpeed = SpeechOutputPreferences.clampSpeed(configuration.speed)
+        self.activeVolume = SpeechOutputPreferences.clampVolume(volume)
         self.nameBox = LockedNameBox(Self.formatBackendName(voice: self.activeVoice, speed: self.activeSpeed, variant: configuration.variant))
         self.engineController = engineController
         self.fallback = fallback
@@ -950,6 +1031,16 @@ public final class Supertonic3NativeANESpeechOutputBackend: NSObject, MainActorS
         self.pauseHandler = testPauseHandler
         super.init()
     }
+
+    public func applyOutputVolume(_ volume: Float) async {
+        let clamped = SpeechOutputPreferences.clampVolume(volume)
+        self.activeVolume = clamped
+        self.player?.volume = clamped
+        self.preparedNextPlayer?.volume = clamped
+        await fallback.applyOutputVolume(clamped)
+    }
+
+    public var currentOutputVolume: Float { activeVolume }
 
     private static func formatBackendName(voice: String, speed: Float, variant: Supertonic3ANEVariant) -> String {
         let variantSuffix = (variant == .w8) ? " · W8" : ""
@@ -1120,6 +1211,7 @@ public final class Supertonic3NativeANESpeechOutputBackend: NSObject, MainActorS
                             return res
                         }
                         let prepared = try? AVAudioPlayer(data: res.wavData)
+                        prepared?.volume = self.activeVolume
                         prepared?.prepareToPlay()
                         guard !Task.isCancelled, self.playbackGeneration == myGen else {
                             prepared?.stop()
@@ -1252,6 +1344,7 @@ public final class Supertonic3NativeANESpeechOutputBackend: NSObject, MainActorS
         }
         do {
             let audioPlayer = try (preparedPlayer ?? AVAudioPlayer(data: data))
+            audioPlayer.volume = self.activeVolume
             audioPlayer.delegate = self
             guard !Task.isCancelled, self.playbackGeneration == myGen else {
                 audioPlayer.stop()
@@ -1322,11 +1415,13 @@ public enum SpeechOutputBackendFactory {
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased() ?? ""
 
+        let volume = SpeechOutputPreferences.resolveVolume(environment: environment, defaults: defaults)
+
         if rawEngine == "apple" || rawEngine == "avspeech" {
             let speed = SpeechOutputPreferences.resolveSpeed(environment: environment, defaults: defaults)
             let mapped = AVSpeechUtteranceDefaultSpeechRate * (speed / SpeechOutputPreferences.defaultSpeed)
             let clamped = max(AVSpeechUtteranceMinimumSpeechRate, min(AVSpeechUtteranceMaximumSpeechRate, mapped))
-            return AVSpeechOutputBackend(defaultRate: clamped)
+            return AVSpeechOutputBackend(defaultRate: clamped, defaultVolume: volume)
         }
         if rawEngine == "http" || rawEngine == "daemon" {
             return LocalHTTPNeuralTTSBackend.makeFromEnvironment(environment, defaults: defaults)
@@ -1343,7 +1438,9 @@ public enum SpeechOutputBackendFactory {
         if let cfg = Supertonic3ANEConfiguration.fromEnvironment(environment, defaults: defaults) {
             return Supertonic3NativeANESpeechOutputBackend(
                 configuration: cfg,
-                idleUnloadSeconds: policy.ttsIdleUnloadSeconds
+                fallback: AVSpeechOutputBackend(defaultVolume: volume),
+                idleUnloadSeconds: policy.ttsIdleUnloadSeconds,
+                volume: volume
             )
         }
 

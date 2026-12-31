@@ -77,6 +77,7 @@ public struct SkydiveStateSnapshot: Sendable, Equatable {
     public var activeSpeechOutputBackendName: String
     public var speechVoice: String
     public var speechSpeed: Float
+    public var speechVolume: Float
     public var availableSpeechVoices: [SpeechVoiceOption]
     public var livePartialTranscript: String
     public var lastRawTranscript: String
@@ -103,6 +104,9 @@ public struct SkydiveStateSnapshot: Sendable, Equatable {
     public var captureSystemAudioForFlagging: Bool
     public var musicEchoCancellationEnabled: Bool
     public var musicEchoCancellationAvailable: Bool
+    public var duckDuringDictation: Bool
+    public var duckDuringReading: Bool
+    public var audioDuckLevel: Float
     public var memoryPressureLevel: SkydiveMemoryPressureLevel
     public var memoryUsage: SkydiveMemoryUsageSnapshot?
     public var lastTurnPerfSummary: String?
@@ -121,6 +125,7 @@ public struct SkydiveStateSnapshot: Sendable, Equatable {
         activeSpeechOutputBackendName: String = "Supertonic 3 Native ANE",
         speechVoice: String = SpeechOutputPreferences.defaultVoice,
         speechSpeed: Float = SpeechOutputPreferences.defaultSpeed,
+        speechVolume: Float = SpeechOutputPreferences.defaultVolume,
         availableSpeechVoices: [SpeechVoiceOption] = SpeechVoiceOption.supertonicDefaults,
         livePartialTranscript: String = "",
         lastRawTranscript: String = "",
@@ -147,6 +152,9 @@ public struct SkydiveStateSnapshot: Sendable, Equatable {
         captureSystemAudioForFlagging: Bool = true,
         musicEchoCancellationEnabled: Bool = true,
         musicEchoCancellationAvailable: Bool = false,
+        duckDuringDictation: Bool = SystemAudioDuckingPreferences.defaultDuckDuringDictation,
+        duckDuringReading: Bool = SystemAudioDuckingPreferences.defaultDuckDuringReading,
+        audioDuckLevel: Float = SystemAudioDuckingPreferences.defaultDuckLevel,
         memoryPressureLevel: SkydiveMemoryPressureLevel = .normal,
         memoryUsage: SkydiveMemoryUsageSnapshot? = nil,
         lastTurnPerfSummary: String? = nil
@@ -164,6 +172,7 @@ public struct SkydiveStateSnapshot: Sendable, Equatable {
         self.activeSpeechOutputBackendName = activeSpeechOutputBackendName
         self.speechVoice = SpeechOutputPreferences.normalizeVoice(speechVoice)
         self.speechSpeed = SpeechOutputPreferences.clampSpeed(speechSpeed)
+        self.speechVolume = SpeechOutputPreferences.clampVolume(speechVolume)
         self.availableSpeechVoices = availableSpeechVoices.isEmpty ? SpeechVoiceOption.supertonicDefaults : availableSpeechVoices
         self.livePartialTranscript = livePartialTranscript
         self.lastRawTranscript = lastRawTranscript
@@ -190,6 +199,9 @@ public struct SkydiveStateSnapshot: Sendable, Equatable {
         self.captureSystemAudioForFlagging = captureSystemAudioForFlagging
         self.musicEchoCancellationEnabled = musicEchoCancellationEnabled
         self.musicEchoCancellationAvailable = musicEchoCancellationAvailable
+        self.duckDuringDictation = duckDuringDictation
+        self.duckDuringReading = duckDuringReading
+        self.audioDuckLevel = SystemAudioDuckingPreferences.clampLevel(audioDuckLevel)
         self.memoryPressureLevel = memoryPressureLevel
         self.memoryUsage = memoryUsage
         self.lastTurnPerfSummary = lastTurnPerfSummary
@@ -348,6 +360,12 @@ public final class SkydiveOrchestrator {
     public private(set) var fsmContext: SkydiveFSMContext
     public private(set) var state: SkydiveStateSnapshot {
         didSet {
+            if state.isListening != oldValue.isListening {
+                audioDuckingCoordinator.setReasonActive(.dictation, active: state.isListening)
+            }
+            if state.isSpeaking != oldValue.isSpeaking {
+                audioDuckingCoordinator.setReasonActive(.reading, active: state.isSpeaking)
+            }
             onStateChange?(state)
         }
     }
@@ -362,6 +380,7 @@ public final class SkydiveOrchestrator {
     private var reader: StochasticContentReader
     private var speechInput: any SpeechInputBackend
     private var speechOutput: any SpeechOutputBackend
+    private let audioDuckingCoordinator: SystemAudioDuckingCoordinator
     private let selectedTextCapture: any SelectedTextCaptureProvider
     private let cursorInspector: any CursorInspector
     private let textInjector: any TextInjector
@@ -468,7 +487,15 @@ public final class SkydiveOrchestrator {
         initialMusicEchoCancellationAvailable: Bool = SonoraAEC3DynamicKernel.isLibraryAvailable(),
         initialSpeechVoice: String = SpeechOutputPreferences.defaultVoice,
         initialSpeechSpeed: Float = SpeechOutputPreferences.defaultSpeed,
+        initialSpeechVolume: Float = SpeechOutputPreferences.defaultVolume,
         initialAvailableSpeechVoices: [SpeechVoiceOption] = SpeechVoiceOption.supertonicDefaults,
+        initialDuckDuringDictation: Bool = SystemAudioDuckingPreferences.defaultDuckDuringDictation,
+        initialDuckDuringReading: Bool = SystemAudioDuckingPreferences.defaultDuckDuringReading,
+        initialAudioDuckLevel: Float = SystemAudioDuckingPreferences.defaultDuckLevel,
+        audioDuckingController: any SystemAudioDuckingControlling = NoopSystemAudioDuckingController(),
+        isSystemAudioDuckingPermitted: @escaping @Sendable () -> Bool = {
+            SkydivePermissionPreferences.isSystemAudioCaptureAllowed()
+        },
         memoryPolicy: SkydiveMemoryPolicy = .default,
         memoryPressureMonitor: (any MemoryPressureObserving)? = nil,
         nowProvider: @escaping @Sendable () -> Date = { Date() }
@@ -531,6 +558,13 @@ public final class SkydiveOrchestrator {
         self.vocabularyStore = vocabularyStore
         let initialGlossary = vocabularyStore.loadTerms()
         self.cachedUserGlossary = initialGlossary
+        self.audioDuckingCoordinator = SystemAudioDuckingCoordinator(
+            controller: audioDuckingController,
+            duckDuringDictation: initialDuckDuringDictation,
+            duckDuringReading: initialDuckDuringReading,
+            duckLevel: initialAudioDuckLevel,
+            isPermissionAllowed: isSystemAudioDuckingPermitted
+        )
         self.fsmContext = SkydiveFSMContext(mode: initialMode, phase: .idle, micActive: false)
         self.state = SkydiveStateSnapshot(
             mode: initialMode,
@@ -542,6 +576,7 @@ public final class SkydiveOrchestrator {
             activeSpeechOutputBackendName: speechOutput.backendName,
             speechVoice: initialSpeechVoice,
             speechSpeed: initialSpeechSpeed,
+            speechVolume: initialSpeechVolume,
             availableSpeechVoices: initialAvailableSpeechVoices,
             evalDatasetDirectoryPath: resolvedBenchmarksDir.path,
             customVocabularyTerms: initialGlossary,
@@ -551,6 +586,9 @@ public final class SkydiveOrchestrator {
             captureSystemAudioForFlagging: initialCaptureSystemAudioForFlagging,
             musicEchoCancellationEnabled: initialMusicEchoCancellationEnabled,
             musicEchoCancellationAvailable: initialMusicEchoCancellationAvailable,
+            duckDuringDictation: initialDuckDuringDictation,
+            duckDuringReading: initialDuckDuringReading,
+            audioDuckLevel: initialAudioDuckLevel,
             memoryPressureLevel: .normal
         )
     }
@@ -578,6 +616,10 @@ public final class SkydiveOrchestrator {
         )
         let speechVoice = SpeechOutputPreferences.resolveVoice(environment: env)
         let speechSpeed = SpeechOutputPreferences.resolveSpeed(environment: env)
+        let speechVolume = SpeechOutputPreferences.resolveVolume(environment: env)
+        let duckDictation = SystemAudioDuckingPreferences.isEnabledForDictation(environment: env)
+        let duckReading = SystemAudioDuckingPreferences.isEnabledForReading(environment: env)
+        let duckLevel = SystemAudioDuckingPreferences.loadLevel(environment: env)
         let availableVoices = SpeechVoiceOption.discoverInstalledVoices(
             in: Supertonic3ANEConfiguration.fromEnvironment(env)?.voiceStylesDirectoryURL
         )
@@ -646,7 +688,12 @@ public final class SkydiveOrchestrator {
             initialMusicEchoCancellationAvailable: SonoraAEC3DynamicKernel.isLibraryAvailable(environment: env),
             initialSpeechVoice: speechVoice,
             initialSpeechSpeed: speechSpeed,
+            initialSpeechVolume: speechVolume,
             initialAvailableSpeechVoices: availableVoices,
+            initialDuckDuringDictation: duckDictation,
+            initialDuckDuringReading: duckReading,
+            initialAudioDuckLevel: duckLevel,
+            audioDuckingController: CoreAudioSystemAudioDucker(),
             memoryPolicy: policy,
             memoryPressureMonitor: DispatchMemoryPressureMonitor()
         )
@@ -737,6 +784,7 @@ public final class SkydiveOrchestrator {
         stopMemoryPressureMonitoring()
         backgroundPrewarmTask?.cancel()
         backgroundPrewarmTask = nil
+        audioDuckingCoordinator.stopImmediately()
         invalidateReadingSessionSynchronously()
         backend.terminateImmediately()
         windowContextSummarizer?.terminateImmediately()
@@ -837,6 +885,51 @@ public final class SkydiveOrchestrator {
                 : "Music echo cancellation (AEC3) disabled"
         }
         SkydiveRuntimeLogger.shared.info("orchestrator", "musicEchoCancellationEnabled -> \(enabled)")
+    }
+
+    public func setDuckDuringDictation(
+        _ enabled: Bool,
+        persistTo defaults: UserDefaults? = SkydivePreferences.sharedStore()
+    ) {
+        state.duckDuringDictation = enabled
+        if let defaults {
+            SystemAudioDuckingPreferences.persistDuckDuringDictation(enabled, to: defaults)
+        }
+        audioDuckingCoordinator.updatePreferences(duckDuringDictation: enabled)
+        state.lastOverlayMessage = enabled
+            ? "Duck background audio while dictating"
+            : "Dictation audio ducking disabled"
+        SkydiveRuntimeLogger.shared.info("audio.duck", "duckDuringDictation -> \(enabled)")
+    }
+
+    public func setDuckDuringReading(
+        _ enabled: Bool,
+        persistTo defaults: UserDefaults? = SkydivePreferences.sharedStore()
+    ) {
+        state.duckDuringReading = enabled
+        if let defaults {
+            SystemAudioDuckingPreferences.persistDuckDuringReading(enabled, to: defaults)
+        }
+        audioDuckingCoordinator.updatePreferences(duckDuringReading: enabled)
+        state.lastOverlayMessage = enabled
+            ? "Duck background audio while reading"
+            : "Reading audio ducking disabled"
+        SkydiveRuntimeLogger.shared.info("audio.duck", "duckDuringReading -> \(enabled)")
+    }
+
+    public func setAudioDuckLevel(
+        _ level: Float,
+        persistTo defaults: UserDefaults? = SkydivePreferences.sharedStore()
+    ) {
+        let clamped = SystemAudioDuckingPreferences.clampLevel(level)
+        state.audioDuckLevel = clamped
+        if let defaults {
+            SystemAudioDuckingPreferences.persistLevel(clamped, to: defaults)
+        }
+        audioDuckingCoordinator.updatePreferences(duckLevel: clamped)
+        let pct = Int((clamped * 100.0).rounded())
+        state.lastOverlayMessage = "Background duck level set to \(pct)%"
+        SkydiveRuntimeLogger.shared.info("audio.duck", "audioDuckLevel -> \(pct)%")
     }
 
     public func setCaptureSystemAudioForFlagging(
@@ -1383,6 +1476,7 @@ public final class SkydiveOrchestrator {
             memoryPolicy: policy
         )
         await newSpeechOutput.applyVoicePreferences(voice: state.speechVoice, speed: state.speechSpeed)
+        await newSpeechOutput.applyOutputVolume(state.speechVolume)
         self.state.availableSpeechVoices = SpeechVoiceOption.discoverInstalledVoices(
             in: Supertonic3ANEConfiguration.fromEnvironment(environment)?.voiceStylesDirectoryURL
         )
@@ -2975,6 +3069,25 @@ public final class SkydiveOrchestrator {
             guard let self else { return }
             await self.speechOutput.applyVoicePreferences(voice: voice, speed: clamped)
             self.state.activeSpeechOutputBackendName = self.speechOutput.backendName
+        }
+    }
+
+    /// Sets the active TTS reading volume (0.0–1.0) live across backends and optionally persists it.
+    public func setSpeechVolume(
+        _ volume: Float,
+        persistTo defaults: UserDefaults? = SkydivePreferences.sharedStore()
+    ) {
+        let clamped = SpeechOutputPreferences.clampVolume(volume)
+        state.speechVolume = clamped
+        if let defaults {
+            SpeechOutputPreferences.persistVolume(clamped, to: defaults)
+        }
+        let pct = Int((clamped * 100.0).rounded())
+        state.lastOverlayMessage = "Reading volume set to \(pct)%"
+        SkydiveRuntimeLogger.shared.info("tts", "volume -> \(pct)%")
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.speechOutput.applyOutputVolume(clamped)
         }
     }
 

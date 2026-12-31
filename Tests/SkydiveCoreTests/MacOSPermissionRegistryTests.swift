@@ -494,4 +494,33 @@ final class MacOSPermissionRegistryTests: XCTestCase {
             }
         }
     }
+
+    func testAudioDuckingSurfacesSystemAudioRecordingPermission() {
+        let signals = MacOSRawPermissionSignals(systemAudioRecordedState: .notRequested)
+
+        // When AEC3, flagging, AND ducking are all off -> not required
+        let allOff = SkydivePermissionSnapshot.resolve(
+            signals: signals,
+            policy: SkydivePermissionPolicyContext(
+                musicEchoCancellationEnabled: false,
+                captureSystemAudioForFlagging: false,
+                audioDuckingEnabled: false
+            )
+        )
+        XCTAssertEqual(allOff.status(for: .systemAudioRecording), .notRequired)
+
+        // When ONLY audioDuckingEnabled is true -> surfaced in menu bar as notDetermined
+        let duckOnly = SkydivePermissionSnapshot.resolve(
+            signals: signals,
+            policy: SkydivePermissionPolicyContext(
+                musicEchoCancellationEnabled: false,
+                captureSystemAudioForFlagging: false,
+                audioDuckingEnabled: true
+            )
+        )
+        let entry = duckOnly.entry(for: .systemAudioRecording)
+        XCTAssertEqual(entry.status, .notDetermined)
+        XCTAssertTrue(entry.shouldSurfaceInMenuBar)
+        XCTAssertTrue(entry.detail.localizedCaseInsensitiveContains("ducking"))
+    }
 }

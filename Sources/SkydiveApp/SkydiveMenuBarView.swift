@@ -18,6 +18,8 @@ public struct SkydiveMenuBarView: View {
 
     @State private var expectedTranscriptDraft: String = ""
     @State private var dismissedFlagBannerID: String?
+    @State private var speechVolumeDraft: Double = Double(SpeechOutputPreferences.defaultVolume)
+    @State private var isEditingVolumeSlider: Bool = false
     @State private var screenVisibleHeight: Double?
     @State private var measuredBodyHeight: CGFloat = 0
 
@@ -118,6 +120,9 @@ public struct SkydiveMenuBarView: View {
                     }
                     primaryToggleButton
                     readerQuickButton
+                    if viewModel.state.isSpeaking || viewModel.state.isAutoReadSelectionEnabled {
+                        compactReadingVolumeRow
+                    }
                     transcriptSection
                     if let bundle = activeFlaggedBannerBundle {
                         flaggedEvalDatasetBanner(bundle: bundle)
@@ -145,9 +150,15 @@ public struct SkydiveMenuBarView: View {
         .frame(width: CGFloat(MenuBarPopoverSizingPolicy.popoverWidth))
         .onAppear {
             screenVisibleHeight = activeScreenForCursor().map { Double($0.visibleFrame.height) }
+            speechVolumeDraft = Double(viewModel.state.speechVolume)
             onRefreshPermissions()
             Task {
                 _ = await viewModel.orchestrator.purgeExpiredUnflaggedTranscriptionsIfNeeded()
+            }
+        }
+        .onChange(of: viewModel.state.speechVolume) { _, newValue in
+            if !isEditingVolumeSlider {
+                speechVolumeDraft = Double(newValue)
             }
         }
         .onChange(of: viewModel.state.lastFlaggedBundle?.interactionID) { _, newID in
@@ -425,6 +436,40 @@ public struct SkydiveMenuBarView: View {
         .buttonStyle(.bordered)
         .tint(isReaderActive ? .orange : .secondary)
         .controlSize(.small)
+    }
+
+    private var compactReadingVolumeRow: some View {
+        let clamped = SpeechOutputPreferences.clampVolume(Float(speechVolumeDraft))
+        let pct = Int((clamped * 100.0).rounded())
+        return HStack(spacing: 7) {
+            Image(systemName: pct == 0 ? "speaker.slash.fill" : "speaker.wave.1.fill")
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+                .frame(width: 14)
+            Slider(
+                value: Binding(
+                    get: { speechVolumeDraft },
+                    set: { newValue in
+                        speechVolumeDraft = newValue
+                        viewModel.orchestrator.setSpeechVolume(
+                            SpeechOutputPreferences.clampVolume(Float(newValue))
+                        )
+                    }
+                ),
+                in: Double(SpeechOutputPreferences.minVolume)...Double(SpeechOutputPreferences.maxVolume),
+                step: Double(SpeechOutputPreferences.volumeStep),
+                onEditingChanged: { editing in
+                    isEditingVolumeSlider = editing
+                }
+            )
+            .controlSize(.mini)
+            Text("\(pct)%")
+                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .frame(width: 32, alignment: .trailing)
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
     }
 
     // MARK: - Live / Last Transcript Card
