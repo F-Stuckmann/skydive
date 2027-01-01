@@ -241,20 +241,17 @@ public struct SystemAudioDuckingTapConfiguration: Sendable, Equatable {
     public let tapDriftCompensation: Bool
     public let tapAutoStart: Bool
     public let includeClockDeviceKey: Bool
-    public let initialMuteBehaviorIsUnmuted: Bool
 
     public init(
         useDeviceStreamTap: Bool,
         tapDriftCompensation: Bool,
         tapAutoStart: Bool,
-        includeClockDeviceKey: Bool,
-        initialMuteBehaviorIsUnmuted: Bool
+        includeClockDeviceKey: Bool
     ) {
         self.useDeviceStreamTap = useDeviceStreamTap
         self.tapDriftCompensation = tapDriftCompensation
         self.tapAutoStart = tapAutoStart
         self.includeClockDeviceKey = includeClockDeviceKey
-        self.initialMuteBehaviorIsUnmuted = initialMuteBehaviorIsUnmuted
     }
 
     public static func resolve(
@@ -267,8 +264,7 @@ public struct SystemAudioDuckingTapConfiguration: Sendable, Equatable {
             useDeviceStreamTap: useDeviceStreamTap,
             tapDriftCompensation: !useDeviceStreamTap,
             tapAutoStart: false,
-            includeClockDeviceKey: false,
-            initialMuteBehaviorIsUnmuted: true
+            includeClockDeviceKey: false
         )
     }
 
@@ -305,32 +301,20 @@ public struct SystemAudioDuckingTapConfiguration: Sendable, Equatable {
     }
 }
 
-/// Lock-free real-time render mode shared between `lifecycleQueue` and the Core Audio IOProc.
-public enum SystemAudioDuckingRenderMode: UInt32, Sendable, Equatable {
-    /// Phase 1: tap is `.unmuted` and IOProc outputs pure silence while priming buffers.
-    case primingSilent = 0
-    /// Phase 2: tap is `.mutedWhenTapped` and IOProc renders smooth gain-ramped audio.
-    case activePassThrough = 1
-}
-
-/// Pure, deterministic state machine governing 2-phase arming (`.unmuted` prime -> `.mutedWhenTapped`),
-/// warm-idle keep-alive, output-device rebinding, and sleep/shutdown teardown.
+/// Pure, deterministic state machine governing direct-muted cold start, warm-idle keep-alive,
+/// output-device rebinding, and sleep/shutdown teardown.
 public struct SystemAudioDuckingArmingStateMachine: Sendable, Equatable {
-    public static let defaultPrimingCallbackThreshold: Int = 2
-    public static let defaultPrimingTimeoutSeconds: Double = 0.08
     public static let defaultReleaseRampGuardSeconds: Double = 0.28
 
     public enum State: Sendable, Equatable {
         case idle
-        case priming(generation: UInt64, validCallbacks: Int, targetGain: Float)
         case ducked(generation: UInt64, targetGain: Float)
         case warmIdle(generation: UInt64)
     }
 
     public enum Action: Sendable, Equatable {
         case none
-        case startColdPriming(generation: UInt64, targetGain: Float)
-        case promoteToMutedWhenTapped(generation: UInt64, targetGain: Float)
+        case startCold(generation: UInt64, targetGain: Float)
         case updateActiveTargetGain(Float)
         case activateWarmImmediate(targetGain: Float)
         case rampToUnityAndScheduleTeardown(generation: UInt64, delaySeconds: Double)
@@ -338,14 +322,11 @@ public struct SystemAudioDuckingArmingStateMachine: Sendable, Equatable {
         case teardownImmediately
     }
 
-    public let primingCallbackThreshold: Int
     public private(set) var state: State = .idle
     private var nextGeneration: UInt64 = 0
     private var pendingTeardownGeneration: UInt64?
 
-    public init(primingCallbackThreshold: Int = SystemAudioDuckingArmingStateMachine.defaultPrimingCallbackThreshold) {
-        self.primingCallbackThreshold = max(1, primingCallbackThreshold)
-    }
+    public init() {}
 
     public mutating func requestDuck(targetGain: Float) -> Action {
         let clamped = SystemAudioDuckingPreferences.clampLevel(targetGain)
@@ -354,11 +335,8 @@ public struct SystemAudioDuckingArmingStateMachine: Sendable, Equatable {
         case .idle:
             nextGeneration &+= 1
             let gen = nextGeneration
-            state = .priming(generation: gen, validCallbacks: 0, targetGain: clamped)
-            return .startColdPriming(generation: gen, targetGain: clamped)
-        case .priming(let gen, let count, _):
-            state = .priming(generation: gen, validCallbacks: count, targetGain: clamped)
-            return .none
+            state = .ducked(generation: gen, targetGain: clamped)
+            return .startCold(generation: gen, targetGain: clamped)
         case .ducked(let gen, _):
             state = .ducked(generation: gen, targetGain: clamped)
             return .updateActiveTargetGain(clamped)
@@ -371,9 +349,6 @@ public struct SystemAudioDuckingArmingStateMachine: Sendable, Equatable {
     public mutating func updateTargetGain(_ targetGain: Float) -> Action {
         let clamped = SystemAudioDuckingPreferences.clampLevel(targetGain)
         switch state {
-        case .priming(let gen, let count, _):
-            state = .priming(generation: gen, validCallbacks: count, targetGain: clamped)
-            return .none
         case .ducked(let gen, _):
             state = .ducked(generation: gen, targetGain: clamped)
             return .updateActiveTargetGain(clamped)
@@ -382,41 +357,11 @@ public struct SystemAudioDuckingArmingStateMachine: Sendable, Equatable {
         }
     }
 
-    public mutating func observePrimingCallback(generation: UInt64, hasValidInputBuffer: Bool) -> Action {
-        guard hasValidInputBuffer,
-              case .priming(let activeGen, let count, let targetGain) = state,
-              activeGen == generation
-        else {
-            return .none
-        }
-        let updatedCount = count + 1
-        if updatedCount >= primingCallbackThreshold {
-            state = .ducked(generation: activeGen, targetGain: targetGain)
-            return .promoteToMutedWhenTapped(generation: activeGen, targetGain: targetGain)
-        }
-        state = .priming(generation: activeGen, validCallbacks: updatedCount, targetGain: targetGain)
-        return .none
-    }
-
-    public mutating func primingTimeoutFired(generation: UInt64) -> Action {
-        guard case .priming(let activeGen, _, let targetGain) = state,
-              activeGen == generation
-        else {
-            return .none
-        }
-        state = .ducked(generation: activeGen, targetGain: targetGain)
-        return .promoteToMutedWhenTapped(generation: activeGen, targetGain: targetGain)
-    }
-
     public mutating func requestRelease(warmIdleTTLSeconds: Double) -> Action {
         let safeTTL = SystemAudioDuckingPreferences.clampWarmIdleTTLSeconds(warmIdleTTLSeconds)
         switch state {
         case .idle:
             return .none
-        case .priming:
-            state = .idle
-            pendingTeardownGeneration = nil
-            return .teardownImmediately
         case .ducked(let gen, _):
             if safeTTL > 0 {
                 state = .warmIdle(generation: gen)
@@ -464,11 +409,11 @@ public struct SystemAudioDuckingArmingStateMachine: Sendable, Equatable {
             state = .idle
             pendingTeardownGeneration = nil
             return .teardownImmediately
-        case .priming(_, _, let targetGain), .ducked(_, let targetGain):
+        case .ducked(_, let targetGain):
             nextGeneration &+= 1
             let newGen = nextGeneration
             pendingTeardownGeneration = nil
-            state = .priming(generation: newGen, validCallbacks: 0, targetGain: targetGain)
+            state = .ducked(generation: newGen, targetGain: targetGain)
             return .rebindActiveDevice(generation: newGen, targetGain: targetGain)
         }
     }
@@ -591,14 +536,15 @@ public final class SystemAudioDuckingCoordinator {
 }
 
 /// Universal macOS selective background audio ducker powered by a stream-matched Core Audio Process Tap
-/// (`CATapDescription` with 2-phase `.unmuted` priming -> `.mutedWhenTapped`) feeding a private
-/// output-only `AudioAggregateDevice` with warm-idle keep-alive and a lock-free real-time IOProc.
+/// (`CATapDescription` created directly with `.mutedWhenTapped`) feeding a private output-only
+/// `AudioAggregateDevice` with warm-idle keep-alive and a lock-free real-time IOProc.
 ///
 /// - Excludes Skydive's own process so Skydive TTS plays cleanly at 100% of Reading Volume.
 /// - Attaches ONLY the default output device (never any input device), keeping Bluetooth headphones
 ///   in full-quality stereo A2DP without dropping to mono HFP/SCO.
-/// - Phase 1 starts the tap `.unmuted` while the IOProc outputs silence until primed buffers arrive;
-///   Phase 2 atomically flips the tap to `.mutedWhenTapped` and smoothly ramps gain `1.0 -> duckLevel`.
+/// - Starts directly with `.mutedWhenTapped` so Core Audio activates the tap atomically when
+///   `AudioDeviceStart` begins reading, avoiding any blocking `kAudioTapPropertyDescription` IPC
+///   silence gap, while callback #1 renders smoothly from `1.0 -> duckLevel`.
 /// - Keeps the stream-matched tap alive in unity passthrough (`gain = 1.0`) during a configurable
 ///   warm-idle TTL (default `60 s`) so subsequent enables are zero-HAL-call atomic gain ramps.
 /// - Rebinds automatically whenever `kAudioHardwarePropertyDefaultOutputDevice` changes and tears
@@ -606,37 +552,26 @@ public final class SystemAudioDuckingCoordinator {
 public final class CoreAudioSystemAudioDucker: SystemAudioDuckingControlling, @unchecked Sendable {
     /// Lock-free state shared between `lifecycleQueue` and the serialized Core Audio IOProc thread.
     private final class RealtimeDuckingRenderState: @unchecked Sendable {
-        let renderMode = Atomic<UInt32>(SystemAudioDuckingRenderMode.primingSilent.rawValue)
         let targetGainBits: Atomic<UInt32>
         let currentGainBits: Atomic<UInt32>
-        let primedCallbacks = Atomic<Int>(0)
-        let primeSignaled = Atomic<Bool>(false)
 
         // Strictly owned by Core Audio's serialized IOProc thread.
         var ramp: SystemAudioDuckingGainRamp
 
         let tapStartBufferIndex: Int
         let sampleRate: Double
-        let primingThreshold: Int
-        let primeSignalSource: DispatchSourceUserDataAdd
 
         init(
-            initialMode: SystemAudioDuckingRenderMode,
             initialGain: Float,
             targetGain: Float,
             tapStartBufferIndex: Int,
-            sampleRate: Double,
-            primingThreshold: Int,
-            primeSignalSource: DispatchSourceUserDataAdd
+            sampleRate: Double
         ) {
-            self.renderMode.store(initialMode.rawValue, ordering: .relaxed)
             self.targetGainBits = Atomic<UInt32>(targetGain.bitPattern)
             self.currentGainBits = Atomic<UInt32>(initialGain.bitPattern)
             self.ramp = SystemAudioDuckingGainRamp(initialGain: initialGain, targetGain: targetGain)
             self.tapStartBufferIndex = tapStartBufferIndex
             self.sampleRate = sampleRate
-            self.primingThreshold = max(1, primingThreshold)
-            self.primeSignalSource = primeSignalSource
         }
     }
 
@@ -646,20 +581,15 @@ public final class CoreAudioSystemAudioDucker: SystemAudioDuckingControlling, @u
     // Strictly owned by `lifecycleQueue`.
     private var stateMachine = SystemAudioDuckingArmingStateMachine()
     private var tapID: AudioObjectID = kAudioObjectUnknown
-    private var activeTapDescriptionAny: AnyObject?
-    private var activeTapConfig: SystemAudioDuckingTapConfiguration?
     private var aggregateDeviceID: AudioObjectID = kAudioObjectUnknown
     private var ioProcID: AudioDeviceIOProcID?
     private var boundOutputDeviceID: AudioObjectID = kAudioObjectUnknown
     private var outputDeviceListenerBlock: AudioObjectPropertyListenerBlock?
     private var sleepObserverToken: (any NSObjectProtocol)?
-    private var primeSignalSource: DispatchSourceUserDataAdd?
     private var activeRenderState: RealtimeDuckingRenderState?
     private var isStarted: Bool = false
     private var activeGeneration: UInt64 = 0
-    private var primingStartedAtHostTime: CFAbsoluteTime = 0
     private var pendingReleaseWorkItem: DispatchWorkItem?
-    private var pendingPrimeTimeoutWorkItem: DispatchWorkItem?
 
     public init(warmIdleTTLSeconds: Double = SystemAudioDuckingPreferences.loadWarmIdleTTLSeconds()) {
         self.warmIdleTTLSeconds = SystemAudioDuckingPreferences.clampWarmIdleTTLSeconds(warmIdleTTLSeconds)
@@ -706,15 +636,12 @@ public final class CoreAudioSystemAudioDucker: SystemAudioDuckingControlling, @u
         switch action {
         case .none:
             break
-        case .startColdPriming(let generation, let targetGain):
+        case .startCold(let generation, let targetGain):
             startOnActiveOutputDeviceLocked(
                 generation: generation,
                 initialGain: 1.0,
-                targetGain: targetGain,
-                startDirectlyMuted: false
+                targetGain: targetGain
             )
-        case .promoteToMutedWhenTapped(let generation, let targetGain):
-            promoteTapToMutedWhenTappedLocked(generation: generation, targetGain: targetGain)
         case .updateActiveTargetGain(let targetGain):
             activeRenderState?.targetGainBits.store(targetGain.bitPattern, ordering: .relaxed)
         case .activateWarmImmediate(let targetGain):
@@ -723,20 +650,17 @@ public final class CoreAudioSystemAudioDucker: SystemAudioDuckingControlling, @u
                 startOnActiveOutputDeviceLocked(
                     generation: gen,
                     initialGain: 1.0,
-                    targetGain: targetGain,
-                    startDirectlyMuted: false
+                    targetGain: targetGain
                 )
                 return
             }
             cancelPendingReleaseLocked()
             renderState.targetGainBits.store(targetGain.bitPattern, ordering: .relaxed)
-            renderState.renderMode.store(SystemAudioDuckingRenderMode.activePassThrough.rawValue, ordering: .releasing)
             SkydiveRuntimeLogger.shared.info(
                 "audio.duck",
                 String(format: "ducking activated (warm) target=%.2f", targetGain)
             )
         case .rampToUnityAndScheduleTeardown(let generation, let delaySeconds):
-            cancelPendingPrimeTimeoutLocked()
             cancelPendingReleaseLocked()
             activeRenderState?.targetGainBits.store(Float(1.0).bitPattern, ordering: .relaxed)
             let workItem = DispatchWorkItem { [weak self] in
@@ -754,35 +678,11 @@ public final class CoreAudioSystemAudioDucker: SystemAudioDuckingControlling, @u
             startOnActiveOutputDeviceLocked(
                 generation: generation,
                 initialGain: currentGain,
-                targetGain: targetGain,
-                startDirectlyMuted: false
+                targetGain: targetGain
             )
         case .teardownImmediately:
             teardownLocked()
         }
-    }
-
-    private func handlePrimingReadyLocked(generation: UInt64) {
-        guard generation == activeGeneration, isStarted, let renderState = activeRenderState else { return }
-        let threshold = stateMachine.primingCallbackThreshold
-        var action: SystemAudioDuckingArmingStateMachine.Action = .none
-        let observed = max(1, renderState.primedCallbacks.load(ordering: .relaxed))
-        let iterations = min(threshold, observed)
-        for _ in 0..<iterations {
-            let next = stateMachine.observePrimingCallback(generation: generation, hasValidInputBuffer: true)
-            if next != .none {
-                action = next
-                break
-            }
-        }
-        applyStateActionLocked(action)
-    }
-
-    private func handlePrimingTimeoutLocked(generation: UInt64) {
-        guard generation == activeGeneration else { return }
-        pendingPrimeTimeoutWorkItem = nil
-        let action = stateMachine.primingTimeoutFired(generation: generation)
-        applyStateActionLocked(action)
     }
 
     private func cancelPendingReleaseLocked() {
@@ -790,18 +690,12 @@ public final class CoreAudioSystemAudioDucker: SystemAudioDuckingControlling, @u
         pendingReleaseWorkItem = nil
     }
 
-    private func cancelPendingPrimeTimeoutLocked() {
-        pendingPrimeTimeoutWorkItem?.cancel()
-        pendingPrimeTimeoutWorkItem = nil
-    }
-
     // MARK: - Core Audio Tap + Output-Only Aggregate Lifecycle (lifecycleQueue only)
 
     private func startOnActiveOutputDeviceLocked(
         generation: UInt64,
         initialGain: Float,
-        targetGain: Float,
-        startDirectlyMuted: Bool
+        targetGain: Float
     ) {
         guard #available(macOS 14.2, *) else {
             SkydiveRuntimeLogger.shared.warn("audio.duck", "CoreAudio Process Tap requires macOS 14.2+")
@@ -809,6 +703,7 @@ public final class CoreAudioSystemAudioDucker: SystemAudioDuckingControlling, @u
             return
         }
 
+        let startAt = CFAbsoluteTimeGetCurrent()
         teardownLocked()
         activeGeneration = generation
 
@@ -845,9 +740,6 @@ public final class CoreAudioSystemAudioDucker: SystemAudioDuckingControlling, @u
             outputStreamCount: outputStreamCount
         )
         let excludedProcesses: [AudioObjectID] = (selfProcessObjectID != kAudioObjectUnknown) ? [selfProcessObjectID] : []
-        let initialMuteBehavior: CATapMuteBehavior = (startDirectlyMuted || !effectiveConfig.initialMuteBehaviorIsUnmuted)
-            ? .mutedWhenTapped
-            : .unmuted
 
         func makeTapDescription(config: SystemAudioDuckingTapConfiguration) -> CATapDescription {
             let desc: CATapDescription
@@ -866,7 +758,7 @@ public final class CoreAudioSystemAudioDucker: SystemAudioDuckingControlling, @u
             }
             desc.name = "Skydive Background Audio Ducker"
             desc.isPrivate = true
-            desc.muteBehavior = initialMuteBehavior
+            desc.muteBehavior = .mutedWhenTapped
             return desc
         }
 
@@ -896,8 +788,6 @@ public final class CoreAudioSystemAudioDucker: SystemAudioDuckingControlling, @u
             return
         }
         tapID = createdTapID
-        activeTapDescriptionAny = tapDescription
-        activeTapConfig = effectiveConfig
 
         // Skip any input streams owned by combo USB headsets so the IOProc reads ONLY the Process Tap.
         let subDeviceInputBufferCount = Self.queryStreamCount(
@@ -933,25 +823,11 @@ public final class CoreAudioSystemAudioDucker: SystemAudioDuckingControlling, @u
             outputDeviceID: outputDeviceID
         )
 
-        let signalSource = DispatchSource.makeUserDataAddSource(queue: lifecycleQueue)
-        signalSource.setEventHandler { [weak self] in
-            self?.handlePrimingReadyLocked(generation: generation)
-        }
-        signalSource.resume()
-        primeSignalSource = signalSource
-
-        let startMode: SystemAudioDuckingRenderMode = (initialMuteBehavior == .mutedWhenTapped)
-            ? .activePassThrough
-            : .primingSilent
-        let rampTarget: Float = (startMode == .primingSilent) ? initialGain : targetGain
         let renderState = RealtimeDuckingRenderState(
-            initialMode: startMode,
             initialGain: initialGain,
-            targetGain: rampTarget,
+            targetGain: targetGain,
             tapStartBufferIndex: subDeviceInputBufferCount,
-            sampleRate: nominalSampleRate,
-            primingThreshold: stateMachine.primingCallbackThreshold,
-            primeSignalSource: signalSource
+            sampleRate: nominalSampleRate
         )
         activeRenderState = renderState
 
@@ -974,7 +850,6 @@ public final class CoreAudioSystemAudioDucker: SystemAudioDuckingControlling, @u
         }
         ioProcID = procID
 
-        primingStartedAtHostTime = CFAbsoluteTimeGetCurrent()
         let startStatus = AudioDeviceStart(createdAggID, procID)
         guard startStatus == noErr else {
             SkydiveRuntimeLogger.shared.warn(
@@ -991,103 +866,27 @@ public final class CoreAudioSystemAudioDucker: SystemAudioDuckingControlling, @u
         installDefaultOutputListenerLocked()
         installSystemSleepObserverLocked()
 
-        if startMode == .primingSilent {
-            let timeoutItem = DispatchWorkItem { [weak self] in
-                self?.handlePrimingTimeoutLocked(generation: generation)
-            }
-            pendingPrimeTimeoutWorkItem = timeoutItem
-            lifecycleQueue.asyncAfter(
-                deadline: .now() + SystemAudioDuckingArmingStateMachine.defaultPrimingTimeoutSeconds,
-                execute: timeoutItem
-            )
-        }
-
+        let startMs = max(0.0, (CFAbsoluteTimeGetCurrent() - startAt) * 1000.0)
         SkydiveRuntimeLogger.shared.info(
             "audio.duck",
             String(
-                format: "ducking started gen=%llu devID=%u uid=\"%@\" streamMatched=%d mode=%@ skipInBufs=%d rate=%.0f target=%.2f warmTTL=%.0fs",
+                format: "ducking started gen=%llu devID=%u uid=\"%@\" streamMatched=%d skipInBufs=%d rate=%.0f target=%.2f warmTTL=%.0fs startMs=%.1f",
                 generation,
                 outputDeviceID,
                 outputDeviceUID,
                 effectiveConfig.useDeviceStreamTap ? 1 : 0,
-                startMode == .primingSilent ? "priming" : "direct_muted",
                 subDeviceInputBufferCount,
                 nominalSampleRate,
                 targetGain,
-                warmIdleTTLSeconds
-            )
-        )
-    }
-
-    private func promoteTapToMutedWhenTappedLocked(generation: UInt64, targetGain: Float) {
-        guard #available(macOS 14.2, *) else { return }
-        cancelPendingPrimeTimeoutLocked()
-        guard generation == activeGeneration,
-              isStarted,
-              tapID != kAudioObjectUnknown,
-              let tapDesc = activeTapDescriptionAny as? CATapDescription,
-              let renderState = activeRenderState
-        else {
-            return
-        }
-        guard renderState.renderMode.load(ordering: .relaxed) != SystemAudioDuckingRenderMode.activePassThrough.rawValue else {
-            renderState.targetGainBits.store(targetGain.bitPattern, ordering: .relaxed)
-            return
-        }
-
-        tapDesc.muteBehavior = .mutedWhenTapped
-        var descAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioTapPropertyDescription,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var cfDesc: Unmanaged<CATapDescription>? = Unmanaged.passUnretained(tapDesc)
-        let size = UInt32(MemoryLayout<Unmanaged<CATapDescription>?>.size)
-        let status = withUnsafePointer(to: &cfDesc) { ptr in
-            AudioObjectSetPropertyData(tapID, &descAddr, 0, nil, size, ptr)
-        }
-
-        guard status == noErr else {
-            SkydiveRuntimeLogger.shared.warn(
-                "audio.duck",
-                "kAudioTapPropertyDescription mute update failed (OSStatus=\(status)); falling back to direct muted tap"
-            )
-            let currentGain = Float(bitPattern: renderState.currentGainBits.load(ordering: .relaxed))
-            startOnActiveOutputDeviceLocked(
-                generation: generation,
-                initialGain: currentGain,
-                targetGain: targetGain,
-                startDirectlyMuted: true
-            )
-            return
-        }
-
-        renderState.targetGainBits.store(targetGain.bitPattern, ordering: .relaxed)
-        renderState.renderMode.store(SystemAudioDuckingRenderMode.activePassThrough.rawValue, ordering: .releasing)
-
-        let primeMs = max(0.0, (CFAbsoluteTimeGetCurrent() - primingStartedAtHostTime) * 1000.0)
-        let callbacks = renderState.primedCallbacks.load(ordering: .relaxed)
-        SkydiveRuntimeLogger.shared.info(
-            "audio.duck",
-            String(
-                format: "ducking armed (2-phase) gen=%llu callbacks=%d primeMs=%.1f target=%.2f",
-                generation,
-                callbacks,
-                primeMs,
-                targetGain
+                warmIdleTTLSeconds,
+                startMs
             )
         )
     }
 
     private func teardownLocked() {
         cancelPendingReleaseLocked()
-        cancelPendingPrimeTimeoutLocked()
         removeSystemObserversLocked()
-
-        if let source = primeSignalSource {
-            source.cancel()
-            primeSignalSource = nil
-        }
 
         if let procID = ioProcID, aggregateDeviceID != kAudioObjectUnknown {
             if isStarted {
@@ -1099,8 +898,6 @@ public final class CoreAudioSystemAudioDucker: SystemAudioDuckingControlling, @u
         isStarted = false
         boundOutputDeviceID = kAudioObjectUnknown
         activeRenderState = nil
-        activeTapDescriptionAny = nil
-        activeTapConfig = nil
 
         if aggregateDeviceID != kAudioObjectUnknown {
             _ = AudioHardwareDestroyAggregateDevice(aggregateDeviceID)
@@ -1225,25 +1022,6 @@ public final class CoreAudioSystemAudioDucker: SystemAudioDuckingControlling, @u
         let outFrameCount = Int(firstOut.mDataByteSize) / (floatSize * outChannelsPerBuf)
         let inFrameCount = Int(firstIn.mDataByteSize) / (floatSize * inChannelsPerBuf)
         let frameCount = min(outFrameCount, inFrameCount)
-
-        let mode = state.renderMode.load(ordering: .acquiring)
-        if mode == SystemAudioDuckingRenderMode.primingSilent.rawValue {
-            if frameCount > 0, firstIn.mData != nil {
-                let count = state.primedCallbacks.wrappingAdd(1, ordering: .relaxed).newValue
-                if count >= state.primingThreshold {
-                    let exchanged = state.primeSignaled.compareExchange(
-                        expected: false,
-                        desired: true,
-                        ordering: .relaxed
-                    ).exchanged
-                    if exchanged {
-                        state.primeSignalSource.add(data: 1)
-                    }
-                }
-            }
-            return
-        }
-
         guard frameCount > 0 else { return }
 
         let targetGain = Float(bitPattern: state.targetGainBits.load(ordering: .relaxed))

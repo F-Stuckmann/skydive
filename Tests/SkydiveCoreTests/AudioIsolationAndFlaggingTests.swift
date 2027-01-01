@@ -975,7 +975,6 @@ final class AudioIsolationAndFlaggingTests: XCTestCase {
         XCTAssertFalse(matched.tapDriftCompensation)
         XCTAssertFalse(matched.tapAutoStart)
         XCTAssertFalse(matched.includeClockDeviceKey)
-        XCTAssertTrue(matched.initialMuteBehaviorIsUnmuted)
 
         let matchedAgg = SystemAudioDuckingTapConfiguration.buildAggregateDescription(
             aggregateUID: "agg-1",
@@ -1006,32 +1005,24 @@ final class AudioIsolationAndFlaggingTests: XCTestCase {
     }
 
     func testSystemAudioDuckingArmingStateMachineTransitionsAndEdgeCases() {
-        var sm = SystemAudioDuckingArmingStateMachine(primingCallbackThreshold: 2)
+        var sm = SystemAudioDuckingArmingStateMachine()
         XCTAssertEqual(sm.state, .idle)
 
-        // Cold enable enters .priming and waits for 2 valid callbacks
-        guard case .startColdPriming(let gen1, let t1) = sm.requestDuck(targetGain: 0.25) else {
-            return XCTFail("Expected .startColdPriming")
+        // Idle target update is a no-op; sleep when idle is a no-op
+        XCTAssertEqual(sm.updateTargetGain(0.15), .none)
+        XCTAssertEqual(sm.systemWillSleep(), .none)
+
+        // Cold enable enters .ducked directly (no blocking 2-phase IPC mutation)
+        guard case .startCold(let gen1, let t1) = sm.requestDuck(targetGain: 0.25) else {
+            return XCTFail("Expected .startCold")
         }
         XCTAssertEqual(t1, 0.25, accuracy: 1e-6)
-        XCTAssertEqual(sm.state, .priming(generation: gen1, validCallbacks: 0, targetGain: 0.25))
+        XCTAssertEqual(sm.state, .ducked(generation: gen1, targetGain: 0.25))
 
-        // Invalid input buffer does not advance count
-        XCTAssertEqual(sm.observePrimingCallback(generation: gen1, hasValidInputBuffer: false), .none)
-        // Stale generation ignored
-        XCTAssertEqual(sm.observePrimingCallback(generation: gen1 + 99, hasValidInputBuffer: true), .none)
-        // Live target gain change while priming updates target silently
-        XCTAssertEqual(sm.updateTargetGain(0.15), .none)
-        // 1st valid callback stays priming; 2nd promotes to .mutedWhenTapped
-        XCTAssertEqual(sm.observePrimingCallback(generation: gen1, hasValidInputBuffer: true), .none)
-        XCTAssertEqual(
-            sm.observePrimingCallback(generation: gen1, hasValidInputBuffer: true),
-            .promoteToMutedWhenTapped(generation: gen1, targetGain: 0.15)
-        )
+        // Live target gain update while ducked (via updateTargetGain or repeated requestDuck)
+        XCTAssertEqual(sm.updateTargetGain(0.15), .updateActiveTargetGain(0.15))
         XCTAssertEqual(sm.state, .ducked(generation: gen1, targetGain: 0.15))
-
-        // Duplicate timeout after promotion is a no-op
-        XCTAssertEqual(sm.primingTimeoutFired(generation: gen1), .none)
+        XCTAssertEqual(sm.requestDuck(targetGain: 0.20), .updateActiveTargetGain(0.20))
 
         // Release with warm TTL 60s enters .warmIdle and schedules 60s teardown
         XCTAssertEqual(
@@ -1039,6 +1030,8 @@ final class AudioIsolationAndFlaggingTests: XCTestCase {
             .rampToUnityAndScheduleTeardown(generation: gen1, delaySeconds: 60.0)
         )
         XCTAssertEqual(sm.state, .warmIdle(generation: gen1))
+        XCTAssertEqual(sm.updateTargetGain(0.10), .none)
+        XCTAssertEqual(sm.requestRelease(warmIdleTTLSeconds: 60.0), .none)
 
         // Re-enable within warm window activates immediately (zero HAL calls)
         XCTAssertEqual(sm.requestDuck(targetGain: 0.30), .activateWarmImmediate(targetGain: 0.30))
@@ -1050,62 +1043,63 @@ final class AudioIsolationAndFlaggingTests: XCTestCase {
         XCTAssertEqual(sm.idleTimeoutFired(generation: gen1), .teardownImmediately)
         XCTAssertEqual(sm.state, .idle)
 
-        // Rapid release during .priming tears down immediately without muting
-        guard case .startColdPriming(let gen2, _) = sm.requestDuck(targetGain: 0.25) else {
-            return XCTFail("Expected second .startColdPriming")
+        // Default output change while idle is ignored; while ducked rebinds with new generation
+        XCTAssertEqual(sm.defaultOutputDeviceChanged(newDeviceID: 20, boundDeviceID: 10), .none)
+        guard case .startCold(let gen2, _) = sm.requestDuck(targetGain: 0.20) else {
+            return XCTFail("Expected second .startCold")
         }
-        XCTAssertEqual(sm.requestRelease(warmIdleTTLSeconds: 60.0), .teardownImmediately)
-        XCTAssertEqual(sm.primingTimeoutFired(generation: gen2), .none)
-        XCTAssertEqual(sm.state, .idle)
-
-        // Priming timeout promotes cleanly on silent output
-        guard case .startColdPriming(let gen3, _) = sm.requestDuck(targetGain: 0.20) else {
-            return XCTFail("Expected third .startColdPriming")
-        }
-        XCTAssertEqual(
-            sm.primingTimeoutFired(generation: gen3),
-            .promoteToMutedWhenTapped(generation: gen3, targetGain: 0.20)
-        )
-
-        // Default output change: same device / unknown ignored; active device rebinds
         XCTAssertEqual(sm.defaultOutputDeviceChanged(newDeviceID: 10, boundDeviceID: 10), .none)
         XCTAssertEqual(sm.defaultOutputDeviceChanged(newDeviceID: kAudioObjectUnknown, boundDeviceID: 10), .none)
-        guard case .rebindActiveDevice(let gen4, let rebindGain) = sm.defaultOutputDeviceChanged(
+        guard case .rebindActiveDevice(let gen3, let rebindGain) = sm.defaultOutputDeviceChanged(
             newDeviceID: 20,
             boundDeviceID: 10
         ) else {
             return XCTFail("Expected .rebindActiveDevice")
         }
-        XCTAssertGreaterThan(gen4, gen3)
+        XCTAssertGreaterThan(gen3, gen2)
         XCTAssertEqual(rebindGain, 0.20, accuracy: 1e-6)
-        XCTAssertEqual(sm.primingTimeoutFired(generation: gen4), .promoteToMutedWhenTapped(generation: gen4, targetGain: 0.20))
+        XCTAssertEqual(sm.state, .ducked(generation: gen3, targetGain: 0.20))
 
         // warmIdleTTLSeconds == 0 schedules 0.28s teardown directly and stale teardown after re-duck is ignored
         XCTAssertEqual(
             sm.requestRelease(warmIdleTTLSeconds: 0.0),
-            .rampToUnityAndScheduleTeardown(generation: gen4, delaySeconds: SystemAudioDuckingArmingStateMachine.defaultReleaseRampGuardSeconds)
+            .rampToUnityAndScheduleTeardown(
+                generation: gen3,
+                delaySeconds: SystemAudioDuckingArmingStateMachine.defaultReleaseRampGuardSeconds
+            )
         )
         XCTAssertEqual(sm.state, .idle)
-        guard case .startColdPriming = sm.requestDuck(targetGain: 0.25) else {
-            return XCTFail("Expected cold priming after zero-TTL release")
+        guard case .startCold(let gen4, _) = sm.requestDuck(targetGain: 0.25) else {
+            return XCTFail("Expected cold start after zero-TTL release")
         }
-        XCTAssertEqual(sm.idleTimeoutFired(generation: gen4), .none)
+        XCTAssertEqual(sm.idleTimeoutFired(generation: gen3), .none)
 
         // Output device change during .warmIdle tears down immediately; sleep tears down non-idle
-        XCTAssertEqual(sm.stopImmediately(), .teardownImmediately)
-        guard case .startColdPriming(let gen5, _) = sm.requestDuck(targetGain: 0.25) else {
-            return XCTFail("Expected cold priming")
-        }
-        _ = sm.primingTimeoutFired(generation: gen5)
         _ = sm.requestRelease(warmIdleTTLSeconds: 60.0)
+        XCTAssertEqual(sm.state, .warmIdle(generation: gen4))
         XCTAssertEqual(sm.defaultOutputDeviceChanged(newDeviceID: 99, boundDeviceID: 20), .teardownImmediately)
+        XCTAssertEqual(sm.state, .idle)
         XCTAssertEqual(sm.systemWillSleep(), .none)
 
-        guard case .startColdPriming(let gen6, _) = sm.requestDuck(targetGain: 0.25) else {
-            return XCTFail("Expected cold priming")
+        guard case .startCold(let gen5, _) = sm.requestDuck(targetGain: 0.25) else {
+            return XCTFail("Expected cold start")
         }
-        _ = sm.primingTimeoutFired(generation: gen6)
+        _ = sm.requestRelease(warmIdleTTLSeconds: 60.0)
+        XCTAssertEqual(sm.state, .warmIdle(generation: gen5))
         XCTAssertEqual(sm.systemWillSleep(), .teardownImmediately)
+        XCTAssertEqual(sm.state, .idle)
+
+        guard case .startCold = sm.requestDuck(targetGain: 0.25) else {
+            return XCTFail("Expected cold start")
+        }
+        XCTAssertEqual(sm.systemWillSleep(), .teardownImmediately)
+        XCTAssertEqual(sm.state, .idle)
+
+        // stopImmediately resets state cleanly
+        guard case .startCold = sm.requestDuck(targetGain: 0.25) else {
+            return XCTFail("Expected cold start")
+        }
+        XCTAssertEqual(sm.stopImmediately(), .teardownImmediately)
         XCTAssertEqual(sm.state, .idle)
     }
 
