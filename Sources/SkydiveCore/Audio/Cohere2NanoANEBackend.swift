@@ -145,6 +145,29 @@ public struct CohereANETranscriptionResult: Codable, Sendable, Equatable {
     public let generatedTokenIDs: [Int]
 }
 
+/// Timing breakdown returned by `Cohere2NanoANEEngine.warmUpANEInference()`.
+public struct CohereANEWarmupStats: Sendable, Equatable {
+    public let encoderMs: Double
+    public let prefillMs: Double
+    public let decodeB1Ms: Double
+    public let decodeB4Ms: Double
+    public let totalMs: Double
+
+    public init(
+        encoderMs: Double,
+        prefillMs: Double,
+        decodeB1Ms: Double,
+        decodeB4Ms: Double,
+        totalMs: Double
+    ) {
+        self.encoderMs = encoderMs
+        self.prefillMs = prefillMs
+        self.decodeB1Ms = decodeB1Ms
+        self.decodeB4Ms = decodeB4Ms
+        self.totalMs = totalMs
+    }
+}
+
 public struct PreEncodedCohereChunk: @unchecked Sendable {
     public let sampleCount: Int
     public let durationSeconds: Double
@@ -319,6 +342,160 @@ public final class Cohere2NanoANEEngine: @unchecked Sendable {
         return (hasEnergy ? 1.0 : 0.0, hasEnergy)
     }
 
+    /// Executes a 1-step zero-input dummy prediction across `encode_10s`, `prefill`, `decode_b1`,
+    /// and (when `beamSize >= 4`) `decode_b4` so CoreML/ANE materializes compiled programs and
+    /// IOSurfaces ahead of the user's first utterance (both at launch and after sleep/wake).
+    @discardableResult
+    public func warmUpANEInference() throws -> CohereANEWarmupStats {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let tAll0 = CFAbsoluteTimeGetCurrent()
+        let defaultBucket = CohereMelSpectrogramExtractor.encoderBuckets[0].name
+        guard let encModel = encoders[defaultBucket] else {
+            throw CohereCoreMLANEError.inferenceFailed("Encoder bucket \(defaultBucket) is not loaded")
+        }
+
+        let melShape = encModel.modelDescription.inputDescriptionsByName["mel_features"]?.multiArrayConstraint?.shape.map(\.intValue)
+        let tMel = (melShape?.count == 4 && melShape![2] > 0) ? melShape![2] : CohereMelSpectrogramExtractor.encoderBuckets[0].tMel
+        let numMels = (melShape?.count == 4 && melShape![3] > 0) ? melShape![3] : CohereMelSpectrogramExtractor.numMelBins
+
+        let stats = try autoreleasepool { () -> (Double, Double, Double, Double) in
+            let masks = CohereMelSpectrogramExtractor.buildSubsamplingMasks(
+                validMelFrames: min(8, tMel),
+                bucketMelFrames: tMel
+            )
+            let melArr = try MLMultiArray(shape: [1, 1, NSNumber(value: tMel), NSNumber(value: numMels)], dataType: .float16)
+            zeroFill(melArr)
+            let sub0Arr = try makeFP16Array(shape: [1, 1, tMel, 1], values: masks.subMask0)
+            let sub1Arr = try makeFP16Array(shape: [1, 1, masks.subMask1.count, 1], values: masks.subMask1)
+            let sub2Arr = try makeFP16Array(shape: [1, 1, masks.subMask2.count, 1], values: masks.subMask2)
+            let encValidArr = try makeFP16Array(shape: [1, 1, 1, masks.bucketEncFrames], values: masks.encValidMask)
+            let encBiasArr = try makeFP16Array(shape: [1, 1, 1, masks.bucketEncFrames], values: masks.encAttnBias)
+
+            let encProvider = try MLDictionaryFeatureProvider(dictionary: [
+                "mel_features": MLFeatureValue(multiArray: melArr),
+                "sub_mask_0": MLFeatureValue(multiArray: sub0Arr),
+                "sub_mask_1": MLFeatureValue(multiArray: sub1Arr),
+                "sub_mask_2": MLFeatureValue(multiArray: sub2Arr),
+                "enc_valid_mask": MLFeatureValue(multiArray: encValidArr),
+                "enc_attn_bias": MLFeatureValue(multiArray: encBiasArr),
+            ])
+            let tEnc0 = CFAbsoluteTimeGetCurrent()
+            _ = try encModel.prediction(from: encProvider)
+            let encMs = max(0.0, (CFAbsoluteTimeGetCurrent() - tEnc0) * 1000.0)
+
+            let crossK = try MLMultiArray(shape: [NSNumber(value: decLayers), NSNumber(value: decHeads), NSNumber(value: decHeadDim), NSNumber(value: maxEncFrames)], dataType: .float16)
+            let crossV = try MLMultiArray(shape: [NSNumber(value: decLayers), NSNumber(value: decHeads), NSNumber(value: maxEncFrames), NSNumber(value: decHeadDim)], dataType: .float16)
+            let crossBias = try MLMultiArray(shape: [1, 1, 1, NSNumber(value: maxEncFrames)], dataType: .float16)
+            zeroFill(crossK)
+            zeroFill(crossV)
+            zeroFill(crossBias)
+
+            let preEmb = try MLMultiArray(shape: [1, NSNumber(value: decDim), 1, NSNumber(value: prefillT)], dataType: .float16)
+            let pastK1 = try MLMultiArray(shape: [1, NSNumber(value: decLayers), NSNumber(value: decKVHeads), NSNumber(value: maxDecSeq), NSNumber(value: decHeadDim)], dataType: .float16)
+            let pastV1 = try MLMultiArray(shape: [1, NSNumber(value: decLayers), NSNumber(value: decKVHeads), NSNumber(value: maxDecSeq), NSNumber(value: decHeadDim)], dataType: .float16)
+            let cosPre = try MLMultiArray(shape: [1, 1, NSNumber(value: prefillT), NSNumber(value: decHeadDim)], dataType: .float16)
+            let sinPre = try MLMultiArray(shape: [1, 1, NSNumber(value: prefillT), NSNumber(value: decHeadDim)], dataType: .float16)
+            let saBiasPre = try MLMultiArray(shape: [1, 1, NSNumber(value: prefillT), NSNumber(value: maxDecSeq)], dataType: .float16)
+            let wMaskPre = try MLMultiArray(shape: [1, 1, NSNumber(value: maxDecSeq), NSNumber(value: prefillT)], dataType: .float16)
+            zeroFill(preEmb)
+            zeroFill(pastK1)
+            zeroFill(pastV1)
+            zeroFill(cosPre)
+            zeroFill(sinPre)
+            zeroFill(saBiasPre)
+            zeroFill(wMaskPre)
+
+            let preProvider = try MLDictionaryFeatureProvider(dictionary: [
+                "input_embeds": MLFeatureValue(multiArray: preEmb),
+                "cross_k": MLFeatureValue(multiArray: crossK),
+                "cross_v": MLFeatureValue(multiArray: crossV),
+                "cross_attn_bias": MLFeatureValue(multiArray: crossBias),
+                "past_k": MLFeatureValue(multiArray: pastK1),
+                "past_v": MLFeatureValue(multiArray: pastV1),
+                "cos": MLFeatureValue(multiArray: cosPre),
+                "sin": MLFeatureValue(multiArray: sinPre),
+                "self_attn_bias": MLFeatureValue(multiArray: saBiasPre),
+                "write_mask": MLFeatureValue(multiArray: wMaskPre),
+            ])
+            let tPre0 = CFAbsoluteTimeGetCurrent()
+            _ = try decPrefill.prediction(from: preProvider)
+            let preMs = max(0.0, (CFAbsoluteTimeGetCurrent() - tPre0) * 1000.0)
+
+            let stepEmb1 = try MLMultiArray(shape: [1, NSNumber(value: decDim), 1, 1], dataType: .float16)
+            let cosStep = try MLMultiArray(shape: [1, 1, 1, NSNumber(value: decHeadDim)], dataType: .float16)
+            let sinStep = try MLMultiArray(shape: [1, 1, 1, NSNumber(value: decHeadDim)], dataType: .float16)
+            let saBias1 = try MLMultiArray(shape: [1, 1, 1, NSNumber(value: maxDecSeq)], dataType: .float16)
+            let wMask1 = try MLMultiArray(shape: [1, 1, NSNumber(value: maxDecSeq), 1], dataType: .float16)
+            zeroFill(stepEmb1)
+            zeroFill(cosStep)
+            zeroFill(sinStep)
+            zeroFill(saBias1)
+            zeroFill(wMask1)
+
+            let b1Provider = try MLDictionaryFeatureProvider(dictionary: [
+                "input_embeds": MLFeatureValue(multiArray: stepEmb1),
+                "cross_k": MLFeatureValue(multiArray: crossK),
+                "cross_v": MLFeatureValue(multiArray: crossV),
+                "cross_attn_bias": MLFeatureValue(multiArray: crossBias),
+                "past_k": MLFeatureValue(multiArray: pastK1),
+                "past_v": MLFeatureValue(multiArray: pastV1),
+                "cos": MLFeatureValue(multiArray: cosStep),
+                "sin": MLFeatureValue(multiArray: sinStep),
+                "self_attn_bias": MLFeatureValue(multiArray: saBias1),
+                "write_mask": MLFeatureValue(multiArray: wMask1),
+            ])
+            let tB10 = CFAbsoluteTimeGetCurrent()
+            _ = try decB1.prediction(from: b1Provider)
+            let b1Ms = max(0.0, (CFAbsoluteTimeGetCurrent() - tB10) * 1000.0)
+
+            var b4Ms = 0.0
+            if configuration.beamSize >= 4 {
+                let stepEmb4 = try MLMultiArray(shape: [4, NSNumber(value: decDim), 1, 1], dataType: .float16)
+                let pastK4 = try MLMultiArray(shape: [4, NSNumber(value: decLayers), NSNumber(value: decKVHeads), NSNumber(value: maxDecSeq), NSNumber(value: decHeadDim)], dataType: .float16)
+                let pastV4 = try MLMultiArray(shape: [4, NSNumber(value: decLayers), NSNumber(value: decKVHeads), NSNumber(value: maxDecSeq), NSNumber(value: decHeadDim)], dataType: .float16)
+                zeroFill(stepEmb4)
+                zeroFill(pastK4)
+                zeroFill(pastV4)
+
+                let b4Provider = try MLDictionaryFeatureProvider(dictionary: [
+                    "input_embeds": MLFeatureValue(multiArray: stepEmb4),
+                    "cross_k": MLFeatureValue(multiArray: crossK),
+                    "cross_v": MLFeatureValue(multiArray: crossV),
+                    "cross_attn_bias": MLFeatureValue(multiArray: crossBias),
+                    "past_k": MLFeatureValue(multiArray: pastK4),
+                    "past_v": MLFeatureValue(multiArray: pastV4),
+                    "cos": MLFeatureValue(multiArray: cosStep),
+                    "sin": MLFeatureValue(multiArray: sinStep),
+                    "self_attn_bias": MLFeatureValue(multiArray: saBias1),
+                    "write_mask": MLFeatureValue(multiArray: wMask1),
+                ])
+                let tB40 = CFAbsoluteTimeGetCurrent()
+                _ = try decB4.prediction(from: b4Provider)
+                b4Ms = max(0.0, (CFAbsoluteTimeGetCurrent() - tB40) * 1000.0)
+            }
+
+            return (encMs, preMs, b1Ms, b4Ms)
+        }
+
+        let totalMs = max(0.0, (CFAbsoluteTimeGetCurrent() - tAll0) * 1000.0)
+        SkydiveRuntimeLogger.shared.info(
+            "stt.cohere2",
+            String(
+                format: "warmed ANE graphs (enc=%.1fms pre=%.1fms b1=%.1fms b4=%.1fms total=%.0fms)",
+                stats.0, stats.1, stats.2, stats.3, totalMs
+            )
+        )
+        return CohereANEWarmupStats(
+            encoderMs: stats.0,
+            prefillMs: stats.1,
+            decodeB1Ms: stats.2,
+            decodeB4Ms: stats.3,
+            totalMs: totalMs
+        )
+    }
+
     public func preEncode(samples: [Float]) throws -> PreEncodedCohereChunk {
         lock.lock()
         defer { lock.unlock() }
@@ -338,6 +515,7 @@ public final class Cohere2NanoANEEngine: @unchecked Sendable {
         if let cached = encoders[bucket.name] {
             encModel = cached
         } else {
+            let tLazy0 = CFAbsoluteTimeGetCurrent()
             let mCfg = MLModelConfiguration()
             mCfg.computeUnits = encoderComputeUnits
             mCfg.functionName = bucket.name
@@ -347,6 +525,20 @@ public final class Cohere2NanoANEEngine: @unchecked Sendable {
             } catch {
                 throw CohereCoreMLANEError.inferenceFailed("Load encoder/\(bucket.name) (\(encoderComputeUnits.perfLabel)): \(error.localizedDescription)")
             }
+            let lazyMs = max(0.0, (CFAbsoluteTimeGetCurrent() - tLazy0) * 1000.0)
+            SkydiveRuntimeLogger.shared.info(
+                "stt.cohere2",
+                String(format: "lazy-loaded encoder/%@ (%.0fms)", bucket.name, lazyMs)
+            )
+            SkydivePerformanceLogger.shared.recordModelLoad(
+                ModelLoadPerfPayload(
+                    component: "cohere2_nano_ane_\(bucket.name)",
+                    variant: "cohere-transcribe-2.0-nano",
+                    computeUnits: encoderComputeUnits.perfLabel,
+                    totalMs: lazyMs,
+                    wasReload: false
+                )
+            )
             encoders[bucket.name] = loaded
             encModel = loaded
         }
@@ -1019,6 +1211,12 @@ public actor Cohere2NanoANEBackend: OfflineCapableSpeechInputBackend {
 
     private var loadedEngine: Cohere2NanoANEEngine?
     private var warmUpTask: Task<Cohere2NanoANEEngine, Error>?
+    private var hasWarmedANEGraphs: Bool = false
+    private var sessionStartedAtUptime: CFAbsoluteTime?
+    private var sessionIngestedBuffers: Int = 0
+    private var sessionIngestedSamples: Int = 0
+    private var sessionMaxPeak: Float = 0
+    private var sessionCompletedUtterances: Int = 0
     private var speculativePreEncodeTask: Task<PreEncodedCohereChunk?, Never>?
     private var speculativePreEncodeEpoch: UInt64 = 0
     private var audioConsumerTask: Task<Void, Never>?
@@ -1098,7 +1296,23 @@ public actor Cohere2NanoANEBackend: OfflineCapableSpeechInputBackend {
         async let audioPrime: Void = Task.detached(priority: .utility) {
             capture.prewarm(outputFormat: VoiceProcessingAudioCapture.targetFormat)
         }.value
-        _ = try? await waitForLoadedEngine()
+        if let engine = try? await waitForLoadedEngine(), !hasWarmedANEGraphs {
+            let didWarm = await Task.detached(priority: .utility) { () -> Bool in
+                do {
+                    _ = try engine.warmUpANEInference()
+                    return true
+                } catch {
+                    SkydiveRuntimeLogger.shared.warn(
+                        "stt.cohere2",
+                        "ANE graph warmup failed: \(error.localizedDescription)"
+                    )
+                    return false
+                }
+            }.value
+            if didWarm && loadedEngine === engine {
+                hasWarmedANEGraphs = true
+            }
+        }
         await audioPrime
     }
 
@@ -1108,6 +1322,7 @@ public actor Cohere2NanoANEBackend: OfflineCapableSpeechInputBackend {
         warmUpTask?.cancel()
         warmUpTask = nil
         loadedEngine = nil
+        hasWarmedANEGraphs = false
         cachedContextGraph = nil
         contextGraphDirty = true
     }
@@ -1118,6 +1333,63 @@ public actor Cohere2NanoANEBackend: OfflineCapableSpeechInputBackend {
         await Task.detached(priority: .utility) {
             capture.refreshStandbyCapture(outputFormat: VoiceProcessingAudioCapture.targetFormat)
         }.value
+    }
+
+    public func refreshAfterSystemWake() async {
+        await refreshAudioStandby()
+        // Never interrupt active capture or reload weights evicted by memory pressure.
+        guard voiceCapture == nil, let engine = loadedEngine else { return }
+        let didWarm = await Task.detached(priority: .utility) { () -> Bool in
+            do {
+                _ = try engine.warmUpANEInference()
+                return true
+            } catch {
+                SkydiveRuntimeLogger.shared.warn(
+                    "stt.cohere2",
+                    "post-wake ANE graph warmup failed: \(error.localizedDescription)"
+                )
+                return false
+            }
+        }.value
+        if didWarm && loadedEngine === engine {
+            hasWarmedANEGraphs = true
+        }
+    }
+
+    private func resetSessionCaptureTelemetry(started: Bool) {
+        sessionStartedAtUptime = started ? CFAbsoluteTimeGetCurrent() : nil
+        sessionIngestedBuffers = 0
+        sessionIngestedSamples = 0
+        sessionMaxPeak = 0
+        sessionCompletedUtterances = 0
+    }
+
+    private func logSilentOrStalledSessionIfNeeded(reason: String) {
+        guard let startedAt = sessionStartedAtUptime, sessionCompletedUtterances == 0 else { return }
+        let dur = max(0.0, CFAbsoluteTimeGetCurrent() - startedAt)
+        guard dur >= 1.5 else { return }
+        if sessionIngestedBuffers == 0 {
+            SkydiveRuntimeLogger.shared.warn(
+                "stt.cohere2",
+                String(format: "session %@ with 0 audio buffers received (dur=%.1fs)", reason, dur)
+            )
+        } else if sessionMaxPeak < 1e-6 {
+            SkydiveRuntimeLogger.shared.warn(
+                "stt.cohere2",
+                String(
+                    format: "session %@ with all-zero silent audio (buffers=%d samples=%d dur=%.1fs)",
+                    reason, sessionIngestedBuffers, sessionIngestedSamples, dur
+                )
+            )
+        } else if dur >= 2.0 {
+            SkydiveRuntimeLogger.shared.info(
+                "stt.cohere2",
+                String(
+                    format: "session %@ with no VAD utterances (buffers=%d samples=%d peak=%.4f lastVADProb=%.2f dur=%.1fs)",
+                    reason, sessionIngestedBuffers, sessionIngestedSamples, sessionMaxPeak, vad.lastSpeechProbability, dur
+                )
+            )
+        }
     }
 
     public func updateInitialContextPrompt(_ contextPrompt: String?, keyTerms: [String]) async {
@@ -1155,12 +1427,14 @@ public actor Cohere2NanoANEBackend: OfflineCapableSpeechInputBackend {
     }
 
     public func discardBufferedVoice() async {
+        logSilentOrStalledSessionIfNeeded(reason: "reset_for_focus_or_abort")
         sessionEpoch &+= 1
         let newEpoch = sessionEpoch
         utterancePerfQueue.removeAll()
         vad.resetUtterancePreservingNoiseFloor()
         manualRecorder.reset()
         manualVADControlSamples.removeAll(keepingCapacity: true)
+        resetSessionCaptureTelemetry(started: voiceCapture != nil)
         if lastSpeechActive {
             lastSpeechActive = false
             activeEventHandler?(.vadSpeechDetected(false))
@@ -1270,6 +1544,7 @@ public actor Cohere2NanoANEBackend: OfflineCapableSpeechInputBackend {
         manualVADControlSamples.removeAll(keepingCapacity: true)
         lastSpeechActive = false
         utterancePerfQueue.removeAll()
+        resetSessionCaptureTelemetry(started: true)
         ensureWarmUpTask()
 
         let (audioStream, audioCont) = AsyncStream.makeStream(of: (epoch: UInt64, samples: [Float], vadControl: [Float]?).self)
@@ -1316,6 +1591,7 @@ public actor Cohere2NanoANEBackend: OfflineCapableSpeechInputBackend {
             transcriptionWorkerTask?.cancel()
             transcriptionWorkerTask = nil
             activeEventHandler = nil
+            resetSessionCaptureTelemetry(started: false)
             throw error
         }
     }
@@ -1325,6 +1601,7 @@ public actor Cohere2NanoANEBackend: OfflineCapableSpeechInputBackend {
     }
 
     public func stopListening(discardPending: Bool) async {
+        logSilentOrStalledSessionIfNeeded(reason: discardPending ? "stopped_discard" : "stopped_flush")
         let stopEpoch = sessionEpoch
         if discardPending { sessionEpoch &+= 1 }
 
@@ -1346,6 +1623,7 @@ public actor Cohere2NanoANEBackend: OfflineCapableSpeechInputBackend {
             manualVADControlSamples.removeAll(keepingCapacity: true)
             lastSpeechActive = false
             activeEventHandler = nil
+            resetSessionCaptureTelemetry(started: false)
             return
         }
 
@@ -1403,6 +1681,7 @@ public actor Cohere2NanoANEBackend: OfflineCapableSpeechInputBackend {
             activeEventHandler?(.vadSpeechDetected(false))
         }
         activeEventHandler = nil
+        resetSessionCaptureTelemetry(started: false)
     }
 
     private func startTranscriptionWorker(expectedEpoch: UInt64) {
@@ -1430,6 +1709,12 @@ public actor Cohere2NanoANEBackend: OfflineCapableSpeechInputBackend {
         onEvent: @escaping @Sendable (SpeechInputEvent) -> Void
     ) {
         guard epoch == sessionEpoch, !samples.isEmpty else { return }
+        sessionIngestedBuffers += 1
+        sessionIngestedSamples += samples.count
+        for s in samples where s.isFinite {
+            let mag = abs(s)
+            if mag > sessionMaxPeak { sessionMaxPeak = mag }
+        }
         let sampleRate = VoiceProcessingAudioCapture.targetSampleRate
 
         switch activeCaptureMode {
@@ -1477,6 +1762,7 @@ public actor Cohere2NanoANEBackend: OfflineCapableSpeechInputBackend {
                         continue
                     }
                     _ = captureBuffer.snapshotLiveMonoFloatSamples(clearLiveBuffer: true)
+                    sessionCompletedUtterances += 1
                     let vadStats = vad.consumeNeuralVADTimingStats()
                     transcriptionContinuation?.yield(PendingCohereUtterance(
                         epoch: epoch,

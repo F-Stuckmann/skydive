@@ -1409,6 +1409,15 @@ public final class SkydiveOrchestrator {
         }
     }
 
+    /// Refreshes CoreAudio standby capture AND re-warms loaded ANE graphs after macOS sleep/wake
+    /// so the first post-wake dictation maintains warm-run latency.
+    public func handleSystemWake() {
+        let input = self.speechInput
+        Task(priority: .utility) {
+            await input.refreshAfterSystemWake()
+        }
+    }
+
     public func probeStackHealth() async -> (sttLabel: String, llmLabel: String) {
         let computePref: WhisperComputePreference = state.whisperGPUAccelerationEnabled ? .gpuAccelerated : .pureANE
         let sttStatus = SpeechInputBackendFactory.checkDefaultStatus(

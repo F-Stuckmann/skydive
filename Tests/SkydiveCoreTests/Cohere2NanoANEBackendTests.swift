@@ -338,7 +338,224 @@ final class Cohere2NanoANEBackendTests: XCTestCase {
         XCTAssertTrue(SpeechInputBackendFactory.makeDefault(environment: appleEnv) is AppleSpeechAnalyzerBackend)
     }
 
+    // MARK: - 6. ANE Warmup & System Wake Refresh Tests
+
+    func testCohereANEWarmUpInferenceAndIdempotencyOnTinyModel() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("skydive-cohere-warmup-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let layout = Self.makeTinyWarmupCohereLayout()
+        let outDir = try Self.buildTinyCohereBundle(at: root, layout: layout)
+
+        let cfg = Cohere2NanoANEConfiguration(
+            modelDirectory: outDir.path,
+            language: "auto",
+            transcriptMode: "clean",
+            computePreference: .pureANE,
+            beamSize: 4
+        )
+        let engine = try Cohere2NanoANEEngine(configuration: cfg)
+
+        // Initial launch warmup + simulated post-wake warmup
+        let stats1 = try engine.warmUpANEInference()
+        XCTAssertGreaterThanOrEqual(stats1.encoderMs, 0)
+        XCTAssertGreaterThanOrEqual(stats1.prefillMs, 0)
+        XCTAssertGreaterThanOrEqual(stats1.decodeB1Ms, 0)
+        XCTAssertGreaterThanOrEqual(stats1.decodeB4Ms, 0)
+        XCTAssertGreaterThanOrEqual(stats1.totalMs, 0)
+
+        let stats2 = try engine.warmUpANEInference()
+        XCTAssertGreaterThanOrEqual(stats2.totalMs, 0)
+
+        // Follow-up transcribe using matching PreEncodedCohereChunk succeeds cleanly after warmup
+        let crossK = try MLMultiArray(shape: [NSNumber(value: layout.decLayers), NSNumber(value: layout.decHeads), NSNumber(value: layout.decHeadDim), NSNumber(value: layout.maxEncFrames)], dataType: .float16)
+        let crossV = try MLMultiArray(shape: [NSNumber(value: layout.decLayers), NSNumber(value: layout.decHeads), NSNumber(value: layout.maxEncFrames), NSNumber(value: layout.decHeadDim)], dataType: .float16)
+        let crossBias = try MLMultiArray(shape: [1, 1, 1, NSNumber(value: layout.maxEncFrames)], dataType: .float16)
+        let pre = PreEncodedCohereChunk(
+            sampleCount: 1600,
+            durationSeconds: 0.1,
+            validEncFrames: layout.maxEncFrames,
+            crossK: crossK,
+            crossV: crossV,
+            crossAttnBias: crossBias,
+            melMs: 0.1,
+            encoderMs: 0.2
+        )
+        let result = try engine.transcribe(
+            samples: [Float](repeating: 0.01, count: 1600),
+            preEncoded: pre,
+            applyOfflineVADGate: false,
+            maxNewTokens: 2
+        )
+        XCTAssertTrue(result.usedPreEncode)
+        XCTAssertGreaterThanOrEqual(result.totalMs, 0)
+    }
+
+    func testCohereBackendRefreshAfterSystemWakeDoesNotReloadEvictedModels() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("skydive-cohere-wake-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let layout = Self.makeTinyWarmupCohereLayout()
+        let outDir = try Self.buildTinyCohereBundle(at: root, layout: layout)
+        let cfg = Cohere2NanoANEConfiguration(
+            modelDirectory: outDir.path,
+            language: "auto",
+            transcriptMode: "clean",
+            computePreference: .pureANE,
+            beamSize: 4
+        )
+        let backend = Cohere2NanoANEBackend(configuration: cfg)
+
+        // Calling refreshAfterSystemWake before prewarm must be a safe no-op (no load)
+        await backend.refreshAfterSystemWake()
+
+        // Calling prewarm -> refreshAfterSystemWake warms graphs cleanly
+        await backend.prewarm()
+        await backend.refreshAfterSystemWake()
+
+        // Calling unloadModels -> refreshAfterSystemWake must not crash or reload evicted models
+        await backend.unloadModels()
+        await backend.refreshAfterSystemWake()
+    }
+
+    @MainActor
+    func testOrchestratorHandleSystemWakeInvokesSpeechBackendRefreshAfterSystemWake() async {
+        actor WakeProbeSpeechInput: SpeechInputBackend {
+            nonisolated let backendName = "WakeProbe"
+            private(set) var wakeRefreshCount = 0
+            func startListening(onEvent: @escaping @Sendable (SpeechInputEvent) -> Void) async throws {}
+            func stopListening() async {}
+            func refreshAfterSystemWake() async {
+                wakeRefreshCount += 1
+            }
+        }
+
+        struct MinimalBackend: StochasticModelBackend {
+            let backendName = "Mock"
+            func checkHealth() async -> StochasticBackendStatus {
+                StochasticBackendStatus(backendName: backendName, isAvailable: true, detail: "ok", activeModel: "mock")
+            }
+            func generateStructured<T: StructuredGenerable>(
+                _ type: T.Type,
+                request: StochasticGenerationRequest
+            ) async throws -> T {
+                throw StochasticBackendError.backendUnavailable("unused")
+            }
+        }
+
+        actor SilentSpeechOutput: SpeechOutputBackend {
+            nonisolated let backendName = "SilentMock"
+            var isSpeaking: Bool { false }
+            func speak(_ text: String, rate: Float?) async {}
+            func stopImmediately() async {}
+        }
+
+        let probe = WakeProbeSpeechInput()
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-wake-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let orchestrator = SkydiveOrchestrator(
+            backend: MinimalBackend(),
+            speechInput: probe,
+            speechOutput: SilentSpeechOutput(),
+            flightRecorder: InteractionFlightRecorder(rootDirectory: tempDir)
+        )
+        orchestrator.handleSystemWake()
+
+        let deadline = Date().addingTimeInterval(2.0)
+        var count = 0
+        while Date() < deadline {
+            count = await probe.wakeRefreshCount
+            if count >= 1 { break }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(count, 1)
+    }
+
     // MARK: - Synthetic Fixture Builders (shared with DistributionUpdateAndModelDownloadTests)
+
+    static func makeTinyWarmupCohereLayout() -> Cohere2NanoV2ModelLayout {
+        Cohere2NanoV2ModelLayout(
+            modelID: "tiny-cohere-warmup-test",
+            numMelBins: 16,
+            subChannels: 4,
+            subFactor: 8,
+            encDim: 8,
+            encFF: 16,
+            encHeads: 2,
+            encLayers: 1,
+            encConvKernel: 3,
+            decDim: 8,
+            decFF: 16,
+            decHeads: 2,
+            decKVHeads: 1,
+            decHeadDim: 4,
+            decLayers: 1,
+            vocabSize: 12,
+            maxEncFrames: 2,
+            maxDecSeq: 8,
+            prefillT: 6,
+            encoderBuckets: [CohereEncoderBucketSpec(name: "encode_10s", tMel: 16, tEnc: 2)],
+            quantizeEncoderInt8: false,
+            quantizeDecoderInt8: false
+        )
+    }
+
+    private static func buildTinyCohereBundle(at root: URL, layout: Cohere2NanoV2ModelLayout) throws -> URL {
+        let sfURL = root.appendingPathComponent("model.safetensors")
+        try writeSyntheticCohereSafetensors(to: sfURL, layout: layout)
+        let outDir = root.appendingPathComponent("bundle", isDirectory: true)
+        try Cohere2NanoSafetensorsToCoreMLV2Converter.convert(
+            safetensorsURL: sfURL,
+            outputDirectory: outDir,
+            layout: layout
+        )
+        let tokenizerJSON: [String: Any] = [
+            "model": [
+                "type": "BPE",
+                "vocab": [
+                    "<unk>": 0,
+                    "<|endoftext|>": 1,
+                    "<|startoftranscript|>": 2,
+                    "<|pnc|>": 3,
+                    "<|startofcontext|>": 4,
+                    "<|unklang|>": 5,
+                    "<|clean|>": 6,
+                    "▁": 7,
+                    "h": 8,
+                    "i": 9,
+                    "<pad>": 10,
+                    "<|bos|>": 11,
+                ],
+                "merges": [] as [String],
+            ],
+            "added_tokens": [
+                ["id": 0, "content": "<unk>", "special": true],
+                ["id": 1, "content": "<|endoftext|>", "special": true],
+                ["id": 2, "content": "<|startoftranscript|>", "special": true],
+                ["id": 3, "content": "<|pnc|>", "special": true],
+                ["id": 4, "content": "<|startofcontext|>", "special": true],
+                ["id": 5, "content": "<|unklang|>", "special": true],
+                ["id": 6, "content": "<|clean|>", "special": true],
+                ["id": 10, "content": "<pad>", "special": true],
+                ["id": 11, "content": "<|bos|>", "special": true],
+            ],
+        ]
+        try JSONSerialization.data(withJSONObject: tokenizerJSON, options: [.sortedKeys])
+            .write(to: outDir.appendingPathComponent("tokenizer.json"))
+        let hfConfigJSON: [String: Any] = [
+            "decoder_start_token_id": 11,
+            "eos_token_id": 1,
+        ]
+        try JSONSerialization.data(withJSONObject: hfConfigJSON, options: [.sortedKeys])
+            .write(to: outDir.appendingPathComponent("config.json"))
+        return outDir
+    }
 
     static func makeTinyCohereLayout() -> Cohere2NanoV2ModelLayout {
         Cohere2NanoV2ModelLayout(

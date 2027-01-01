@@ -248,7 +248,7 @@ final class SkydiveAppDelegate: NSObject, NSApplicationDelegate {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.viewModel.orchestrator.refreshAudioStandby()
+                self.viewModel.orchestrator.handleSystemWake()
                 self.hotkeyManager.resetHIDObserverBackoff()
                 self.syncPermissionAndTapState()
                 _ = await self.viewModel.orchestrator.purgeExpiredUnflaggedTranscriptionsIfNeeded()

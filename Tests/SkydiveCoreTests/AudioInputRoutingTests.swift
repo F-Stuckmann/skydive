@@ -1,3 +1,4 @@
+import AVFAudio
 import CoreAudio
 import Foundation
 import XCTest
@@ -772,6 +773,15 @@ final class AudioInputRoutingTests: XCTestCase {
 
         let hal = try DirectHALAudioInputCapture(deviceID: localMic.deviceID)
         XCTAssertFalse(hal.isRunning, "Pre-initialized standby AUHAL must NOT run IOProc until start()")
+        XCTAssertTrue(hal.isHardwareDeviceAndFormatHealthy())
+
+        let initialSnap = hal.currentStreamHealthSnapshot()
+        XCTAssertEqual(initialSnap.deliveredBuffers, 0)
+        XCTAssertEqual(initialSnap.nonSilentBuffers, 0)
+        XCTAssertEqual(initialSnap.renderErrors, 0)
+        XCTAssertEqual(initialSnap.converterErrors, 0)
+        XCTAssertTrue(initialSnap.isDeviceAlive)
+        XCTAssertTrue(initialSnap.formatMatchesInitialized)
 
         // Calling pause() when not running is an idempotent no-op
         hal.pause()
@@ -780,9 +790,286 @@ final class AudioInputRoutingTests: XCTestCase {
         // Full disposal prevents subsequent start(onBuffer:) calls cleanly
         hal.stop()
         XCTAssertFalse(hal.isRunning)
+        XCTAssertFalse(hal.isHardwareDeviceAndFormatHealthy())
+        let disposedSnap = hal.currentStreamHealthSnapshot()
+        XCTAssertFalse(disposedSnap.isDeviceAlive)
+        XCTAssertFalse(disposedSnap.formatMatchesInitialized)
         XCTAssertThrowsError(try hal.start(onBuffer: { _ in })) { error in
             XCTAssertTrue(error is SpeechInputError)
         }
+    }
+
+    func testAudioCaptureLivenessEvaluatorAirPodsStallRecoveryAndVPIOFallback() {
+        let policy = AudioCaptureLivenessPolicy.forRoute(isBluetoothInput: true)
+        XCTAssertEqual(policy.noFramesTimeoutSeconds, 0.8)
+        XCTAssertEqual(policy.allZeroSilenceTimeoutSeconds, 2.0)
+        XCTAssertEqual(policy.maxNoFramesRecoveries, 2)
+        XCTAssertEqual(policy.maxAllZeroRecoveries, 1)
+
+        // Healthy stream once format is valid and non-silent buffers arrive
+        XCTAssertEqual(
+            AudioCaptureLivenessEvaluator.evaluate(
+                elapsedSeconds: 0.25,
+                deliveredBuffers: 5,
+                nonSilentBuffers: 1,
+                formatHealthy: true,
+                isBluetoothInput: true,
+                useVoiceProcessing: true,
+                engineMode: .directInputOnlyHAL,
+                deviceName: "AirPods Pro",
+                noFramesRecoveryAttempts: 0,
+                allZeroRecoveryAttempts: 0,
+                policy: policy
+            ),
+            .healthy
+        )
+
+        // Waiting before 0.8s timeout with 0 frames
+        XCTAssertEqual(
+            AudioCaptureLivenessEvaluator.evaluate(
+                elapsedSeconds: 0.5,
+                deliveredBuffers: 0,
+                nonSilentBuffers: 0,
+                formatHealthy: true,
+                isBluetoothInput: true,
+                useVoiceProcessing: true,
+                engineMode: .directInputOnlyHAL,
+                deviceName: "AirPods Pro",
+                noFramesRecoveryAttempts: 0,
+                allZeroRecoveryAttempts: 0,
+                policy: policy
+            ),
+            .waiting
+        )
+
+        // 0 frames past timeout: attempt 0 -> rebuildCapture, attempt 1 -> fallbackToVPIO, attempt 2 -> fatalStall
+        guard case .rebuildCapture = AudioCaptureLivenessEvaluator.evaluate(
+            elapsedSeconds: 0.85,
+            deliveredBuffers: 0,
+            nonSilentBuffers: 0,
+            formatHealthy: true,
+            isBluetoothInput: true,
+            useVoiceProcessing: true,
+            engineMode: .directInputOnlyHAL,
+            deviceName: "AirPods Pro",
+            noFramesRecoveryAttempts: 0,
+            allZeroRecoveryAttempts: 0,
+            policy: policy
+        ) else { return XCTFail("Expected rebuildCapture on first AirPods stall") }
+
+        guard case .fallbackToVPIO = AudioCaptureLivenessEvaluator.evaluate(
+            elapsedSeconds: 0.85,
+            deliveredBuffers: 0,
+            nonSilentBuffers: 0,
+            formatHealthy: true,
+            isBluetoothInput: true,
+            useVoiceProcessing: true,
+            engineMode: .directInputOnlyHAL,
+            deviceName: "AirPods Pro",
+            noFramesRecoveryAttempts: 1,
+            allZeroRecoveryAttempts: 0,
+            policy: policy
+        ) else { return XCTFail("Expected fallbackToVPIO on second AirPods stall") }
+
+        guard case .fatalStall = AudioCaptureLivenessEvaluator.evaluate(
+            elapsedSeconds: 0.85,
+            deliveredBuffers: 0,
+            nonSilentBuffers: 0,
+            formatHealthy: true,
+            isBluetoothInput: true,
+            useVoiceProcessing: true,
+            engineMode: .directInputOnlyHAL,
+            deviceName: "AirPods Pro",
+            noFramesRecoveryAttempts: 2,
+            allZeroRecoveryAttempts: 0,
+            policy: policy
+        ) else { return XCTFail("Expected fatalStall when AirPods recoveries are exhausted") }
+
+        // Format drift triggers rebuild -> VPIO fallback -> fatalStall even when buffers were delivered
+        guard case .rebuildCapture = AudioCaptureLivenessEvaluator.evaluate(
+            elapsedSeconds: 0.1,
+            deliveredBuffers: 10,
+            nonSilentBuffers: 10,
+            formatHealthy: false,
+            isBluetoothInput: true,
+            useVoiceProcessing: true,
+            engineMode: .directInputOnlyHAL,
+            deviceName: "AirPods Pro",
+            noFramesRecoveryAttempts: 0,
+            allZeroRecoveryAttempts: 0,
+            policy: policy
+        ) else { return XCTFail("Expected rebuildCapture on format drift attempt 0") }
+
+        guard case .fallbackToVPIO = AudioCaptureLivenessEvaluator.evaluate(
+            elapsedSeconds: 0.1,
+            deliveredBuffers: 10,
+            nonSilentBuffers: 10,
+            formatHealthy: false,
+            isBluetoothInput: true,
+            useVoiceProcessing: true,
+            engineMode: .directInputOnlyHAL,
+            deviceName: "AirPods Pro",
+            noFramesRecoveryAttempts: 1,
+            allZeroRecoveryAttempts: 0,
+            policy: policy
+        ) else { return XCTFail("Expected fallbackToVPIO on format drift attempt 1") }
+
+        guard case .fatalStall = AudioCaptureLivenessEvaluator.evaluate(
+            elapsedSeconds: 0.1,
+            deliveredBuffers: 10,
+            nonSilentBuffers: 10,
+            formatHealthy: false,
+            isBluetoothInput: true,
+            useVoiceProcessing: true,
+            engineMode: .directInputOnlyHAL,
+            deviceName: "AirPods Pro",
+            noFramesRecoveryAttempts: 2,
+            allZeroRecoveryAttempts: 0,
+            policy: policy
+        ) else { return XCTFail("Expected fatalStall on format drift attempt 2") }
+
+        // All-zero digital silence: wait before 2.0s, rebuild once, then warnSilentOnly (never fatalStall)
+        XCTAssertEqual(
+            AudioCaptureLivenessEvaluator.evaluate(
+                elapsedSeconds: 1.5,
+                deliveredBuffers: 40,
+                nonSilentBuffers: 0,
+                formatHealthy: true,
+                isBluetoothInput: true,
+                useVoiceProcessing: true,
+                engineMode: .directInputOnlyHAL,
+                deviceName: "AirPods Pro",
+                noFramesRecoveryAttempts: 0,
+                allZeroRecoveryAttempts: 0,
+                policy: policy
+            ),
+            .waiting
+        )
+
+        guard case .rebuildCapture = AudioCaptureLivenessEvaluator.evaluate(
+            elapsedSeconds: 2.1,
+            deliveredBuffers: 40,
+            nonSilentBuffers: 0,
+            formatHealthy: true,
+            isBluetoothInput: true,
+            useVoiceProcessing: true,
+            engineMode: .directInputOnlyHAL,
+            deviceName: "AirPods Pro",
+            noFramesRecoveryAttempts: 0,
+            allZeroRecoveryAttempts: 0,
+            policy: policy
+        ) else { return XCTFail("Expected rebuildCapture on first Bluetooth all-zero silence timeout") }
+
+        guard case .warnSilentOnly = AudioCaptureLivenessEvaluator.evaluate(
+            elapsedSeconds: 2.1,
+            deliveredBuffers: 40,
+            nonSilentBuffers: 0,
+            formatHealthy: true,
+            isBluetoothInput: true,
+            useVoiceProcessing: true,
+            engineMode: .directInputOnlyHAL,
+            deviceName: "AirPods Pro",
+            noFramesRecoveryAttempts: 0,
+            allZeroRecoveryAttempts: 1,
+            policy: policy
+        ) else { return XCTFail("Expected warnSilentOnly after Bluetooth all-zero silence rebuild") }
+    }
+
+    func testAudioCaptureLivenessEvaluatorNeverFallsBackToVPIOForNonAppleBluetoothA2DPBypass() {
+        let localPolicy = AudioCaptureLivenessPolicy.forRoute(isBluetoothInput: false)
+        XCTAssertEqual(localPolicy.maxAllZeroRecoveries, 0)
+
+        // When useVoiceProcessing == false (e.g. Sony A2DP bypass) or non-BT input, never emit fallbackToVPIO
+        for attempt in 0..<2 {
+            let verdict = AudioCaptureLivenessEvaluator.evaluate(
+                elapsedSeconds: 2.0,
+                deliveredBuffers: 0,
+                nonSilentBuffers: 0,
+                formatHealthy: true,
+                isBluetoothInput: true,
+                useVoiceProcessing: false,
+                engineMode: .directInputOnlyHAL,
+                deviceName: "MacBook Pro Microphone",
+                noFramesRecoveryAttempts: attempt,
+                allZeroRecoveryAttempts: 0,
+                policy: localPolicy
+            )
+            guard case .rebuildCapture = verdict else {
+                return XCTFail("Expected rebuildCapture (never fallbackToVPIO) at attempt \(attempt), got \(verdict)")
+            }
+        }
+
+        let exhausted = AudioCaptureLivenessEvaluator.evaluate(
+            elapsedSeconds: 2.0,
+            deliveredBuffers: 0,
+            nonSilentBuffers: 0,
+            formatHealthy: true,
+            isBluetoothInput: false,
+            useVoiceProcessing: false,
+            engineMode: .directInputOnlyHAL,
+            deviceName: "MacBook Pro Microphone",
+            noFramesRecoveryAttempts: 2,
+            allZeroRecoveryAttempts: 0,
+            policy: localPolicy
+        )
+        guard case .fatalStall = exhausted else {
+            return XCTFail("Expected fatalStall when non-BT recoveries are exhausted, got \(exhausted)")
+        }
+
+        // Local muted mic (all-zero silence past 3.0s) warns immediately without rebuilding
+        let silentLocal = AudioCaptureLivenessEvaluator.evaluate(
+            elapsedSeconds: 3.1,
+            deliveredBuffers: 60,
+            nonSilentBuffers: 0,
+            formatHealthy: true,
+            isBluetoothInput: false,
+            useVoiceProcessing: true,
+            engineMode: .directInputOnlyHAL,
+            deviceName: "MacBook Pro Microphone",
+            noFramesRecoveryAttempts: 0,
+            allZeroRecoveryAttempts: 0,
+            policy: localPolicy
+        )
+        guard case .warnSilentOnly = silentLocal else {
+            return XCTFail("Expected warnSilentOnly on muted local mic, got \(silentLocal)")
+        }
+    }
+
+    func testDirectHALBufferHasNonZeroAudioEdgeCases() throws {
+        let format = try XCTUnwrap(AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false))
+
+        // Empty buffer (frameLength == 0)
+        let emptyBuf = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16))
+        emptyBuf.frameLength = 0
+        XCTAssertFalse(DirectHALAudioInputCapture.bufferHasNonZeroAudio(emptyBuf))
+
+        // All zeros
+        let zeroBuf = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16))
+        zeroBuf.frameLength = 16
+        for i in 0..<16 { zeroBuf.floatChannelData![0][i] = 0 }
+        XCTAssertFalse(DirectHALAudioInputCapture.bufferHasNonZeroAudio(zeroBuf))
+
+        // Sub-threshold epsilon
+        let tinyBuf = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16))
+        tinyBuf.frameLength = 16
+        for i in 0..<16 { tinyBuf.floatChannelData![0][i] = 1e-7 }
+        XCTAssertFalse(DirectHALAudioInputCapture.bufferHasNonZeroAudio(tinyBuf))
+
+        // Non-finite values alone must return false
+        let nanBuf = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16))
+        nanBuf.frameLength = 16
+        for i in 0..<16 { nanBuf.floatChannelData![0][i] = 0 }
+        nanBuf.floatChannelData![0][0] = .nan
+        nanBuf.floatChannelData![0][5] = .infinity
+        nanBuf.floatChannelData![0][10] = -.infinity
+        XCTAssertFalse(DirectHALAudioInputCapture.bufferHasNonZeroAudio(nanBuf))
+
+        // Single finite sample above threshold at final frame index
+        let signalBuf = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16))
+        signalBuf.frameLength = 16
+        for i in 0..<16 { signalBuf.floatChannelData![0][i] = 0 }
+        signalBuf.floatChannelData![0][15] = 0.01
+        XCTAssertTrue(DirectHALAudioInputCapture.bufferHasNonZeroAudio(signalBuf))
     }
 
     @MainActor

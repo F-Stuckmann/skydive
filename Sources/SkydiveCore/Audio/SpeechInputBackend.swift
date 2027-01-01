@@ -1,3 +1,4 @@
+import Accelerate
 import AudioToolbox
 import AVFAudio
 import AVFoundation
@@ -5,6 +6,7 @@ import CoreAudio
 import Darwin
 import Foundation
 @preconcurrency import Speech
+import Synchronization
 
 /// Health & availability status for Skydive's native ANE speech-to-text engine.
 public struct SpeechBackendStatus: Codable, Sendable, Equatable {
@@ -44,6 +46,165 @@ public enum AudioMemoryPreflight {
     }
 }
 
+/// Point-in-time health snapshot of a `DirectHALAudioInputCapture` stream.
+public struct DirectHALStreamHealthSnapshot: Sendable, Equatable {
+    public let deliveredBuffers: Int
+    public let nonSilentBuffers: Int
+    public let renderErrors: Int
+    public let converterErrors: Int
+    public let isDeviceAlive: Bool
+    public let formatMatchesInitialized: Bool
+
+    public init(
+        deliveredBuffers: Int,
+        nonSilentBuffers: Int,
+        renderErrors: Int,
+        converterErrors: Int,
+        isDeviceAlive: Bool,
+        formatMatchesInitialized: Bool
+    ) {
+        self.deliveredBuffers = deliveredBuffers
+        self.nonSilentBuffers = nonSilentBuffers
+        self.renderErrors = renderErrors
+        self.converterErrors = converterErrors
+        self.isDeviceAlive = isDeviceAlive
+        self.formatMatchesInitialized = formatMatchesInitialized
+    }
+}
+
+/// Deterministic timeout and recovery policy for the audio capture liveness watchdog.
+public struct AudioCaptureLivenessPolicy: Sendable, Equatable {
+    public let noFramesTimeoutSeconds: TimeInterval
+    public let allZeroSilenceTimeoutSeconds: TimeInterval
+    public let maxNoFramesRecoveries: Int
+    public let maxAllZeroRecoveries: Int
+
+    public init(
+        noFramesTimeoutSeconds: TimeInterval,
+        allZeroSilenceTimeoutSeconds: TimeInterval,
+        maxNoFramesRecoveries: Int,
+        maxAllZeroRecoveries: Int
+    ) {
+        self.noFramesTimeoutSeconds = noFramesTimeoutSeconds
+        self.allZeroSilenceTimeoutSeconds = allZeroSilenceTimeoutSeconds
+        self.maxNoFramesRecoveries = maxNoFramesRecoveries
+        self.maxAllZeroRecoveries = maxAllZeroRecoveries
+    }
+
+    public static func forRoute(isBluetoothInput: Bool) -> AudioCaptureLivenessPolicy {
+        if isBluetoothInput {
+            return AudioCaptureLivenessPolicy(
+                noFramesTimeoutSeconds: 0.8,
+                allZeroSilenceTimeoutSeconds: 2.0,
+                maxNoFramesRecoveries: 2,
+                maxAllZeroRecoveries: 1
+            )
+        }
+        return AudioCaptureLivenessPolicy(
+            noFramesTimeoutSeconds: 1.5,
+            allZeroSilenceTimeoutSeconds: 3.0,
+            maxNoFramesRecoveries: 2,
+            maxAllZeroRecoveries: 0
+        )
+    }
+}
+
+/// Recovery decision returned by `AudioCaptureLivenessEvaluator`.
+public enum AudioCaptureLivenessVerdict: Sendable, Equatable {
+    case healthy
+    case waiting
+    case rebuildCapture(reason: String)
+    case fallbackToVPIO(reason: String)
+    case warnSilentOnly(message: String)
+    case fatalStall(message: String)
+}
+
+/// Pure, testable evaluator that decides when a live audio stream has stalled, drifted in format,
+/// or is delivering digital silence, and whether to rebuild DirectHAL or fall back to VPIO.
+public enum AudioCaptureLivenessEvaluator {
+    public static func evaluate(
+        elapsedSeconds: TimeInterval,
+        deliveredBuffers: Int,
+        nonSilentBuffers: Int,
+        formatHealthy: Bool,
+        isBluetoothInput: Bool,
+        useVoiceProcessing: Bool,
+        engineMode: AudioCaptureEngineMode,
+        deviceName: String,
+        noFramesRecoveryAttempts: Int,
+        allZeroRecoveryAttempts: Int,
+        policy: AudioCaptureLivenessPolicy
+    ) -> AudioCaptureLivenessVerdict {
+        if formatHealthy && nonSilentBuffers > 0 {
+            return .healthy
+        }
+
+        if !formatHealthy {
+            if noFramesRecoveryAttempts < policy.maxNoFramesRecoveries {
+                if engineMode == .directInputOnlyHAL
+                    && isBluetoothInput
+                    && useVoiceProcessing
+                    && noFramesRecoveryAttempts >= 1
+                {
+                    return .fallbackToVPIO(
+                        reason: "Bluetooth DirectHAL format drift persisted on \(deviceName) after rebuild"
+                    )
+                }
+                return .rebuildCapture(
+                    reason: "CoreAudio hardware format/device drift on \(deviceName)"
+                )
+            }
+            return .fatalStall(
+                message: "Microphone format drift could not recover on \(deviceName)."
+            )
+        }
+
+        if deliveredBuffers == 0 {
+            if elapsedSeconds < policy.noFramesTimeoutSeconds {
+                return .waiting
+            }
+            if noFramesRecoveryAttempts < policy.maxNoFramesRecoveries {
+                if engineMode == .directInputOnlyHAL
+                    && isBluetoothInput
+                    && useVoiceProcessing
+                    && noFramesRecoveryAttempts >= 1
+                {
+                    return .fallbackToVPIO(
+                        reason: "Bluetooth DirectHAL stalled (0 frames) on \(deviceName) after rebuild"
+                    )
+                }
+                return .rebuildCapture(
+                    reason: String(
+                        format: "No audio frames received from %@ after %.1fs",
+                        deviceName,
+                        elapsedSeconds
+                    )
+                )
+            }
+            return .fatalStall(
+                message: "Microphone stream stalled (no audio frames received from \(deviceName))."
+            )
+        }
+
+        if elapsedSeconds < policy.allZeroSilenceTimeoutSeconds {
+            return .waiting
+        }
+        if allZeroRecoveryAttempts < policy.maxAllZeroRecoveries {
+            return .rebuildCapture(
+                reason: String(
+                    format: "All-zero digital silence on %@ after %.1fs (buffers=%d)",
+                    deviceName,
+                    elapsedSeconds,
+                    deliveredBuffers
+                )
+            )
+        }
+        return .warnSilentOnly(
+            message: "Audio stream on \(deviceName) is delivering all-zero digital silence (buffers=\(deliveredBuffers)); check microphone mute or input route."
+        )
+    }
+}
+
 /// Pure CoreAudio input-only AUHAL (`kAudioUnitSubType_HALOutput`) capture unit pinned directly
 /// to a concrete `AudioDeviceID` BEFORE `AudioUnitInitialize`.
 ///
@@ -58,6 +219,32 @@ public enum AudioMemoryPreflight {
 ///    and start in ~32–42 ms on hotkey press (vs ~1,700–2,100 ms cold VPIO), never ducks music,
 ///    and never touches Bluetooth.
 public final class DirectHALAudioInputCapture: @unchecked Sendable {
+    /// Zero-allocation check returning `true` as soon as a finite sample exceeds `threshold`.
+    public static func bufferHasNonZeroAudio(_ buffer: AVAudioPCMBuffer, threshold: Float = 1e-6) -> Bool {
+        let frameCount = Int(buffer.frameLength)
+        guard frameCount > 0 else { return false }
+        if let floatData = buffer.floatChannelData {
+            let samples = floatData[0]
+            for i in 0..<frameCount {
+                let s = samples[i]
+                if s.isFinite && abs(s) > threshold {
+                    return true
+                }
+            }
+            return false
+        }
+        if let int16Data = buffer.int16ChannelData {
+            let samples = int16Data[0]
+            for i in 0..<frameCount {
+                if abs(Float(samples[i]) / 32768.0) > threshold {
+                    return true
+                }
+            }
+            return false
+        }
+        return false
+    }
+
     private final class RenderContext {
         static let consecutiveErrorFailureThreshold = 25
 
@@ -65,9 +252,14 @@ public final class DirectHALAudioInputCapture: @unchecked Sendable {
         let sourceFormat: AVAudioFormat
         let outputFormat: AVAudioFormat
         let converter: AVAudioConverter
+        let deliveredBuffers = Atomic<Int>(0)
+        let nonSilentBuffers = Atomic<Int>(0)
+        let renderErrors = Atomic<Int>(0)
+        let converterErrors = Atomic<Int>(0)
         var onBuffer: (@Sendable (AVAudioPCMBuffer) -> Void)?
         var onStreamFailure: (@Sendable (OSStatus) -> Void)?
         var consecutiveRenderErrors: Int = 0
+        var consecutiveConverterErrors: Int = 0
         var didReportFailure: Bool = false
 
         init(
@@ -84,6 +276,16 @@ public final class DirectHALAudioInputCapture: @unchecked Sendable {
             self.converter = converter
             self.onBuffer = onBuffer
             self.onStreamFailure = onStreamFailure
+        }
+
+        func resetHealthCounters() {
+            deliveredBuffers.store(0, ordering: .relaxed)
+            nonSilentBuffers.store(0, ordering: .relaxed)
+            renderErrors.store(0, ordering: .relaxed)
+            converterErrors.store(0, ordering: .relaxed)
+            consecutiveRenderErrors = 0
+            consecutiveConverterErrors = 0
+            didReportFailure = false
         }
     }
 
@@ -269,6 +471,7 @@ public final class DirectHALAudioInputCapture: @unchecked Sendable {
                 inBuffer.mutableAudioBufferList
             )
             if renderErr != noErr {
+                ctx.renderErrors.add(1, ordering: .relaxed)
                 ctx.consecutiveRenderErrors += 1
                 if !ctx.didReportFailure,
                    ctx.consecutiveRenderErrors >= RenderContext.consecutiveErrorFailureThreshold,
@@ -302,8 +505,24 @@ public final class DirectHALAudioInputCapture: @unchecked Sendable {
                 return inBuffer
             }
             if convError != nil {
+                ctx.converterErrors.add(1, ordering: .relaxed)
+                ctx.consecutiveConverterErrors += 1
                 ctx.converter.reset()
+                if !ctx.didReportFailure,
+                   ctx.consecutiveConverterErrors >= RenderContext.consecutiveErrorFailureThreshold,
+                   let failureHandler = ctx.onStreamFailure
+                {
+                    ctx.didReportFailure = true
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        failureHandler(kAudioUnitErr_FormatNotSupported)
+                    }
+                }
             } else if outBuffer.frameLength > 0 {
+                ctx.consecutiveConverterErrors = 0
+                ctx.deliveredBuffers.add(1, ordering: .relaxed)
+                if DirectHALAudioInputCapture.bufferHasNonZeroAudio(outBuffer) {
+                    ctx.nonSilentBuffers.add(1, ordering: .relaxed)
+                }
                 bufferHandler(outBuffer)
             }
             return noErr
@@ -378,11 +597,69 @@ public final class DirectHALAudioInputCapture: @unchecked Sendable {
         }
     }
 
+    /// Returns `true` when the pinned CoreAudio input device is still alive and its hardware
+    /// sample rate / channel count still match this initialized AudioUnit.
+    public func isHardwareDeviceAndFormatHealthy() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let unit = audioUnit else { return false }
+        return (try? verifyHardwareDeviceAndFormatLocked(unit)) != nil
+    }
+
+    /// Returns a lock-free snapshot of stream frame counters and hardware format liveness.
+    public func currentStreamHealthSnapshot() -> DirectHALStreamHealthSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let unit = audioUnit, let ref = contextRef else {
+            return DirectHALStreamHealthSnapshot(
+                deliveredBuffers: 0,
+                nonSilentBuffers: 0,
+                renderErrors: 0,
+                converterErrors: 0,
+                isDeviceAlive: false,
+                formatMatchesInitialized: false
+            )
+        }
+        let ctx = ref.takeUnretainedValue()
+        var isAlive: UInt32 = 0
+        var aliveSize = UInt32(MemoryLayout<UInt32>.size)
+        var aliveAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceIsAlive,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let aliveOK = AudioObjectGetPropertyData(deviceID, &aliveAddr, 0, nil, &aliveSize, &isAlive) == noErr && isAlive != 0
+
+        var hwFormat = AudioStreamBasicDescription()
+        var fmtSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        let fmtStatus = AudioUnitGetProperty(
+            unit,
+            kAudioUnitProperty_StreamFormat,
+            kAudioUnitScope_Input,
+            1,
+            &hwFormat,
+            &fmtSize
+        )
+        let fmtOK = fmtStatus == noErr
+            && abs(hwFormat.mSampleRate - sourceFormat.sampleRate) <= 1.0
+            && hwFormat.mChannelsPerFrame == sourceFormat.channelCount
+
+        return DirectHALStreamHealthSnapshot(
+            deliveredBuffers: ctx.deliveredBuffers.load(ordering: .relaxed),
+            nonSilentBuffers: ctx.nonSilentBuffers.load(ordering: .relaxed),
+            renderErrors: ctx.renderErrors.load(ordering: .relaxed),
+            converterErrors: ctx.converterErrors.load(ordering: .relaxed),
+            isDeviceAlive: aliveOK,
+            formatMatchesInitialized: fmtOK
+        )
+    }
+
     public func start() throws {
         lock.lock()
         defer { lock.unlock() }
         guard let unit = audioUnit, !isStarted else { return }
         try verifyHardwareDeviceAndFormatLocked(unit)
+        contextRef?.takeUnretainedValue().resetHealthCounters()
         let startStatus = AudioOutputUnitStart(unit)
         guard startStatus == noErr else {
             throw SpeechInputError.audioEngineFailed("AudioOutputUnitStart failed (OSStatus=\(startStatus)).")
@@ -405,8 +682,7 @@ public final class DirectHALAudioInputCapture: @unchecked Sendable {
 
         let ctx = ref.takeUnretainedValue()
         ctx.converter.reset()
-        ctx.consecutiveRenderErrors = 0
-        ctx.didReportFailure = false
+        ctx.resetHealthCounters()
         ctx.onBuffer = onBuffer
         ctx.onStreamFailure = onStreamFailure
 
@@ -431,8 +707,7 @@ public final class DirectHALAudioInputCapture: @unchecked Sendable {
         if let ctx = contextRef?.takeUnretainedValue() {
             ctx.onBuffer = nil
             ctx.onStreamFailure = nil
-            ctx.consecutiveRenderErrors = 0
-            ctx.didReportFailure = false
+            ctx.resetHealthCounters()
             ctx.converter.reset()
         }
     }
@@ -518,6 +793,23 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
     private var configurationChangeObserver: NSObjectProtocol?
     private var halListenerQueue = DispatchQueue(label: "com.skydive.audio.hal-route-listener", qos: .userInitiated)
     private var halPropertyListeners: [(AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
+    private var halDevicePropertyListeners: [(AudioObjectID, AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
+    private var livenessWatchdogTimer: DispatchSourceTimer?
+    private var captureAttemptStartedAtUptime: CFAbsoluteTime = 0
+    private var noFramesRecoveryAttempts: Int = 0
+    private var allZeroRecoveryAttempts: Int = 0
+    private var didWarnAllZeroSilence: Bool = false
+    private final class VPIOStreamCounters: Sendable {
+        let delivered = Atomic<Int>(0)
+        let nonSilent = Atomic<Int>(0)
+
+        func reset() {
+            delivered.store(0, ordering: .relaxed)
+            nonSilent.store(0, ordering: .relaxed)
+        }
+    }
+
+    private let vpioCounters = VPIOStreamCounters()
 
     public init(
         router: AudioInputRouter = .shared,
@@ -821,6 +1113,9 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
         activeOnVADControlSamples = onVADControlSamples
         activeOnCaptureError = onCaptureError
         _lastStartUsedStandby = false
+        noFramesRecoveryAttempts = 0
+        allZeroRecoveryAttempts = 0
+        didWarnAllZeroSilence = false
 
         let decision = router.resolveFastRoutingDecision()
         let outDev = router.cachedDefaultOutputDevice()
@@ -1054,7 +1349,9 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
             activeOutputFormat = outputFormat
             activeOnBuffer = onBuffer
             activeOnCaptureError = onCaptureError
-            installHALRouteChangeListenersLocked()
+            installHALRouteChangeListenersLocked(forDeviceID: targetDeviceID)
+            captureAttemptStartedAtUptime = CFAbsoluteTimeGetCurrent()
+            armLivenessWatchdogLocked(generation: generation)
 
         case .voiceProcessingEngine:
             // Dispose any parked standby AUHAL before starting VPIO so the mic is never double-bound.
@@ -1093,7 +1390,9 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
                 )
             }
 
+            vpioCounters.reset()
             let targetRate = outputFormat.sampleRate
+            let counters = vpioCounters
             input.installTap(onBus: 0, bufferSize: 512, format: source) { buffer, _ in
                 let capacity = AVAudioFrameCount(ceil(Double(buffer.frameLength) * targetRate / source.sampleRate)) + 32
                 guard let output = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: capacity) else { return }
@@ -1113,6 +1412,10 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
                     return
                 }
                 guard output.frameLength > 0 else { return }
+                counters.delivered.add(1, ordering: .relaxed)
+                if DirectHALAudioInputCapture.bufferHasNonZeroAudio(output) {
+                    counters.nonSilent.add(1, ordering: .relaxed)
+                }
                 onBuffer(output)
             }
 
@@ -1132,10 +1435,12 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
                 teardownHardwareLocked(preserveStandby: false)
                 throw SpeechInputError.audioEngineFailed(error.localizedDescription)
             }
+            captureAttemptStartedAtUptime = CFAbsoluteTimeGetCurrent()
+            armLivenessWatchdogLocked(generation: generation)
         }
     }
 
-    private func installHALRouteChangeListenersLocked() {
+    private func installHALRouteChangeListenersLocked(forDeviceID deviceID: AudioDeviceID) {
         removeHALRouteChangeListenersLocked()
         let systemObject = AudioObjectID(kAudioObjectSystemObject)
         let selectors: [AudioObjectPropertySelector] = [
@@ -1157,15 +1462,173 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
                 halPropertyListeners.append((address, block))
             }
         }
+
+        guard deviceID != kAudioObjectUnknown, deviceID != 0 else { return }
+        let deviceProperties: [(AudioObjectPropertySelector, AudioObjectPropertyScope)] = [
+            (kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal),
+            (kAudioDevicePropertyStreamFormat, kAudioDevicePropertyScopeInput),
+            (kAudioDevicePropertyStreams, kAudioDevicePropertyScopeInput),
+            (kAudioDevicePropertyDeviceIsAlive, kAudioObjectPropertyScopeGlobal),
+        ]
+        for (selector, scope) in deviceProperties {
+            var address = AudioObjectPropertyAddress(
+                mSelector: selector,
+                mScope: scope,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            guard AudioObjectHasProperty(deviceID, &address) else { continue }
+            let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                self?.handleHALRouteChange()
+            }
+            let status = AudioObjectAddPropertyListenerBlock(deviceID, &address, halListenerQueue, block)
+            if status == noErr {
+                halDevicePropertyListeners.append((deviceID, address, block))
+            }
+        }
     }
 
     private func removeHALRouteChangeListenersLocked() {
-        guard !halPropertyListeners.isEmpty else { return }
-        let systemObject = AudioObjectID(kAudioObjectSystemObject)
-        for (var address, block) in halPropertyListeners {
-            _ = AudioObjectRemovePropertyListenerBlock(systemObject, &address, halListenerQueue, block)
+        if !halPropertyListeners.isEmpty {
+            let systemObject = AudioObjectID(kAudioObjectSystemObject)
+            for (var address, block) in halPropertyListeners {
+                _ = AudioObjectRemovePropertyListenerBlock(systemObject, &address, halListenerQueue, block)
+            }
+            halPropertyListeners.removeAll()
         }
-        halPropertyListeners.removeAll()
+        if !halDevicePropertyListeners.isEmpty {
+            for (deviceID, var address, block) in halDevicePropertyListeners {
+                _ = AudioObjectRemovePropertyListenerBlock(deviceID, &address, halListenerQueue, block)
+            }
+            halDevicePropertyListeners.removeAll()
+        }
+    }
+
+    private func armLivenessWatchdogLocked(generation: UInt64) {
+        disarmLivenessWatchdogLocked()
+        let timer = DispatchSource.makeTimerSource(queue: halListenerQueue)
+        timer.schedule(deadline: .now() + 0.25, repeating: 0.25, leeway: .milliseconds(50))
+        timer.setEventHandler { [weak self] in
+            self?.evaluateLivenessWatchdog(generation: generation)
+        }
+        livenessWatchdogTimer = timer
+        timer.resume()
+    }
+
+    private func disarmLivenessWatchdogLocked() {
+        if let timer = livenessWatchdogTimer {
+            livenessWatchdogTimer = nil
+            timer.cancel()
+        }
+    }
+
+    private func evaluateLivenessWatchdog(generation: UInt64) {
+        lock.lock()
+        guard isCaptureExpectedActive,
+              captureSessionGeneration == generation,
+              let mode = activeEngineMode
+        else {
+            lock.unlock()
+            return
+        }
+
+        let delivered: Int
+        let nonSilent: Int
+        let formatHealthy: Bool
+        switch mode {
+        case .directInputOnlyHAL:
+            if let snap = directHALCapture?.currentStreamHealthSnapshot() {
+                delivered = snap.deliveredBuffers
+                nonSilent = snap.nonSilentBuffers
+                formatHealthy = snap.isDeviceAlive && snap.formatMatchesInitialized
+            } else {
+                delivered = 0
+                nonSilent = 0
+                formatHealthy = false
+            }
+        case .voiceProcessingEngine:
+            delivered = vpioCounters.delivered.load(ordering: .relaxed)
+            nonSilent = vpioCounters.nonSilent.load(ordering: .relaxed)
+            formatHealthy = (engine?.isRunning ?? false)
+        }
+
+        let elapsed = max(0.0, CFAbsoluteTimeGetCurrent() - captureAttemptStartedAtUptime)
+        let isBT = lastRoutingDecision?.effectiveInputDevice?.isBluetooth ?? false
+        let useVPIO = lastRoutingDecision?.useVoiceProcessing ?? true
+        let deviceName = lastRoutingDecision?.effectiveInputDevice?.name ?? "System Default"
+        let policy = AudioCaptureLivenessPolicy.forRoute(isBluetoothInput: isBT)
+
+        let verdict = AudioCaptureLivenessEvaluator.evaluate(
+            elapsedSeconds: elapsed,
+            deliveredBuffers: delivered,
+            nonSilentBuffers: nonSilent,
+            formatHealthy: formatHealthy,
+            isBluetoothInput: isBT,
+            useVoiceProcessing: useVPIO,
+            engineMode: mode,
+            deviceName: deviceName,
+            noFramesRecoveryAttempts: noFramesRecoveryAttempts,
+            allZeroRecoveryAttempts: allZeroRecoveryAttempts,
+            policy: policy
+        )
+
+        switch verdict {
+        case .healthy:
+            disarmLivenessWatchdogLocked()
+            lock.unlock()
+
+        case .waiting:
+            lock.unlock()
+
+        case .rebuildCapture(let reason):
+            SkydiveRuntimeLogger.shared.warn("audio.hal", "liveness watchdog rebuilding capture: \(reason)")
+            if delivered == 0 || !formatHealthy {
+                noFramesRecoveryAttempts += 1
+            } else {
+                allZeroRecoveryAttempts += 1
+            }
+            router.invalidateRouteCache()
+            let freshDecision = router.resolveRoutingDecision()
+            recoverCaptureLocked(
+                generation: generation,
+                initialDecision: freshDecision,
+                allowDelayedRetry: true,
+                failureContext: reason
+            )
+            lock.unlock()
+
+        case .fallbackToVPIO(let reason):
+            SkydiveRuntimeLogger.shared.warn("audio.hal", "liveness watchdog falling back to VPIO: \(reason)")
+            noFramesRecoveryAttempts += 1
+            router.invalidateRouteCache()
+            let freshDecision = router.resolveRoutingDecision()
+            recoverCaptureLocked(
+                generation: generation,
+                initialDecision: freshDecision,
+                allowDelayedRetry: true,
+                failureContext: reason,
+                forceVPIOFallback: true
+            )
+            lock.unlock()
+
+        case .warnSilentOnly(let message):
+            if !didWarnAllZeroSilence {
+                didWarnAllZeroSilence = true
+                SkydiveRuntimeLogger.shared.warn("audio.hal", message)
+            }
+            disarmLivenessWatchdogLocked()
+            lock.unlock()
+
+        case .fatalStall(let message):
+            SkydiveRuntimeLogger.shared.error("audio.hal", message)
+            let errorHandler = activeOnCaptureError
+            stopLocked()
+            lock.unlock()
+            if let errorHandler {
+                DispatchQueue.global(qos: .userInitiated).async {
+                    errorHandler(message)
+                }
+            }
+        }
     }
 
     private func handleHALRouteChange() {
@@ -1180,11 +1643,27 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
         let generation = captureSessionGeneration
         let requireAEC = activeRequireEchoCancellation
         let freshDecision = router.resolveRoutingDecision()
-        // If we are still using Direct Input-Only HAL on the exact same device ID, do NOT interrupt capture.
+        // If we are still using Direct Input-Only HAL on the exact same device ID, only skip
+        // rebuild when the hardware device & stream format still match what AUHAL initialized with.
         if freshDecision.captureEngineMode(requireEchoCancellation: requireAEC) == .directInputOnlyHAL,
            freshDecision.directHALTargetDeviceID == activeHAL.deviceID
         {
-            lastRoutingDecision = freshDecision
+            if activeHAL.isHardwareDeviceAndFormatHealthy() {
+                lastRoutingDecision = freshDecision
+                lock.unlock()
+                return
+            }
+            let devName = freshDecision.effectiveInputDevice?.name ?? "device \(activeHAL.deviceID)"
+            SkydiveRuntimeLogger.shared.warn(
+                "audio.hal",
+                "DirectHAL format/device drift detected on \(devName); rebuilding capture"
+            )
+            recoverCaptureLocked(
+                generation: generation,
+                initialDecision: freshDecision,
+                allowDelayedRetry: true,
+                failureContext: "DirectHAL format/device drift on \(devName)"
+            )
             lock.unlock()
             return
         }
@@ -1250,7 +1729,8 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
         generation: UInt64,
         initialDecision: AudioInputRoutingDecision,
         allowDelayedRetry: Bool,
-        failureContext: String? = nil
+        failureContext: String? = nil,
+        forceVPIOFallback: Bool = false
     ) {
         guard isCaptureExpectedActive,
               captureSessionGeneration == generation,
@@ -1260,7 +1740,8 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
             return
         }
         let errorHandler = activeOnCaptureError
-        let requireAEC = activeRequireEchoCancellation
+        // Never force VPIO when `initialDecision.useVoiceProcessing == false` (preserves Sony/non-Apple BT A2DP safety).
+        let requireAEC = (forceVPIOFallback && initialDecision.useVoiceProcessing) ? true : activeRequireEchoCancellation
         teardownHardwareLocked(preserveStandby: false)
 
         do {
@@ -1271,6 +1752,12 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
                 generation: generation,
                 onBuffer: handler,
                 onCaptureError: errorHandler
+            )
+            let devName = initialDecision.effectiveInputDevice?.name ?? "System Default"
+            let modeLabel = activeEngineMode?.rawValue ?? "unknown"
+            SkydiveRuntimeLogger.shared.info(
+                "audio.hal",
+                "recovered capture mode=\(modeLabel) device=\"\(devName)\" reason=\"\(failureContext ?? "route_change")\""
             )
             return
         } catch {
@@ -1294,6 +1781,10 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
                     onBuffer: handler,
                     onCaptureError: errorHandler
                 )) != nil {
+                    SkydiveRuntimeLogger.shared.info(
+                        "audio.hal",
+                        "recovered capture via default VPIO fallback reason=\"\(failureContext ?? "route_change")\""
+                    )
                     return
                 }
             }
@@ -1310,7 +1801,8 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
                         generation: generation,
                         initialDecision: retryDecision,
                         allowDelayedRetry: false,
-                        failureContext: failureContext
+                        failureContext: failureContext,
+                        forceVPIOFallback: forceVPIOFallback
                     )
                 }
                 return
@@ -1319,6 +1811,7 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
             // Recovery exhausted: clear active state and notify the backend so the UI never pretends to listen.
             stopLocked()
             let detail = failureContext.map { "\($0): \(error.localizedDescription)" } ?? error.localizedDescription
+            SkydiveRuntimeLogger.shared.error("audio.hal", "capture recovery exhausted: \(detail)")
             if let errorHandler {
                 DispatchQueue.global(qos: .userInitiated).async {
                     errorHandler("Audio capture interrupted: \(detail)")
@@ -1406,6 +1899,7 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
     }
 
     private func teardownHardwareLocked(preserveStandby: Bool) {
+        disarmLivenessWatchdogLocked()
         removeConfigurationChangeObserverLocked()
         removeHALRouteChangeListenersLocked()
         activeEngineMode = nil
@@ -1495,6 +1989,9 @@ public protocol SpeechInputBackend: Sendable {
     func unloadModels() async
     /// Refreshes standby CoreAudio capture hardware cleanly (e.g. after macOS sleep/wake or mic permission grant).
     func refreshAudioStandby() async
+    /// Refreshes standby capture hardware and re-warms loaded neural graphs after macOS sleep/wake
+    /// without reloading weights previously evicted by memory pressure.
+    func refreshAfterSystemWake() async
     /// Atomically discards all buffered voice audio, VAD/manual-toggle speech buffers,
     /// partial transcripts, queued utterances, and in-flight decodes while keeping the
     /// microphone actively listening (if currently open) on a fresh epoch.
@@ -1544,6 +2041,7 @@ public extension SpeechInputBackend {
     func prewarm() async {}
     func unloadModels() async {}
     func refreshAudioStandby() async { await prewarm() }
+    func refreshAfterSystemWake() async { await refreshAudioStandby() }
     func discardBufferedVoice() async {}
     func resetTranscriptionForFocusChange() async {
         await discardBufferedVoice()
