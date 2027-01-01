@@ -943,6 +943,248 @@ final class AudioIsolationAndFlaggingTests: XCTestCase {
         orchestrator.shutdownBackendsImmediately()
         XCTAssertEqual(spyDuck.events.last, .stopImmediately)
     }
+
+    func testSystemAudioDuckingWarmIdleTTLPreferencesAndTapConfiguration() {
+        // Warm Idle TTL clamping & environment parsing
+        XCTAssertEqual(SystemAudioDuckingPreferences.loadWarmIdleTTLSeconds(environment: [:]), 60.0, accuracy: 1e-6)
+        XCTAssertEqual(
+            SystemAudioDuckingPreferences.loadWarmIdleTTLSeconds(
+                environment: [SystemAudioDuckingPreferences.warmIdleTTLSecondsEnvKey: "0"]
+            ),
+            0.0,
+            accuracy: 1e-6
+        )
+        XCTAssertEqual(SystemAudioDuckingPreferences.clampWarmIdleTTLSeconds(-10.0), 0.0, accuracy: 1e-6)
+        XCTAssertEqual(SystemAudioDuckingPreferences.clampWarmIdleTTLSeconds(999.0), 300.0, accuracy: 1e-6)
+        XCTAssertEqual(SystemAudioDuckingPreferences.clampWarmIdleTTLSeconds(.nan), 60.0, accuracy: 1e-6)
+        XCTAssertEqual(SystemAudioDuckingPreferences.clampWarmIdleTTLSeconds(.infinity), 60.0, accuracy: 1e-6)
+        XCTAssertEqual(
+            SystemAudioDuckingPreferences.loadWarmIdleTTLSeconds(
+                environment: [SystemAudioDuckingPreferences.warmIdleTTLSecondsEnvKey: "invalid"]
+            ),
+            60.0,
+            accuracy: 1e-6
+        )
+
+        // Stream-matched tap configuration (e.g. Bluetooth A2DP 44.1 kHz or speakers 48 kHz)
+        let matched = SystemAudioDuckingTapConfiguration.resolve(
+            outputDeviceUID: "58-18-62-38-7B-92:output",
+            outputStreamCount: 1
+        )
+        XCTAssertTrue(matched.useDeviceStreamTap)
+        XCTAssertFalse(matched.tapDriftCompensation)
+        XCTAssertFalse(matched.tapAutoStart)
+        XCTAssertFalse(matched.includeClockDeviceKey)
+        XCTAssertTrue(matched.initialMuteBehaviorIsUnmuted)
+
+        let matchedAgg = SystemAudioDuckingTapConfiguration.buildAggregateDescription(
+            aggregateUID: "agg-1",
+            tapUID: "tap-1",
+            outputDeviceUID: "58-18-62-38-7B-92:output",
+            config: matched
+        )
+        XCTAssertEqual(matchedAgg[kAudioAggregateDeviceMainSubDeviceKey] as? String, "58-18-62-38-7B-92:output")
+        XCTAssertNil(matchedAgg[kAudioAggregateDeviceClockDeviceKey])
+        XCTAssertEqual(matchedAgg[kAudioAggregateDeviceTapAutoStartKey] as? Bool, false)
+        let subTaps = matchedAgg[kAudioAggregateDeviceTapListKey] as? [[String: Any]]
+        XCTAssertEqual(subTaps?.first?[kAudioSubTapDriftCompensationKey] as? Bool, false)
+
+        // Global fallback when output stream count == 0 or empty UID
+        let fallbackNoStream = SystemAudioDuckingTapConfiguration.resolve(
+            outputDeviceUID: "BuiltInSpeakerDevice",
+            outputStreamCount: 0
+        )
+        XCTAssertFalse(fallbackNoStream.useDeviceStreamTap)
+        XCTAssertTrue(fallbackNoStream.tapDriftCompensation)
+
+        let fallbackEmptyUID = SystemAudioDuckingTapConfiguration.resolve(
+            outputDeviceUID: "   ",
+            outputStreamCount: 2
+        )
+        XCTAssertFalse(fallbackEmptyUID.useDeviceStreamTap)
+        XCTAssertTrue(fallbackEmptyUID.tapDriftCompensation)
+    }
+
+    func testSystemAudioDuckingArmingStateMachineTransitionsAndEdgeCases() {
+        var sm = SystemAudioDuckingArmingStateMachine(primingCallbackThreshold: 2)
+        XCTAssertEqual(sm.state, .idle)
+
+        // Cold enable enters .priming and waits for 2 valid callbacks
+        guard case .startColdPriming(let gen1, let t1) = sm.requestDuck(targetGain: 0.25) else {
+            return XCTFail("Expected .startColdPriming")
+        }
+        XCTAssertEqual(t1, 0.25, accuracy: 1e-6)
+        XCTAssertEqual(sm.state, .priming(generation: gen1, validCallbacks: 0, targetGain: 0.25))
+
+        // Invalid input buffer does not advance count
+        XCTAssertEqual(sm.observePrimingCallback(generation: gen1, hasValidInputBuffer: false), .none)
+        // Stale generation ignored
+        XCTAssertEqual(sm.observePrimingCallback(generation: gen1 + 99, hasValidInputBuffer: true), .none)
+        // Live target gain change while priming updates target silently
+        XCTAssertEqual(sm.updateTargetGain(0.15), .none)
+        // 1st valid callback stays priming; 2nd promotes to .mutedWhenTapped
+        XCTAssertEqual(sm.observePrimingCallback(generation: gen1, hasValidInputBuffer: true), .none)
+        XCTAssertEqual(
+            sm.observePrimingCallback(generation: gen1, hasValidInputBuffer: true),
+            .promoteToMutedWhenTapped(generation: gen1, targetGain: 0.15)
+        )
+        XCTAssertEqual(sm.state, .ducked(generation: gen1, targetGain: 0.15))
+
+        // Duplicate timeout after promotion is a no-op
+        XCTAssertEqual(sm.primingTimeoutFired(generation: gen1), .none)
+
+        // Release with warm TTL 60s enters .warmIdle and schedules 60s teardown
+        XCTAssertEqual(
+            sm.requestRelease(warmIdleTTLSeconds: 60.0),
+            .rampToUnityAndScheduleTeardown(generation: gen1, delaySeconds: 60.0)
+        )
+        XCTAssertEqual(sm.state, .warmIdle(generation: gen1))
+
+        // Re-enable within warm window activates immediately (zero HAL calls)
+        XCTAssertEqual(sm.requestDuck(targetGain: 0.30), .activateWarmImmediate(targetGain: 0.30))
+        XCTAssertEqual(sm.state, .ducked(generation: gen1, targetGain: 0.30))
+
+        // Release again -> warmIdle -> stale timeout ignored -> matching timeout tears down
+        _ = sm.requestRelease(warmIdleTTLSeconds: 60.0)
+        XCTAssertEqual(sm.idleTimeoutFired(generation: gen1 + 1), .none)
+        XCTAssertEqual(sm.idleTimeoutFired(generation: gen1), .teardownImmediately)
+        XCTAssertEqual(sm.state, .idle)
+
+        // Rapid release during .priming tears down immediately without muting
+        guard case .startColdPriming(let gen2, _) = sm.requestDuck(targetGain: 0.25) else {
+            return XCTFail("Expected second .startColdPriming")
+        }
+        XCTAssertEqual(sm.requestRelease(warmIdleTTLSeconds: 60.0), .teardownImmediately)
+        XCTAssertEqual(sm.primingTimeoutFired(generation: gen2), .none)
+        XCTAssertEqual(sm.state, .idle)
+
+        // Priming timeout promotes cleanly on silent output
+        guard case .startColdPriming(let gen3, _) = sm.requestDuck(targetGain: 0.20) else {
+            return XCTFail("Expected third .startColdPriming")
+        }
+        XCTAssertEqual(
+            sm.primingTimeoutFired(generation: gen3),
+            .promoteToMutedWhenTapped(generation: gen3, targetGain: 0.20)
+        )
+
+        // Default output change: same device / unknown ignored; active device rebinds
+        XCTAssertEqual(sm.defaultOutputDeviceChanged(newDeviceID: 10, boundDeviceID: 10), .none)
+        XCTAssertEqual(sm.defaultOutputDeviceChanged(newDeviceID: kAudioObjectUnknown, boundDeviceID: 10), .none)
+        guard case .rebindActiveDevice(let gen4, let rebindGain) = sm.defaultOutputDeviceChanged(
+            newDeviceID: 20,
+            boundDeviceID: 10
+        ) else {
+            return XCTFail("Expected .rebindActiveDevice")
+        }
+        XCTAssertGreaterThan(gen4, gen3)
+        XCTAssertEqual(rebindGain, 0.20, accuracy: 1e-6)
+        XCTAssertEqual(sm.primingTimeoutFired(generation: gen4), .promoteToMutedWhenTapped(generation: gen4, targetGain: 0.20))
+
+        // warmIdleTTLSeconds == 0 schedules 0.28s teardown directly and stale teardown after re-duck is ignored
+        XCTAssertEqual(
+            sm.requestRelease(warmIdleTTLSeconds: 0.0),
+            .rampToUnityAndScheduleTeardown(generation: gen4, delaySeconds: SystemAudioDuckingArmingStateMachine.defaultReleaseRampGuardSeconds)
+        )
+        XCTAssertEqual(sm.state, .idle)
+        guard case .startColdPriming = sm.requestDuck(targetGain: 0.25) else {
+            return XCTFail("Expected cold priming after zero-TTL release")
+        }
+        XCTAssertEqual(sm.idleTimeoutFired(generation: gen4), .none)
+
+        // Output device change during .warmIdle tears down immediately; sleep tears down non-idle
+        XCTAssertEqual(sm.stopImmediately(), .teardownImmediately)
+        guard case .startColdPriming(let gen5, _) = sm.requestDuck(targetGain: 0.25) else {
+            return XCTFail("Expected cold priming")
+        }
+        _ = sm.primingTimeoutFired(generation: gen5)
+        _ = sm.requestRelease(warmIdleTTLSeconds: 60.0)
+        XCTAssertEqual(sm.defaultOutputDeviceChanged(newDeviceID: 99, boundDeviceID: 20), .teardownImmediately)
+        XCTAssertEqual(sm.systemWillSleep(), .none)
+
+        guard case .startColdPriming(let gen6, _) = sm.requestDuck(targetGain: 0.25) else {
+            return XCTFail("Expected cold priming")
+        }
+        _ = sm.primingTimeoutFired(generation: gen6)
+        XCTAssertEqual(sm.systemWillSleep(), .teardownImmediately)
+        XCTAssertEqual(sm.state, .idle)
+    }
+
+    @MainActor
+    func testSystemAudioDuckingCoordinatorReleasesWarmStandbyOnlyWhenAllTogglesOff() {
+        let spy = SpySystemAudioDuckingController()
+        let coordinator = SystemAudioDuckingCoordinator(
+            controller: spy,
+            duckDuringDictation: true,
+            duckDuringReading: true,
+            duckLevel: 0.25,
+            isPermissionAllowed: { true }
+        )
+
+        // Turning off only one toggle while idle must NOT tear down warm standby
+        coordinator.updatePreferences(duckDuringDictation: false)
+        XCTAssertFalse(spy.events.contains(.stopImmediately))
+
+        // Turning off the remaining toggle while idle calls stopImmediately() to release warm standby
+        coordinator.updatePreferences(duckDuringReading: false)
+        XCTAssertEqual(spy.events.last, .stopImmediately)
+    }
+
+    func testShouldStartReferenceSystemAudioTapSkipsBluetoothWithoutAEC() {
+        XCTAssertFalse(
+            VoiceProcessingAudioCapture.shouldStartReferenceSystemAudioTap(
+                systemTapAuthorized: false,
+                captureSystemAudioForFlagging: true,
+                hasSystemOutputSink: true,
+                shouldRunAEC: true,
+                outputTransport: .builtIn
+            )
+        )
+        XCTAssertFalse(
+            VoiceProcessingAudioCapture.shouldStartReferenceSystemAudioTap(
+                systemTapAuthorized: true,
+                captureSystemAudioForFlagging: true,
+                hasSystemOutputSink: true,
+                shouldRunAEC: false,
+                outputTransport: .bluetooth
+            )
+        )
+        XCTAssertFalse(
+            VoiceProcessingAudioCapture.shouldStartReferenceSystemAudioTap(
+                systemTapAuthorized: true,
+                captureSystemAudioForFlagging: true,
+                hasSystemOutputSink: true,
+                shouldRunAEC: false,
+                outputTransport: .bluetoothLE
+            )
+        )
+        XCTAssertTrue(
+            VoiceProcessingAudioCapture.shouldStartReferenceSystemAudioTap(
+                systemTapAuthorized: true,
+                captureSystemAudioForFlagging: true,
+                hasSystemOutputSink: true,
+                shouldRunAEC: false,
+                outputTransport: .builtIn
+            )
+        )
+        XCTAssertFalse(
+            VoiceProcessingAudioCapture.shouldStartReferenceSystemAudioTap(
+                systemTapAuthorized: true,
+                captureSystemAudioForFlagging: false,
+                hasSystemOutputSink: true,
+                shouldRunAEC: false,
+                outputTransport: .builtIn
+            )
+        )
+        XCTAssertTrue(
+            VoiceProcessingAudioCapture.shouldStartReferenceSystemAudioTap(
+                systemTapAuthorized: true,
+                captureSystemAudioForFlagging: false,
+                hasSystemOutputSink: false,
+                shouldRunAEC: true,
+                outputTransport: .builtIn
+            )
+        )
+    }
 }
 
 private final class SpySystemAudioDuckingController: SystemAudioDuckingControlling, @unchecked Sendable {

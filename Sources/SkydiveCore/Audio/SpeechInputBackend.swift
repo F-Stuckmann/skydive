@@ -1059,6 +1059,21 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
         }
     }
 
+    public static func shouldStartReferenceSystemAudioTap(
+        systemTapAuthorized: Bool,
+        captureSystemAudioForFlagging: Bool,
+        hasSystemOutputSink: Bool,
+        shouldRunAEC: Bool,
+        outputTransport: AudioDeviceTransport?
+    ) -> Bool {
+        guard systemTapAuthorized else { return false }
+        if shouldRunAEC { return true }
+        // On Bluetooth output (where AEC3 is already disabled), avoid spawning a second concurrent
+        // Core Audio Process Tap solely for flagging while background ducking manages Bluetooth output.
+        if outputTransport?.isBluetooth == true { return false }
+        return captureSystemAudioForFlagging && hasSystemOutputSink
+    }
+
     /// Starts hardware capture and delivers converted `AVAudioPCMBuffer`s in `outputFormat`
     /// (defaulting to `16 kHz Float32 Mono`, or `SpeechAnalyzer.bestAvailableAudioFormat` for ANE STT).
     ///
@@ -1238,8 +1253,13 @@ public final class VoiceProcessingAudioCapture: @unchecked Sendable {
             }
         }
 
-        let needSystemTap = systemTapAuthorized
-            && ((captureSystemAudioForFlagging && onSystemOutputSamples != nil) || shouldRunAEC)
+        let needSystemTap = Self.shouldStartReferenceSystemAudioTap(
+            systemTapAuthorized: systemTapAuthorized,
+            captureSystemAudioForFlagging: captureSystemAudioForFlagging,
+            hasSystemOutputSink: onSystemOutputSamples != nil,
+            shouldRunAEC: shouldRunAEC,
+            outputTransport: effectiveTransport
+        )
         if needSystemTap {
             let sysSink = onSystemOutputSamples
             let tapAEC = shouldRunAEC ? aec : nil
